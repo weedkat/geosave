@@ -39,7 +39,9 @@ def test_a_band_carrying_no_band_axis_reads_without_one() -> None:
 
 
 def test_a_band_converts_without_gaining_a_band_axis(torch) -> None:
-    tensor, context = optical().B04.gs.to_tensor(context={"transform": "transform", "crs": "crs"})
+    tensor, context = optical().B04.gs.to_tensor(
+        context={"transform": "transform", "crs": "crs"}
+    )
 
     assert list(context) == ["transform", "crs"]
 
@@ -103,7 +105,7 @@ def test_a_plain_integer_band_is_a_measurement() -> None:
 def test_band_store_returns_native_path_after_deferred_write(tmp_path, method, suffix):
     from dask.delayed import Delayed
     from upath import UPath
-    from geosave.geodata import open_raster
+    from geosave.geodata.io.openers import open_raster
 
     band = build_raster(times=2).red
     destination = tmp_path / f"red{suffix}"

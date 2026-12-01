@@ -18,10 +18,11 @@ from odc.geo import CRS
 from odc.geo.geobox import GeoBox
 
 import geosave.geodata.attrs as attrs
-from geosave.geodata import GeoRegion, stac
+from geosave.geodata import stac
+from geosave.geodata.core.region import GeoRegion
 from geosave.geodata.stac import StacClient, StacQuery
 
-from .base import Ingestor
+from .base import RasterIngestor
 
 # 1. Product ------------------------------------------------------------------
 
@@ -132,18 +133,15 @@ class Provider(Enum):
 # 3. Ingestor -----------------------------------------------------------------
 
 
-class Sentinel2L2AIngestor(Ingestor):
+class Sentinel2L2AIngestor(RasterIngestor):
     """Load the Sentinel-2 L2A acquisitions over a region.
 
     Reflectance bands carry ESA's scale and offset. SCL carries its class names
     and colors. Every band is uint16 with fill 0, one time step per solar day.
 
     Args:
-        name: Name of the collection node.
+        name: Name of the collection's leaf in the raster tree.
         bands: Bands to load, such as `["B04", "B08", "SCL"]`.
-        groups: Child node names mapping a partition of `bands`, such as
-            `{"image": ["B04", "B08"], "scl": ["SCL"]}`. None keeps every band
-            in the collection node itself.
         provider: Catalog to read.
         resolution: Pixel size of the region grid, in CRS units.
         crs: CRS of the region grid; None uses the region's UTM zone.
@@ -152,7 +150,7 @@ class Sentinel2L2AIngestor(Ingestor):
         chunks: Spatial chunk side in pixels.
         time_chunks: Dates per chunk; -1 puts every date in one chunk, which
             suits composites, and 1 suits reading a few dates at a time. A
-            staged tree keeps this layout.
+            staged raster tree keeps this layout.
 
     Raises:
         ValueError: A band is not a Sentinel-2 L2A band.
@@ -163,7 +161,6 @@ class Sentinel2L2AIngestor(Ingestor):
         name: str,
         bands: list[str],
         *,
-        groups: dict[str, list[str]] | None = None,
         provider: Provider = Provider.planetary_computer,
         resolution: float = 10.0,
         crs: str | None = None,
@@ -176,7 +173,6 @@ class Sentinel2L2AIngestor(Ingestor):
             if band not in REFLECTANCE and band not in QUALITY:
                 raise ValueError(f"{band!r} is not a Sentinel-2 L2A band")
         self.name = name
-        self.groups = groups
         self.bands = bands
         self.provider = provider
         self.source = provider.value
@@ -188,14 +184,17 @@ class Sentinel2L2AIngestor(Ingestor):
         self.chunks = chunks
         self.time_chunks = time_chunks
 
-    def __call__(self, region: GeoRegion) -> xr.DataTree:
-        """Load every acquisition over a region onto the configured grid, lazily.
+    def __call__(self, region: GeoRegion) -> xr.Dataset:
+        """Load every acquisition over a region onto the configured grid.
 
         Args:
             region: Place and time span to read.
 
         Returns:
-            The collection's subtree; pixels are read when computed.
+            One lazy Dataset, one variable per band.
+
+        Raises:
+            ValueError: No acquisition covers the region.
         """
         crs = self.crs if self.crs is not None else CRS.utm(region.extent.centroid)
         geobox = GeoBox.from_geopolygon(
@@ -210,12 +209,11 @@ class Sentinel2L2AIngestor(Ingestor):
             query = query.set_filter(self.filter)
         return self.client.search_items(query)
 
-    def load(self, items: list[pystac.Item], geobox: GeoBox) -> xr.DataTree:
+    def load(self, items: list[pystac.Item], geobox: GeoBox) -> xr.Dataset:
         """Load the provider's Items onto a grid, one step per solar day.
 
         Raises:
-            ValueError: No Items, Items of different packing, or groups that
-                are empty or do not partition the bands.
+            ValueError: No Items, or Items of different packing.
         """
         if not items:
             raise ValueError("no Sentinel-2 L2A acquisition to load")
@@ -248,7 +246,7 @@ class Sentinel2L2AIngestor(Ingestor):
         )
         dataset = dataset.gs.write_packing(self.read_packing(items), target=reflectance)
         dataset = dataset.gs.write_flags(SCL_CLASSES, _SCL_COLORS, target=quality)
-        return dataset.gs.to_tree(self.name, groups=self.groups)
+        return dataset
 
     def read_packing(self, items: list[pystac.Item]) -> attrs.CFPacking:
         """Return ESA's reflectance packing, which depends on the processing baseline.

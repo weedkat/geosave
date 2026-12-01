@@ -7,9 +7,9 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Self
 
 from odc.geo.crs import CRS
-from odc.geo.geom import BoundingBox, Geometry, point
+from odc.geo.geom import BoundingBox, Geometry
 
-from geosave.geodata.utils.crs import validate_wgs84_bbox, validate_wgs84_coordinate
+from geosave.geodata.utils.crs import validate_wgs84_bbox
 from geosave.geodata.utils.datetime import RegionDatetime, DateRange, parse_daterange
 from geosave.geodata.utils.geometry import SomeGeometry
 
@@ -18,7 +18,7 @@ if TYPE_CHECKING:
     from odc.geo import SomeCRS
     from odc.geo.geobox import GeoBox
     from geosave.geodata.utils.geocode import Place
-    from geosave.geodata.viz.explore import Explorer
+    from geosave.geodata.viz.explore.explorer import Explorer
 
 
 @dataclass(frozen=True, eq=False)
@@ -79,7 +79,8 @@ class GeoRegion:
             An interactive map centered on the region.
         """
         import geopandas as gpd
-        from geosave.geodata.viz.explore import Explorer, VectorLayer
+        from geosave.geodata.viz.explore.explorer import Explorer
+        from geosave.geodata.viz.explore.layers import VectorLayer
 
         frame = gpd.GeoDataFrame(geometry=[self.extent.geom], crs=self.crs.wkt)
         return Explorer(layers=[VectorLayer(frame, name="Region")], basemap=basemap)
@@ -153,7 +154,7 @@ class GeoRegion:
                 grid has no CRS.
 
         Examples:
-            >>> region = GeoRegion.from_coordinates(52, 13, timespan="2025-06")
+            >>> region = GeoRegion.from_geometry("POINT (13 52)", timespan="2025-06")
             >>> region.format("{lat:.2f}_{lon:.2f}_{start:%Y%m%d}")
             '52.00_13.00_20250601'
         """
@@ -268,33 +269,3 @@ class GeoRegion:
         else:
             geometry = Geometry(to_shapely(geometry), crs or "EPSG:4326")
         return cls(geometry, None if timespan is None else parse_daterange(timespan))
-
-    @classmethod
-    def from_coordinates(
-        cls,
-        latitude: float,
-        longitude: float,
-        *,
-        timespan: RegionDatetime | None = None,
-    ) -> Self:
-        """Create a WGS84 point region without defining a raster window.
-
-        Args:
-            latitude: Latitude in degrees, in [-90, 90].
-            longitude: Longitude in degrees, wrapped into [-180, 180).
-            timespan: ISO or compact date string, "start/end" interval, pair
-                of date strings, or pair of datetimes. Partial dates cover
-                their whole period, including both endpoints. None is timeless.
-
-        Returns:
-            Point region in EPSG:4326. Its `lonlat` property returns longitude
-            first, unlike this method's latitude-first arguments.
-
-        Raises:
-            ValueError: Latitude is outside [-90, 90], the point is invalid,
-                or a date string cannot be parsed.
-        """
-        latitude, longitude = validate_wgs84_coordinate(latitude, longitude)
-        return cls.from_geometry(
-            point(longitude, latitude, "EPSG:4326"), timespan=timespan
-        )

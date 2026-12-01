@@ -1,1 +1,1 @@
-"""Publishers, one per product format: they write a product and describe it."""
+"""Publishers, one per product format: they write a prediction and describe it as STAC Items."""

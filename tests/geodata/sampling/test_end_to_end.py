@@ -4,11 +4,13 @@ import numpy as np
 import pytest
 
 import geosave as gs
-from geosave.geodata.sampling import ChipLocation, RasterChipper, RasterMerger
+from geosave.geodata.sampling.layout import ChipLocation
+from geosave.geodata.sampling.chipper import RasterChipper
+from geosave.geodata.sampling.merger import RasterMerger
 from tests.geodata.sampling.conftest import build_tree
 
 
-def test_windows_chip_to_batches_and_merge_back_per_window():
+def test_temporal_samples_chip_to_batches_and_merge_back_per_sample():
     torch = pytest.importorskip("torch")
     tree = build_tree()
     windows = list(gs.iter_samples([tree], "MS", size=2, keep="last"))

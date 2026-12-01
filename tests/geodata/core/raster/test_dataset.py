@@ -2,23 +2,17 @@ from __future__ import annotations
 
 
 import numpy as np
-import pandas as pd
 import pytest
 import xarray as xr
 
-from geosave.geodata import (
-    attrs,
-    open_raster,
-)
+from geosave.geodata import attrs
+from geosave.geodata.io.openers import open_raster
 from tests.conftest import build_dataset
 from tests.geodata.conftest import build_raster, geobox
 from tests.geodata.core.raster.conftest import optical
 
 import dask.array as da
 from dask.callbacks import Callback
-
-from shapely import from_wkt
-from odc.geo.geom import Geometry
 
 
 UTM = "EPSG:32633"
@@ -377,27 +371,6 @@ def test_time_bounds_survive_array_conversion() -> None:
     np.testing.assert_array_equal(restored.red, dataset.red)
 
 
-def _split_scene() -> xr.Dataset:
-    """Two passes of red and nir with periods, item properties and attrs."""
-    from tests.geodata.conftest import assign_cells
-
-    scene = build_raster(times=2)
-    days = []
-    for value in scene.time.values:
-        day = value.astype("datetime64[D]")
-        days.append((day, day + np.timedelta64(1, "D")))
-    scene = assign_cells(scene, days)
-    scene = scene.gs.write_stac_property("eo:cloud_cover", [10.0, 40.0])
-    return scene.assign_attrs(title="Two passes")
-
-
-def _item_ids(scene: xr.Dataset) -> list[str]:
-    ids = []
-    for label in pd.DatetimeIndex(scene.time.values):
-        ids.append(f"{label:%Y%m%dT%H%M%S}_49LEL_-9.0465_111.0001")
-    return ids
-
-
 def test_decode_matches_native_cf_and_is_idempotent():
     source = build_raster(packed=True).chunk({"x": 1, "y": 1})
     source.red.attrs.update(scale_factor=0.0001, add_offset=-0.1)
@@ -417,29 +390,6 @@ def test_decode_matches_native_cf_and_is_idempotent():
     xr.testing.assert_identical(decoded.gs.mask_and_scale(), decoded)
     assert source.red.attrs["_FillValue"] == 0
     assert "scale_factor" not in source.red.encoding
-
-
-@pytest.fixture
-def city():
-    return Geometry(from_wkt("POLYGON ((13 52, 14 52, 13 53, 13 52))"), "EPSG:4326")
-
-
-def test_extent_survives_band_selection_without_changing_pixels(city):
-    source = build_raster().chunk()
-    written = source.gs.write_extent(city)
-
-    assert written.red.data is source.red.data
-    assert "extent" not in source.attrs
-    assert "extent" not in source.red.attrs
-    assert written.gs.geobox == source.gs.geobox
-    assert written.gs.region.extent == city
-    assert written.red.gs.region.extent == city
-    assert written.red.isel(x=slice(0, 2)).gs.region.extent == city
-
-    cleared = written.gs.write_extent(None)
-    assert cleared.gs.region.extent == source.gs.geobox.extent
-    assert cleared.red.gs.region.extent == source.gs.geobox.extent
-    assert written.gs.region.extent == city
 
 
 def test_one_item_reads_its_property_values_and_declared_extensions():

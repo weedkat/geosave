@@ -9,7 +9,7 @@ import geopandas as gpd
 from shapely.geometry import Point, box
 from upath import UPath
 
-from geosave.geodata import open_vector
+from geosave.geodata.io.openers import open_vector
 
 
 def test_geojson_writes_to_a_remote_url(bucket: str) -> None:

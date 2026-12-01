@@ -1,57 +1,34 @@
+"""One STAC Item row converts to a native Item; a plain row refuses with its columns named."""
+
 from __future__ import annotations
 
-from tests.conftest import write_cogs
-
-
-import numpy as np
+import geopandas as gpd
 import pytest
-import rasterio
+from shapely.geometry import Point
 
-from tests.conftest import build_dataset
-from tests.geodata.conftest import create_file_items
+from geosave.geodata.errors import VectorValidationError
+from geosave.geodata.stac.catalog.items import create_catalog
+from tests.geodata.stac.conftest import entry
+
+
+def test_an_item_row_converts_to_its_item():
+    catalog = create_catalog([entry()])
+
+    item = catalog.iloc[0].stac.to_item()
+
+    assert item.id == catalog.loc[0, "id"]
+    assert item.assets["red"].href == "/tmp/red.tif"
+
+
+def test_a_plain_row_names_the_item_columns_it_lacks():
+    rows = gpd.GeoDataFrame({"crop": ["maize"]}, geometry=[Point(0, 0)], crs=4326)
+
+    with pytest.raises(VectorValidationError, match=r"Missing columns \['id'"):
+        rows.iloc[0].stac.to_item()
 
 
 # A 1024² raster in Web Mercator, 10 m pixels, its COGs holding overviews 2 and 4.
 PIXEL_SIZE = 10.0
-
-
-@pytest.fixture
-def pyramid_item(tmp_path):
-    from odc.geo.geobox import GeoBox
-
-    grid = GeoBox.from_bbox(
-        (0, 0, 1024 * PIXEL_SIZE, 1024 * PIXEL_SIZE),
-        crs="EPSG:3857",
-        resolution=PIXEL_SIZE,
-    )
-    values = np.arange(1024 * 1024, dtype="uint16").reshape(1024, 1024) % 1000 + 1
-    values[:8, :8] = 0
-    scene = build_dataset(
-        {"red": (("y", "x"), values), "nir": (("y", "x"), values * 2)},
-        grid,
-        nodata=0,
-        time=np.datetime64("2024-03-05"),
-    )
-    files = write_cogs(
-        scene, tmp_path, format_paths="{variable}.tif", blocksize=256, overview_count=2
-    )
-    paths = {}
-    for path in files:
-        paths[path.stem] = path
-    return next(iter(create_file_items(paths, id_format="pyramid")))
-
-
-def record_overview_levels(monkeypatch) -> list:
-    """Record the `overview_level` of each file opened, None for the base image."""
-    levels = []
-    original = rasterio.open
-
-    def open_and_record(source, *args, **options):
-        levels.append(options.get("overview_level"))
-        return original(source, *args, **options)
-
-    monkeypatch.setattr(rasterio, "open", open_and_record)
-    return levels
 
 
 def create_view(left, bottom, right, top, pixel_size):

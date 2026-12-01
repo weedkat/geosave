@@ -17,7 +17,7 @@ def test_query_rejects_bbox_and_intersects_together() -> None:
 def test_set_region_preserves_polygon_and_replaces_selectors():
     from odc.geo.geom import Geometry
 
-    from geosave.geodata import GeoRegion
+    from geosave.geodata.core.region import GeoRegion
 
     polygon = Geometry(
         {"type": "Polygon", "coordinates": [[[0, 0], [100, 0], [0, 100], [0, 0]]]},

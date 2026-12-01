@@ -13,7 +13,7 @@ from geosave.geodata.io.vector import geoparquet, ogr
 from .storage import Location, StorageOptions
 
 if TYPE_CHECKING:
-    from geosave.geodata import Dataset, DataTree, GeoDataFrame
+    from geosave.geodata.typing import Dataset, DataTree, GeoDataFrame
 
 # The reader of each suffix, built from the suffixes each format module states.
 RASTER_OPENERS: dict[str, Callable[..., Dataset]] = {}
@@ -251,7 +251,7 @@ def open_raster(
         raise TypeError(
             "open_raster reads one file or store; files laid out across dates or bands "
             "read back through the catalog published with them "
-            "(stac.load_dataset(rows.gs.to_items(), ...)), or open each file on its own"
+            "(stac.load_dataset(rows.stac.to_items(), ...)), or open each file on its own"
         )
     opener = find_opener(source, RASTER_OPENERS)
     if group is not None:

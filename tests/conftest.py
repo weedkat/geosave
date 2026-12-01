@@ -85,17 +85,6 @@ def write_cogs(raster, root, format_paths, **options):
     return write_files(files, **options)
 
 
-def combine_item(tree):
-    """Combine the only Item of a tree loaded from one STAC Item."""
-    import xarray as xr
-
-    (path,) = {leaf.parent.path for leaf in tree.leaves}
-    assets = []
-    for leaf in tree[path].leaves:
-        assets.append(leaf.to_dataset(inherit="all_coords"))
-    return xr.merge(assets, join="exact")
-
-
 def build_tree(rasters):
     """Group whole Datasets in a native tree."""
     return xr.DataTree.from_dict(rasters)

@@ -29,7 +29,7 @@ from geosave.geodata.io.storage import Location, StorageOptions
 if TYPE_CHECKING:
     from dask.delayed import Delayed
 
-    from geosave.geodata import Dataset
+    from geosave.geodata.typing import Dataset
 
 SUFFIXES = (".tif", ".tiff")
 # Single-raster files GDAL reads into the same band stack.

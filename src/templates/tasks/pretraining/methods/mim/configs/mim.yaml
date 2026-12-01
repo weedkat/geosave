@@ -16,7 +16,7 @@ trainer:
       logging_interval: epoch
   - class_path: lightning.pytorch.callbacks.RichProgressBar
 model:
-  class_path: training.module.Module
+  class_path: geosave.ml.torch.tasks.pretraining.mim.Module
   init_args:
     model_chain:
       encoder:
@@ -52,15 +52,18 @@ model:
     patch_size: 16
     mask_ratio: 0.6
 data:
-  class_path: training.datamodule.DataModule
+  class_path: geosave.ml.torch.tasks.pretraining.mim.DataModule
   init_args:
     train:
-      class_path: training.datasets.MyDataset
+      class_path: datasets.MyDataset
       init_args:
         split: train
     val:
-      class_path: training.datasets.MyDataset
+      class_path: datasets.MyDataset
       init_args:
         split: val
+    layers:
+    - image
+    augmentations: []
     batch_size: 8
     num_workers: 4

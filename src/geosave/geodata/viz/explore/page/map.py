@@ -105,7 +105,7 @@ class Map(Viewer):
         # The last plot size in pixels, to keep the map's aspect on resize.
         self._shape = None
         bounds = [layer.bbox for layer in explorer.layers]
-        for table in explorer.tables.tables.values():
+        for table in explorer.list_tables():
             bounds.append(table.footprints.bbox)
         extent = frame_bbox(bbox_union(bounds))
         self._anchor = gv.Points(

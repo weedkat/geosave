@@ -26,7 +26,7 @@ if TYPE_CHECKING:
     from odc.geo import SomeCRS, SomeResolution
     from odc.geo.geom import Geometry
 
-    from geosave.geodata import Dataset, DataTree
+    from geosave.geodata.typing import Dataset, DataTree
     from dask.delayed import Delayed
     from geosave.geodata.io.raster.netcdf import NetCDFWriteOptions
     from geosave.geodata.io.raster.zarr import ZarrWriteOptions
@@ -122,32 +122,6 @@ class GeoDataTree:
         """
         self.validate(tree_rules.same_chunks)
         return self._read_first_raster().gs.chunk_widths
-
-    @property
-    def extent(self) -> Geometry | None:
-        """Read the place the raster leaves declare together: the union of their extents.
-
-        Returns:
-            The union, in the first declaring leaf's CRS, or None when no leaf
-            declares an extent.
-
-        Examples:
-            >>> tree.gs.crop(city).gs.extent == city
-            True
-        """
-        union = None
-        for node in self._data.leaves:
-            if not node.data_vars:
-                continue
-            leaf_extent = node.gs.to_dataset().gs.extent
-            if leaf_extent is None:
-                continue
-            if union is None:
-                union = leaf_extent
-            else:
-                # A declared extent always carries its CRS.
-                union = union.union(leaf_extent.to_crs(cast("SomeCRS", union.crs)))
-        return union
 
     def _read_first_raster(self) -> Dataset:
         """Read the first raster leaf, which stands for all when a rule makes them alike."""
@@ -598,9 +572,8 @@ class GeoDataTree:
             constant_value: Fill for `"constant"`, keeping each dtype.
 
         Returns:
-            New tree with every raster node on exactly `geobox`. Declared extents
-            are clipped at their existing owner, including shared group attrs.
-            Group coordinates are preserved. Dask-backed pixels stay lazy through padding.
+            New tree with every raster node on exactly `geobox`. Group
+            coordinates are preserved. Dask-backed pixels stay lazy through padding.
 
         Raises:
             ValueError: A raster has no regular grid, or `geobox` is not
@@ -616,7 +589,7 @@ class GeoDataTree:
 
         def cut(raster: xr.Dataset) -> xr.Dataset:
             if not raster.data_vars:
-                return raster.gs.clip_extent(geobox.extent)
+                return raster
             return raster.gs.crop_to_grid(
                 geobox, mode=mode, constant_value=constant_value
             )

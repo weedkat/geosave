@@ -132,5 +132,13 @@ TIME_COORDINATE = "time"
 START_DATETIME = "start_datetime"
 END_DATETIME = "end_datetime"
 
+# The columns a vector row dates itself by, as STAC Items name them: a nominal
+# `datetime`, and the START_DATETIME/END_DATETIME period it lies in.
+DATETIME = "datetime"
+
+# The field a vector row keeps its geometry in. A row loses its table's
+# active geometry name, so rows use STAC's name.
+GEOMETRY = "geometry"
+
 # The collection node of Items that name no collection, in a STAC-shaped tree.
 DEFAULT_COLLECTION = "default"

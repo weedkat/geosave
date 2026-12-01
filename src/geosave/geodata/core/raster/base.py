@@ -26,7 +26,6 @@ if TYPE_CHECKING:
     from affine import Affine
     from odc.geo import CRS, BoundingBox, Resolution, SomeCRS, SomeResolution
     from odc.geo.geobox import GeoBox
-    from odc.geo.geom import Geometry
 
     from geosave.geodata.utils.datetime import DateRange
 
@@ -480,19 +479,6 @@ class GeoRaster[DataT: xr.Dataset | xr.DataArray](ABC):
     @abstractmethod
     def timespan(self) -> DateRange | None:
         """Read inclusive temporal coverage using the concrete raster's rules."""
-
-    @property
-    def extent(self) -> Geometry | None:
-        """Read the place this raster declares it covers, or None when it declares none.
-
-        Unlike `region`, it never falls back to the pixel grid.
-
-        Examples:
-            >>> ds.gs.write_extent(city).gs.extent == city
-            True
-        """
-        extent = attrs.Extent.from_attrs(self._data.attrs)
-        return None if extent is None else extent.to_geometry()
 
     @property
     @abstractmethod

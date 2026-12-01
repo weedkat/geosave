@@ -5,11 +5,11 @@ from typing import Annotated, Literal, Self
 
 from pydantic import Field, PositiveInt, model_validator
 
-from geosave.geodata.core import GeoRegion
+from geosave.geodata.core.region import GeoRegion
 from odc.geo.geobox import GeoBox
-from odc.geo.geom import BoundingBox
-from geosave.geodata.utils.crs import select_grid_crs
-from geosave.geodata import io
+from odc.geo.geom import BoundingBox, point
+from geosave.geodata.utils.crs import select_grid_crs, validate_wgs84_coordinate
+from geosave.geodata.io.openers import open_raster, open_vector
 
 from .base import ConfigModel
 
@@ -41,9 +41,10 @@ class CoordinateRegionConfig(ConfigModel):
         Returns:
             Geographic region and exact configured pixel grid.
         """
-        point = GeoRegion.from_coordinates(self.latitude, self.longitude).extent
-        crs = select_grid_crs(point, self.crs)
-        x, y = point.to_crs(crs).coords[0]
+        latitude, longitude = validate_wgs84_coordinate(self.latitude, self.longitude)
+        center = point(longitude, latitude, "EPSG:4326")
+        crs = select_grid_crs(center, self.crs)
+        x, y = center.to_crs(crs).coords[0]
         height, width = (
             (self.shape, self.shape) if isinstance(self.shape, int) else self.shape
         )
@@ -100,7 +101,7 @@ class GeoJSONRegionConfig(ConfigModel):
         Returns:
             Geographic region and the configured covering grid.
         """
-        geometry = io.open_vector(self.path).gs.footprint
+        geometry = open_vector(self.path).gs.footprint
         crs = select_grid_crs(geometry, self.crs)
         grid = GeoBox.from_bbox(
             geometry.to_crs(crs).boundingbox.buffered(self.pad),
@@ -129,7 +130,7 @@ class RasterRegionConfig(ConfigModel):
         Returns:
             Geographic region and the raster's existing pixel grid.
         """
-        raster = io.open_raster(self.path)
+        raster = open_raster(self.path)
         return raster.gs.region, raster.gs.geobox
 
 

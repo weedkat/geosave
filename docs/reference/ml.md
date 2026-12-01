@@ -1,10 +1,14 @@
-# Training API
+# geosave.ml
 
-| API | Purpose |
-| --- | --- |
-| [Tasks and data modules](training.md) | Task-specific Modules, DataModules, and sample types. |
-| [Metrics](metrics.md) | Classification and regression metric collections. |
-| [Training tools](training-tools.md) | Builders, losses, augmentation, logging, and calibration. |
+The pipeline that runs a model from a region to a published prediction, and its stages.
 
-GeoSave uses Lightning's Trainer and lifecycle. This reference documents
-GeoSave classes; consult Lightning for Trainer, LightningCLI, and logger options.
+::: geosave.ml
+    options:
+      show_root_heading: false
+      show_submodules: false
+
+## Values stages pass
+
+::: geosave.ml.pipeline.typing
+    options:
+      show_root_heading: false

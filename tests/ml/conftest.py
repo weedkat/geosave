@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 from odc.geo.geobox import GeoBox
 
-from geosave.geodata import Dataset
+from geosave.geodata.typing import Dataset
 from tests.conftest import build_dataset
 
 

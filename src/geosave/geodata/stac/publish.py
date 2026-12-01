@@ -52,7 +52,9 @@ class StacItem(pystac.Item):
         `end_datetime`, with no datetime.
 
         Args:
-            region: Extent and timespan, as `.gs.region` of a raster gives them.
+            region: Footprint and timespan: the region the raster was made
+                for, which keeps its polygon, or `raster.gs.region` for the
+                raster's grid footprint.
             id: Item id.
             properties: STAC properties to state beside the time.
 
@@ -288,7 +290,7 @@ def publish_item(
     Examples:
         >>> published = publish_item(item, assets={"image": image, "scl": scl}, root="out")
         >>> catalog = create_catalog([published])
-        >>> catalog.gs.to_geoparquet("out/catalog.parquet")
+        >>> catalog.stac.to_geoparquet("out/catalog.parquet")
     """
     from geosave.geodata.io import storage
     from geosave.geodata.io.raster import geotiff

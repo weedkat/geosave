@@ -1,0 +1,24 @@
+# Prediction over a region with the trained model:
+#   pipeline = Pipeline.from_config("configs/pipeline.yaml", model)
+#   class_map = pipeline(pipeline.ingest(region))
+ingestors:
+  - class_path: geosave.ml.Sentinel2L2AIngestor
+    init_args:
+      name: image
+      bands: [B02, B03, B04, B08]
+preprocessor:
+  class_path: geosave.ml.Preprocessor
+  init_args:
+    steps:
+      - class_path: processing.preprocessing.Reflectance
+    time_freq: MS
+    time_axis: false
+predictor:
+  class_path: geosave.ml.torch.SegmentationPredictor
+  init_args:
+    size: 224
+    overlap: 0.25
+    window: hann
+    class_map: {0: background, 1: target}
+publisher:
+  class_path: geosave.ml.CogPublisher

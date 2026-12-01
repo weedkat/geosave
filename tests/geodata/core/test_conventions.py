@@ -48,7 +48,7 @@ def test_reprojecting_onto_a_geographic_grid_names_latitude_longitude() -> None:
 
 @pytest.mark.parametrize("suffix", ["nc", "zarr"])
 def test_files_carry_cf_axes_that_memory_does_not(tmp_path, suffix) -> None:
-    from geosave.geodata import open_raster
+    from geosave.geodata.io.openers import open_raster
 
     raster = loaded(("y", "x"))
     path = tmp_path / f"grid.{suffix}"

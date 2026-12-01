@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 import xarray as xr
 
-from geosave.geodata import open_raster_tree
+from geosave.geodata.io.openers import open_raster_tree
 from tests.conftest import build_tree
 from tests.geodata.conftest import build_raster
 

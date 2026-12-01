@@ -6,9 +6,6 @@ import asyncio
 from functools import partial
 from typing import TYPE_CHECKING
 
-from geosave.geodata.stac.catalog import stac_items
-from geosave.geodata.stac.catalog import FOOTER_KEY, ITEM_COLUMNS
-
 import pandas as pd
 import panel as pn
 import param
@@ -34,17 +31,16 @@ class AttributeTable(pn.ui.Tabulator):
     rasters = param.Dict(default={})
     error = param.String(default="")
 
-    def __init__(self, frame, *, name: str, explorer: Explorer) -> None:
+    def __init__(self, frame, *, name: str, explorer: Explorer, catalog: bool) -> None:
         self._explorer = explorer
         self._load_generation = 0
         self._released = False
         # A table without a CRS has no place on the map; reading it raises.
         _ = frame.gs.crs
-        self.has_rasters = FOOTER_KEY in frame.attrs or all(
-            column in frame for column in ITEM_COLUMNS
-        )
-        if self.has_rasters:
-            frame.gs.validate(stac_items)
+        # A catalog's rows open their raster assets; the caller says which tables are.
+        self.has_rasters = catalog
+        if catalog:
+            frame.stac.validate()
 
         layer = VectorLayer(frame, name=name)
         layer.footprint_rows = []
@@ -145,9 +141,9 @@ class AttributeTable(pn.ui.Tabulator):
 
         # Viewport reads resample onto the screen anyway, so the row is shown on
         # its finest stated grid to keep the most detail; reads stay lazy.
-        (parsed,) = odc.stac.parse_items([row.gs.to_item()])
+        (parsed,) = odc.stac.parse_items([row.stac.to_item()])
         finest = parsed.geoboxes()[0]
-        scene = self.data.iloc[[position]].gs.to_dataset(geobox=finest, chunks={})
+        scene = self.data.iloc[[position]].stac.to_dataset(geobox=finest, chunks={})
         return RasterLayer(scene, row=row, name=title)
 
     @param.depends("raster_rows", watch=True)
@@ -232,14 +228,20 @@ class AttributeTable(pn.ui.Tabulator):
 
 
 class AttributeTables(Viewer):
-    """Keep named tables and their selections independent of map membership."""
+    """One section of tables of one kind, a tab each, independent of map membership.
 
-    def __init__(self, explorer: Explorer, frames) -> None:
+    The explorer keeps two: vector tables, and raster catalogs whose rows also
+    open their raster assets.
+    """
+
+    def __init__(
+        self, explorer: Explorer, frames, *, title: str, catalog: bool
+    ) -> None:
         super().__init__()
         self.tables: dict[str, AttributeTable] = {}
         tabs = []
         for name, frame in frames.items():
-            table = AttributeTable(frame, name=name, explorer=explorer)
+            table = AttributeTable(frame, name=name, explorer=explorer, catalog=catalog)
             self.tables[name] = table
             controls = []
             if table.footprints.period is not None:
@@ -254,7 +256,7 @@ class AttributeTables(Viewer):
         self._tabs = pn.ui.Tabs(*tabs, dynamic=False, sizing_mode="stretch_width")
         self._card = pn.ui.Card(
             objects=[self._tabs],
-            title="Tables",
+            title=title,
             visible=bool(tabs),
             collapsed=False,
             sizing_mode="stretch_width",
@@ -262,7 +264,7 @@ class AttributeTables(Viewer):
 
     @property
     def table(self) -> AttributeTable | None:
-        """Return the active table without changing map selection."""
+        """Return this section's active table without changing map selection."""
         if not self.tables:
             return None
         return list(self.tables.values())[self._tabs.active]

@@ -1,17 +1,13 @@
-"""Public geospatial I/O: raster and vector formats, storage, suffix openers.
+"""Readers and writers per format, reached as `gs.io`, with their option types.
 
-Use a format's own writer, such as `write_cog`, for a known format, and
-`open_raster`, `open_raster_tree`, or `open_vector` to read by suffix.
-Raster openers return a Dataset or a DataTree respectively. STAC Items load
-through `geosave.geodata.stac`.
+`gs.open_raster`, `gs.open_raster_tree` and `gs.open_vector` choose a reader
+by suffix; use a format's own function, such as `gs.io.write_cog`, for a known
+format. STAC Items load through `gs.stac`.
 """
 
 from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
-from . import gdal_env, raster, storage, vector
-from .gdal_env import configure_gdal
-from .openers import open_raster, open_raster_tree, open_vector
 from .raster.geotiff import (
     COGWriteOptions,
     GeoTIFFOpenOptions,
@@ -70,9 +66,6 @@ def __dir__() -> list[str]:
 
 
 __all__ = [
-    "open_raster",
-    "open_raster_tree",
-    "open_vector",
     "open_geotiff",
     "write_geotiff",
     "write_cog",
@@ -105,9 +98,4 @@ __all__ = [
     "OGRWriteOptions",
     "GeoParquetOpenOptions",
     "GeoParquetWriteOptions",
-    "configure_gdal",
-    "gdal_env",
-    "raster",
-    "vector",
-    "storage",
 ]

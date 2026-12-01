@@ -39,7 +39,7 @@ class GeoSaveBackendEntrypoint(BackendEntrypoint):
 
         Args:
             filename_or_obj: One raster file or store. Open split files through
-                their Item catalog with stac.load_dataset(rows.gs.to_items(), ...).
+                their Item catalog with stac.load_dataset(rows.stac.to_items(), ...).
             drop_variables: Variable name or names to leave out.
             **options: Read options the format's reader accepts, as
                 `mask_and_scale=True`.

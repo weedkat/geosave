@@ -23,8 +23,7 @@ The bundled crop lets the first tutorial run without a live STAC service after
 one small download. Its date and source are fixed; it is not current imagery.
 
 `vegetation.jpg` is a natural-color rendering beside NDVI calculated from this
-file. `explorer.png` shows the running GeoSave viewer with the same file and no
-basemap. Color stretches are for display only.
+file. Color stretches are for display only.
 
 ## Training pair
 
@@ -48,46 +47,14 @@ Contains modified Copernicus Sentinel data (2019). These are expert annotations,
 not model predictions. The teaching subset remaps the source annotation class IDs
 into its own zero-based class scheme.
 
-## Tutorial figures
+## Figures
 
-`home-preview.png`, `first-raster-rgb.png`, `first-raster-ndvi.png`,
-`cropped-ndvi.png`, `training-image.png`, `training-labels.png` and
-`overlapping-chip.png` are saved from the actual GeoSave plot objects in the
-guides. Reproduce them from a source checkout:
+`home-preview.png` and `first-raster-ndvi.png` are saved from the GeoSave plot
+objects in the landing page and quickstart. Reproduce them from a source checkout:
 
 ```bash
 uv run python scripts/check_doc_examples.py --figures
 ```
 
-`explorer.png` and `explorer-comparison.png` are browser captures of the
-running viewer from [map exploration](../basics/explore.md). Keep the controls
-consistent with the running viewer when refreshing screenshots.
-
-## Xarray object displays
-
-`xarray-dataarray.html` and `xarray-dataset.html` are the native notebook
-displays of the objects in [xarray structure](../concepts/xarray-structure.md).
-Their expandable sections work without a Python server. `xarray-index.svg`
-illustrates the same array's coordinate-to-position lookup. Refresh all three
-with the `--figures` command above.
-
-## Zone comparison
-
-`vegetation-zones.png` shows the same sample with the two zones of
-[the zone comparison](../advanced/vegetation-zones.md). Its polygons are
-illustrative image halves, not field boundaries. It was rendered by a script
-that is not in the repository; redraw it from that guide's `ndvi` and `zones`
-if the example changes.
-
-## Real land-cover labels
-
-`land-cover-labels.png` shows the RGB bands and expert reference labels for
-`dw_-100.2161543359_20.1295348778-20190130.tif` in the teaching dataset's
-training split, snapshot `5e65026ad47e1f02f9a48a3efee1028db3bb0d1a`.
-RGB uses B04/B03/B02, decoded reflectance and a 0–0.3 display stretch;
-labels use `classes.yaml` colors with nodata 255 masked. This is reference
-data, not model output. Source: Tait et al. (2021),
-[Dynamic World training dataset](https://doi.org/10.1594/PANGAEA.933475),
-[teaching subset](https://huggingface.co/datasets/fatmur/dynamicworld-300),
-[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
-Contains modified Copernicus Sentinel data (2019).
+`explorer-comparison.png` is a browser capture of the running explorer from
+the [explore guide](../guides/explore.md).

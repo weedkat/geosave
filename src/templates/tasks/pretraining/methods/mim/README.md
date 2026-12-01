@@ -1,15 +1,31 @@
-# Masked image modeling
+# Masked image modelling
 
-Learn to reconstruct masked regions of the selected image input. Each Dataset sample contains named tensors under `inputs`. The training module creates the reconstruction target from the image.
+Learn to reconstruct masked patches of the image input. Each sample holds
+named tensors under `inputs`; the module makes the reconstruction target.
 
-Implement the split reader in `training/datasets.py`. Set the reconstruction input, patch size and mask ratio in `configs/mim.yaml`. Training and validation score the hidden patches.
+## Train
 
-Run training after connecting the Datasets.
+1. Write `datasets.py` with a `MyDataset` returning the `Sample` of the
+   pretraining task.
+2. Set the reconstruction input, patch size and mask ratio in `configs/mim.yaml`.
+3. Run:
 
 ```bash
 python main.py fit --config configs/mim.yaml
 ```
 
-`pipeline.py` connects the stages in `processing/`. The Dataset can call the same `processing.preprocessing.preprocess` on stored source rasters before producing its tensors. The DataModule augments prepared batches during training.
+Training and validation score the hidden patches. Use the trained encoder as
+the starting point of another task's model chain.
 
-The region pipeline reads Sentinel-2 reflectance. Regional reconstruction, its interpretation and its storage format are project extension points.
+## Where the code lives
+
+| File | Holds |
+| --- | --- |
+| `configs/*.yaml` | the training run: model chain, data, optimizer, callbacks |
+| `processing/preprocessing.py` | the `Reflectance` step, shared by training and prediction |
+| `training/` | the Lightning module, datamodule and dataset, when created with `--copy-training`; edit them freely |
+
+Without `training/`, the config selects the classes of `geosave.ml.torch.tasks.pretraining.mim` from the
+library, and they update with geosave. Subclass one in the workspace and point
+its `class_path` at your class to change it. With `training/`, `datasets.py`
+imports its sample types from `training` when it defines them.

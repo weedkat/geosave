@@ -11,7 +11,7 @@ from .layout import read_assets
 if TYPE_CHECKING:
     import pyarrow as pa
 
-    from geosave.geodata import GeoDataFrame
+    from geosave.geodata.typing import GeoDataFrame
 
 # An href naming its own location: a URL scheme or a rooted path.
 ABSOLUTE_HREF = r"^([A-Za-z][A-Za-z0-9+.-]*:|/)"

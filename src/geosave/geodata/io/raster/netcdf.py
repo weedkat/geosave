@@ -24,7 +24,7 @@ if TYPE_CHECKING:
     from dask.delayed import Delayed
     from xarray.coding.times import CFDatetimeCoder, CFTimedeltaCoder
 
-    from geosave.geodata import Dataset, DataTree
+    from geosave.geodata.typing import Dataset, DataTree
 
 SUFFIXES = (".nc", ".nc4", ".cdf")
 

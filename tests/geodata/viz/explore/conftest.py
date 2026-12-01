@@ -5,7 +5,7 @@ import pytest
 import xarray as xr
 from shapely.geometry import Point, box
 
-from geosave.geodata.stac.catalog import create_catalog
+from geosave.geodata.stac.catalog.items import create_catalog
 from tests.conftest import build_dataset, build_dataset as build_raster
 from tests.geodata.viz.conftest import ORIGIN, create_grid
 from tests.geodata.conftest import create_file_items, create_test_collection
@@ -97,4 +97,4 @@ def rgb_catalog(scene: xr.Dataset, tmp_path):
         create_file_items(files, id_format="rgb", collection=collection),
         collections=[collection],
     )
-    return items.gs.to_geoparquet(tmp_path / "rgb.parquet")
+    return items.stac.to_geoparquet(tmp_path / "rgb.parquet")

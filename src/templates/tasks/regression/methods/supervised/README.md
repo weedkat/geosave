@@ -1,15 +1,54 @@
 # Supervised dense regression
 
-Predict one or more continuous variables per pixel. Each Dataset sample contains named `inputs` and floating-point `target` values with shape `(variable, y, x)`. Unknown target values use NaN.
+Predict one or more continuous variables per pixel. Each sample holds named
+`inputs` and a float `target` shaped `(variable, y, x)`; unknown targets are NaN.
 
-Implement the split reader in `training/datasets.py`. Set the variable names, data selection and model in `configs/supervised.yaml`. The LightningModule scores finite targets in training, validation and test.
+## Train
 
-Run training after connecting the Datasets.
+1. Write `datasets.py` with a `MyDataset` returning the `Sample` of the
+   regression task.
+2. Set the variable names, data selection and model in `configs/supervised.yaml`.
+3. Run:
 
 ```bash
 python main.py fit --config configs/supervised.yaml
 ```
 
-`pipeline.py` connects the stages in `processing/`. The Dataset can call the same `processing.preprocessing.preprocess` on stored source rasters before producing its tensors. The DataModule augments prepared batches during training.
+Training, validation and test score finite targets only.
 
-The region pipeline reads Sentinel-2 reflectance. Spatial prediction, the output variables and their storage format are project extension points.
+## Where the code lives
+
+| File | Holds |
+| --- | --- |
+| `configs/*.yaml` | the training run: model chain, data, optimizer, callbacks |
+| `processing/preprocessing.py` | the `Reflectance` step, shared by training and prediction |
+| `training/` | the Lightning module, datamodule and dataset, when created with `--copy-training`; edit them freely |
+
+Without `training/`, the config selects the classes of `geosave.ml.torch.tasks.regression.supervised` from the
+library, and they update with geosave. Subclass one in the workspace and point
+its `class_path` at your class to change it. With `training/`, `datasets.py`
+imports its sample types from `training` when it defines them.
+
+## Predict and release
+
+`configs/pipeline.yaml` turns a region into a published map with the trained
+model: Sentinel-2 ingestion, the `Reflectance` step, the predictor and COG
+publishing. Set the predictor's settings there.
+
+```python
+import geosave as gs
+from geosave.ml import Pipeline
+from geosave.ml.torch.tasks.regression.supervised import Module
+
+checkpoint = "artifacts/<model_name>/version_0/checkpoints/last.ckpt"
+module = Module.load_from_checkpoint(checkpoint, weights_only=False)  # your own checkpoint
+pipeline = Pipeline.from_config("configs/pipeline.yaml", module.model)
+
+region = gs.GeoRegion.from_bbox((-121.82, 38.52, -121.79, 38.55), timespan="2025-06")
+quantities = pipeline(pipeline.ingest(region))
+pipeline.publisher(quantities, "output/2025-06")
+
+pipeline.push_to_hub("your-account/your-model")  # model and pipeline, loaded back with Pipeline.from_pretrained
+```
+
+With `--copy-training`, import `Module` from `training` instead.

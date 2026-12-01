@@ -1,9 +1,13 @@
 """Package dependency direction and import cost."""
 
+import ast
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
+
+SRC = Path(__file__).parents[1] / "src"
 
 
 def _run(code: str) -> str:
@@ -35,7 +39,7 @@ def test_geodata_loads_no_torch():
 
 
 @pytest.mark.slow
-def test_model_core_loads_no_lightning():
+def test_the_model_loads_no_lightning():
     loaded = _run(
         """
 import sys
@@ -50,9 +54,31 @@ print("lightning" in sys.modules)
     assert loaded == "False"
 
 
-@pytest.mark.slow
-def test_framework_free_ml_loads_no_torch():
-    assert not _loads("geosave.ml, geosave.ml.torch", "torch")
+def test_the_pipeline_package_imports_no_ml_framework():
+    # Importing `geosave.ml` loads torch through huggingface_hub's ModelHubMixin
+    # when torch is installed; the rule is that pipeline modules never import a
+    # framework, anywhere in a module, except inside a `<framework>/` subpackage,
+    # such as `prediction/torch/`, which imports its own framework.
+    frameworks = ("torch", "lightning", "tensorflow", "jax")
+    imports = []
+    for path in sorted((SRC / "geosave" / "ml" / "pipeline").rglob("*.py")):
+        if set(path.parts) & set(frameworks):
+            continue
+
+        tree = ast.parse(path.read_text())
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    imports.append((path.name, alias.name))
+            elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+                imports.append((path.name, node.module))
+
+    framework_imports = []
+    for name, module in imports:
+        if module.split(".")[0] in frameworks or module.startswith("geosave.ml.torch"):
+            framework_imports.append((name, module))
+
+    assert framework_imports == []
 
 
 @pytest.mark.slow
@@ -65,6 +91,27 @@ def test_library_loads_no_flows_or_prefect():
     assert loaded == "[]"
 
 
+def test_the_model_imports_no_training_code():
+    # The model is released and run without its training: `ml.torch.model`
+    # reads only itself and the tensor types of `ml.torch.typing`.
+    allowed = ("geosave.ml.torch.model", "geosave.ml.torch.typing")
+    imports = []
+    for path in sorted((SRC / "geosave" / "ml" / "torch" / "model").rglob("*.py")):
+        tree = ast.parse(path.read_text())
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module and not node.level:
+                imports.append((path.name, node.module))
+
+    training_imports = []
+    for name, module in imports:
+        if module.startswith("geosave.ml.torch") and not module.startswith(allowed):
+            training_imports.append((name, module))
+
+    assert training_imports == []
+
+
 @pytest.mark.slow
-def test_the_chain_loads_no_lightning():
-    assert not _loads("geosave.ml.torch.chain", "lightning")
+def test_the_model_package_loads_no_lightning():
+    assert not _loads(
+        "geosave.ml.torch.model.chain, geosave.ml.torch.model.modules", "lightning"
+    )

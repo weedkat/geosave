@@ -5,10 +5,9 @@ from __future__ import annotations
 import numpy as np
 import pytest
 import xarray as xr
-from odc.geo.geom import Geometry
-from shapely import Polygon
 
 from geosave.geodata import attrs, io
+from geosave.geodata.io.openers import open_raster, open_raster_tree
 from tests.geodata.conftest import build_raster
 
 
@@ -17,7 +16,7 @@ def build_described_raster() -> xr.Dataset:
 
     Returns:
         Raster holding `red`, `nir` and `blue` over one instant, with packing,
-        an RGB display, a declared extent, a title, a time cell, units and
+        an RGB display, a title, a time cell, units and
         per-band attrs.
     """
     raster = build_raster(times=1).gs.write_packing(
@@ -25,10 +24,6 @@ def build_described_raster() -> xr.Dataset:
     )
     raster = raster.assign(blue=raster.red)
     raster = attrs.stamp_attrs(raster, attrs.Display(rgb=["red", "nir", "blue"]))
-    # A triangle inside the grid, as a crop to a polygon declares it.
-    grid = raster.gs.geobox.extent
-    corners = grid.exterior.coords[:3]
-    raster = raster.gs.write_extent(Geometry(Polygon(corners), grid.crs))
     raster = raster.assign_attrs(title="Forest")
     raster = raster.assign_coords(
         start_datetime=("time", raster.time.values),
@@ -61,7 +56,7 @@ def assert_same_raster(restored: xr.Dataset, written: xr.Dataset) -> None:
 def test_a_store_reads_back_the_raster_written(tmp_path, write, suffix) -> None:
     written = build_described_raster()
 
-    with io.open_raster(write(written, tmp_path / f"scene{suffix}")) as restored:
+    with open_raster(write(written, tmp_path / f"scene{suffix}")) as restored:
         assert_same_raster(restored, written)
 
 
@@ -69,7 +64,7 @@ def test_a_store_reads_back_the_raster_written(tmp_path, write, suffix) -> None:
 def test_a_geotiff_reads_back_the_observation_written(tmp_path, write) -> None:
     written = build_described_raster()
 
-    restored = io.open_raster(write(written, tmp_path / "scene.tif"))
+    restored = open_raster(write(written, tmp_path / "scene.tif"))
 
     # GDAL states the pixel-area convention in the file's own tags.
     assert restored.attrs.pop("AREA_OR_POINT") == "Area"
@@ -85,18 +80,7 @@ def test_a_store_reads_back_the_tree_written(tmp_path, write, suffix) -> None:
         {"/optical": build_described_raster(), "/radar": build_raster(times=1)}
     )
 
-    with io.open_raster_tree(write(written, tmp_path / f"scene{suffix}")) as restored:
+    with open_raster_tree(write(written, tmp_path / f"scene{suffix}")) as restored:
         assert list(restored.children) == ["optical", "radar"]
         for name in written.children:
             assert_same_raster(restored[name].to_dataset(), written[name].to_dataset())
-
-
-@pytest.mark.parametrize(
-    ("write", "suffix"), [(io.write_zarr, ".zarr"), (io.write_netcdf, ".nc")]
-)
-def test_a_store_reads_back_the_declared_extent(tmp_path, write, suffix) -> None:
-    written = build_described_raster()
-
-    with io.open_raster(write(written, tmp_path / f"scene{suffix}")) as restored:
-        assert restored.gs.extent == written.gs.extent
-        assert restored.red.gs.extent == written.gs.extent

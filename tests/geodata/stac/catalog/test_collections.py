@@ -4,11 +4,8 @@ import geopandas as gpd
 import pytest
 from shapely.geometry import Point
 
-from geosave.geodata.stac.catalog import (
-    concat_catalogs,
-    create_catalog,
-    merge_collections,
-)
+from geosave.geodata.stac.catalog.collections import concat_catalogs, merge_collections
+from geosave.geodata.stac.catalog.items import create_catalog
 from tests.geodata.conftest import create_test_collection
 from tests.geodata.stac.conftest import entry
 
@@ -33,7 +30,7 @@ def test_concatenated_catalogs_keep_every_collection():
     rows = concat_catalogs([optical_rows, radar_rows])
 
     assert rows["collection"].tolist() == ["optical", "radar"]
-    assert list(rows.gs.collections) == ["optical", "radar"]
+    assert list(rows.stac.collections) == ["optical", "radar"]
     with pytest.raises(ValueError, match="at least one"):
         concat_catalogs([])
 
@@ -48,7 +45,7 @@ def test_a_concatenated_footer_is_a_copy_and_conflicts_are_refused():
     )
 
     assert len(combined) == 2
-    assert catalog.gs.collections["optical"].description == "Optical imagery"
+    assert catalog.stac.collections["optical"].description == "Optical imagery"
     with pytest.raises(ValueError, match="description"):
         concat_catalogs([catalog, combined])
 

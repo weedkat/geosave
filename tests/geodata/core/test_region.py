@@ -7,13 +7,14 @@ from datetime import datetime, timezone
 import geopandas as gpd
 import pandas as pd
 import pytest
+from odc.geo.geom import point
 
-from geosave.geodata import GeoRegion
+from geosave.geodata.core.region import GeoRegion
 from geosave.geodata.utils.geocode import Place
 
 
 def _region() -> GeoRegion:
-    return GeoRegion.from_coordinates(52, 13, timespan="2025-06-11")
+    return GeoRegion.from_geometry(point(13, 52, "EPSG:4326"), timespan="2025-06-11")
 
 
 def test_setting_the_time_keeps_the_geometry_and_original_region() -> None:
@@ -51,7 +52,7 @@ def test_an_region_covers_every_feature_of_a_vector() -> None:
 
 
 def test_region_formats_place_and_time_through_a_template() -> None:
-    region = GeoRegion.from_coordinates(52, 13, timespan="2025-06-01/2025-06-11")
+    region = _region().set_time("2025-06-01/2025-06-11")
 
     assert (
         region.format("{lat:.4f}N_{lon:.4f}E_{start:%Y%m%d}-{end:%Y%m%d}")
@@ -62,7 +63,9 @@ def test_region_formats_place_and_time_through_a_template() -> None:
 
 
 def test_a_region_names_the_mgrs_square_of_its_centroid() -> None:
-    berlin = GeoRegion.from_coordinates(52.52, 13.405, timespan="2025-06-01")
+    berlin = GeoRegion.from_geometry(
+        point(13.405, 52.52, "EPSG:4326"), timespan="2025-06-01"
+    )
 
     assert berlin.mgrs == "33UUU"
     assert berlin.format("{start:%Y%m%d}_{mgrs}") == "20250601_33UUU"
@@ -99,7 +102,7 @@ def test_locate_geocodes_the_centroid(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(Place, "from_coordinate", resolve)
 
-    place = GeoRegion.from_coordinates(52, 13).locate()
+    place = _region().locate()
 
     assert place == Place(city="Berlin")
     assert asked[0] == pytest.approx((52, 13), abs=1e-3)

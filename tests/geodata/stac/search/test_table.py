@@ -12,7 +12,7 @@ import pytest
 
 from geosave.geodata.errors import CollectionNotFoundError
 from geosave.geodata.stac import StacQuery
-from geosave.geodata.stac.catalog import create_catalog
+from geosave.geodata.stac.catalog.items import create_catalog
 from geosave.geodata.stac.search.table import StacTable
 from tests.geodata.conftest import create_file_items, create_test_collection
 
@@ -31,7 +31,7 @@ def catalog(scene, tmp_path: Path):
     )
     first.properties["eo:cloud_cover"] = 5.0
     second.properties["eo:cloud_cover"] = 40.0
-    path = create_catalog([first, second]).gs.to_geoparquet(
+    path = create_catalog([first, second]).stac.to_geoparquet(
         tmp_path / "catalog" / "items.parquet", collections=[forest]
     )
     return path, (first, second)
@@ -118,7 +118,7 @@ def test_search_returns_an_item_table(scene, tmp_path) -> None:
     rows = create_catalog(
         create_file_items(paths, collection=forest), collections=[forest]
     )
-    path = rows.gs.to_geoparquet(tmp_path / "catalog.parquet", collections=[forest])
+    path = rows.stac.to_geoparquet(tmp_path / "catalog.parquet", collections=[forest])
     client = StacTable(path)
 
     found = client.search(StacQuery(collections=["forest"]))
@@ -139,17 +139,17 @@ def test_a_table_searches_its_catalog(catalog) -> None:
 
 
 def test_search_results_retain_definitions_for_publication(catalog, tmp_path):
-    from geosave.geodata import open_vector
+    from geosave.geodata.io.openers import open_vector
 
     path, (first, _) = catalog
     client = StacTable(path)
     found = client.search(StacQuery(collections=["forest"], ids=[first.id]))
 
-    assert found.gs.collections["forest"].license == "CC-BY-4.0"
-    saved = found.gs.to_geoparquet(tmp_path / "subset.parquet")
+    assert found.stac.collections["forest"].license == "CC-BY-4.0"
+    saved = found.stac.to_geoparquet(tmp_path / "subset.parquet")
     restored = open_vector(saved)
     assert restored.id.tolist() == [first.id]
-    assert restored.gs.collections["forest"].description == "Forest samples"
+    assert restored.stac.collections["forest"].description == "Forest samples"
 
     found.attrs["stac-geoparquet"]["collections"]["forest"]["license"] = "other"
     assert client.collection("forest").license == "CC-BY-4.0"
@@ -158,7 +158,7 @@ def test_search_results_retain_definitions_for_publication(catalog, tmp_path):
 def test_a_table_without_collections_is_searched(tmp_path) -> None:
     from tests.geodata.stac.conftest import entry
 
-    path = create_catalog([entry(collection=None)]).gs.to_geoparquet(
+    path = create_catalog([entry(collection=None)]).stac.to_geoparquet(
         tmp_path / "plain.parquet"
     )
     table = StacTable(path)

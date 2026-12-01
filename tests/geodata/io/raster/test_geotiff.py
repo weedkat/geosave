@@ -15,10 +15,8 @@ from rasterio.enums import ColorInterp
 from rasterio.transform import from_origin
 from upath import UPath
 
-from geosave.geodata import (
-    attrs,
-    open_raster,
-)
+from geosave.geodata import attrs
+from geosave.geodata.io.openers import open_raster
 from geosave.geodata.io.raster import geotiff as gdal
 from geosave.geodata.io.raster.geotiff import hf_to_s3
 from geosave.geodata.io.raster import geotiff
@@ -31,7 +29,6 @@ from tests.geodata.conftest import (
 )
 
 
-from geosave.geodata import io
 from geosave.geodata.io.raster import netcdf
 
 
@@ -345,7 +342,7 @@ def test_nodata_only_decoding_restores_integer_geotiff_storage(tmp_path):
     path = tmp_path / "nodata.tif"
 
     geotiff.write_cog(decoded, path)
-    with io.open_raster(path) as stored:
+    with open_raster(path) as stored:
         assert stored.red.dtype == raw.red.dtype
         assert stored.red.gs.nodata == 65535
         np.testing.assert_array_equal(stored.red, raw.red)
@@ -382,7 +379,7 @@ def test_geotiff_encodes_each_band_once(tmp_path, state):
     assert not destination.exists()
     pending.compute()
 
-    with io.open_raster(destination, mask_and_scale=True) as reopened:
+    with open_raster(destination, mask_and_scale=True) as reopened:
         assert reopened.gs.geobox == source.gs.geobox
         for name in source.data_vars:
             np.testing.assert_allclose(reopened[name], expected[name], equal_nan=True)
@@ -400,7 +397,7 @@ def test_geotiff_encodes_each_band_once(tmp_path, state):
 def test_acdd_attrs_round_trip_with_or_without_tiff_tags(tmp_path, tiff_tags) -> None:
     import re
 
-    from geosave.geodata import open_raster
+    from geosave.geodata.io.openers import open_raster
 
     source = build_raster().assign_attrs(title="Forest", license="CC-BY-4.0")
     path = geotiff.write_cog(source, tmp_path / "scene.tif", tiff_tags=tiff_tags)
@@ -518,13 +515,13 @@ def test_filesystem_opener_round_trip_without_download(writer, tmp_path, monkeyp
         path.fs, "get_file", lambda *a, **kw: pytest.fail("downloaded file")
     )
     try:
-        with io.open_raster(path, mask_and_scale=True) as opened:
+        with open_raster(path, mask_and_scale=True) as opened:
             expected = xr.decode_cf(source, decode_coords=False)
             for name in source.data_vars:
                 np.testing.assert_allclose(opened[name], expected[name], equal_nan=True)
             rewritten = tmp_path / "rewritten.tif"
             geotiff.write_geotiff(opened, rewritten)
-        with io.open_raster(rewritten) as raw:
+        with open_raster(rewritten) as raw:
             for name in source.data_vars:
                 np.testing.assert_array_equal(raw[name], source[name])
                 assert raw[name].dtype == source[name].dtype
@@ -548,7 +545,7 @@ def test_a_band_stack_reads_back_as_written(writer, tmp_path):
         written[name].attrs["units"] = "1"
     written.red.attrs.update(long_name="Red reflectance", wavelength="0.665")
 
-    restored = io.open_raster(writer(written, tmp_path / "scene.tif"))
+    restored = open_raster(writer(written, tmp_path / "scene.tif"))
 
     # A GeoTIFF holds one instant, so its time dim comes back as scalar coords.
     expected = written.squeeze("time")

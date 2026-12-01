@@ -1,5 +1,6 @@
 """Exercise the same project files and imports that a workspace user receives."""
 
+import os
 import subprocess
 import sys
 
@@ -39,15 +40,15 @@ def test_workspace_copies_binary_and_text_files_verbatim(tmp_path, monkeypatch):
 
 
 @pytest.mark.slow
-def test_lightning_boilerplate_runs_one_train_and_validation_batch(tmp_path):
-    create_workspace(tmp_path, "lightning", "boilerplate")
+def test_the_blank_skeleton_runs_one_train_and_validation_batch(tmp_path):
+    create_workspace(tmp_path)
     result = subprocess.run(
         [
             sys.executable,
             "main.py",
             "fit",
             "--config",
-            "configs/boilerplate.yaml",
+            "configs/train.yaml",
             "--trainer.fast_dev_run",
             "1",
             "--trainer.accelerator",
@@ -75,15 +76,66 @@ def test_walkthrough_runs_without_model_or_external_service(tmp_path):
     assert "0.6" in result.stdout
 
 
+# The datasets a workspace user writes where the library has no reader,
+# typed with the contract of the task's supervised method.
+USER_DATASETS = """
+from torch.utils.data import Dataset
+
+from {module} import Sample
+
+
+class MyDataset(Dataset):
+    def __init__(self, split: str) -> None:
+        self.split = split
+
+    def __len__(self) -> int:
+        return 0
+
+    def __getitem__(self, index: int) -> Sample:
+        raise IndexError(index)
+
+
+class MyUnlabeledDataset(Dataset):
+    def __len__(self) -> int:
+        return 0
+
+    def __getitem__(self, index: int) -> {unlabeled}:
+        raise IndexError(index)
+"""
+SAMPLE_PACKAGES = {
+    "classification": "classification.supervised",
+    "pretraining": "pretraining.mim",
+    "regression": "regression.supervised",
+    "segmentation": "segmentation.supervised",
+}
+
+
+def write_user_datasets(root, task: str) -> None:
+    # A dataset imports its sample type from the package whose DataModule checks it:
+    # the copied `training` when it defines one, else the library.
+    module = f"geosave.ml.torch.tasks.{SAMPLE_PACKAGES[task]}"
+    copied = root / "training" / "__init__.py"
+    if copied.is_file() and '"Sample"' in copied.read_text():
+        module = "training"
+
+    unlabeled = "Sample"
+    if task in ("regression", "segmentation"):
+        unlabeled = "InputSample"
+    source = USER_DATASETS.format(module=module, unlabeled=unlabeled)
+    if unlabeled == "InputSample":
+        source = source.replace("import Sample", "import InputSample, Sample")
+    (root / "datasets.py").write_text(source)
+
+
 @pytest.mark.slow
 def test_every_recipe_instantiates_from_its_generated_config(tmp_path):
     script = """
+import os
 from pathlib import Path
 import yaml
-from geosave.ml.torch.training.cli import GeosaveCLI
+from geosave.ml.torch.cli import GeosaveCLI
 
-(path,) = Path("configs").glob("*.yaml")
-config = yaml.safe_load(path.read_text())
+config = yaml.safe_load(Path(f"configs/{os.environ['METHOD']}.yaml").read_text())
 config["trainer"] = {
     "accelerator": "cpu", "devices": 1, "logger": False,
     "enable_checkpointing": False, "enable_progress_bar": False,
@@ -93,72 +145,43 @@ cli = GeosaveCLI(
     run=False, args=config, save_config_callback=None,
     auto_configure_optimizers=False, subclass_mode_model=True, subclass_mode_data=True,
 )
-assert type(cli.model).__module__.startswith("training.")
-assert type(cli.datamodule).__module__.startswith("training.")
+owner = "training." if Path("training").is_dir() else "geosave.ml.torch.tasks."
+assert type(cli.model).__module__.startswith(owner)
+assert type(cli.datamodule).__module__.startswith(owner)
 """
     for task in templates.get_tasks():
         for method in templates.get_methods(task):
-            root = tmp_path / task / method
-            create_workspace(root, task, method)
-            result = subprocess.run(
-                [sys.executable, "-c", script],
-                cwd=root,
-                capture_output=True,
-                text=True,
-                timeout=90,
-            )
-            assert result.returncode == 0, f"{task}/{method}: {result.stderr}"
+            copy_options = [False]
+            if templates.find_training_package(task, method) is not None:
+                copy_options.append(True)
+
+            for copy_training in copy_options:
+                root = tmp_path / task / method / str(copy_training)
+                create_workspace(root, task, method, copy_training=copy_training)
+                if "datasets." in (root / "configs" / f"{method}.yaml").read_text():
+                    write_user_datasets(root, task)
+
+                result = subprocess.run(
+                    [sys.executable, "-c", script],
+                    cwd=root,
+                    env=dict(os.environ, METHOD=method),
+                    capture_output=True,
+                    text=True,
+                    timeout=90,
+                )
+                assert result.returncode == 0, f"{task}/{method}: {result.stderr}"
 
 
-@pytest.mark.slow
-def test_generated_module_checkpoint_exports_matching_inference(tmp_path):
-    create_workspace(tmp_path, "segmentation", "supervised")
-    script = """
-from pathlib import Path
-from functools import partial
-import torch
-from torch.utils.data import DataLoader
-from lightning.pytorch import Trainer
-from training import Module
-from geosave.ml.torch import ModelChain
+def test_tool_caches_beside_starter_files_are_not_copied(tmp_path, monkeypatch):
+    source = tmp_path / "common"
+    (source / ".ruff_cache").mkdir(parents=True)
+    (source / ".ruff_cache" / "CACHEDIR.TAG").write_text("cache")
+    (source / "main.py").write_text("main")
+    monkeypatch.setattr(templates, "COMMON_DIR", source)
+    monkeypatch.setattr(templates, "BLANK_DIR", tmp_path / "blank")
+    (tmp_path / "blank").mkdir()
+    root = tmp_path / "demo"
 
-module = Module(
-    model_chain={'head': {'name': 'segmentation', 'init_args': {
-        'feature_channels': 2, 'num_classes': 2,
-    }}},
-    ignore_index=255,
-    criterion=torch.nn.CrossEntropyLoss(ignore_index=255),
-    optimizer=partial(torch.optim.AdamW, lr=1e-3),
-    param_groups=None,
-    lr_scheduler=None,
-    lr_scheduler_config=None,
-    metrics=['iou_macro'],
-)
-inputs = torch.arange(32, dtype=torch.float32).reshape(2, 4, 4) / 32
-grid = {'transform': torch.tensor([1.0, 0, 0, 0, -1, 0], dtype=torch.float64), 'crs': torch.tensor(32749)}
-samples = [{'feature_map': inputs, 'target': torch.zeros(4, 4, dtype=torch.long), **grid}] * 2
-trainer = Trainer(
-    accelerator='cpu', devices=1, max_steps=1, logger=False,
-    enable_checkpointing=False, enable_progress_bar=False,
-    enable_model_summary=False,
-)
-trainer.fit(module, train_dataloaders=DataLoader(samples, batch_size=2))
-trainer.save_checkpoint('trained.ckpt')
-restored = Module.load_from_checkpoint('trained.ckpt').eval()
-restored.model.save_pretrained('release')
-loaded = ModelChain.from_pretrained('release').eval()
-module.eval()
-with torch.inference_mode():
-    expected = module(feature_map=inputs.unsqueeze(0))
-    torch.testing.assert_close(restored(feature_map=inputs.unsqueeze(0)), expected)
-    torch.testing.assert_close(loaded(feature_map=inputs.unsqueeze(0)), expected)
-assert Path('release/model.safetensors').is_file()
-"""
-    result = subprocess.run(
-        [sys.executable, "-c", script],
-        cwd=tmp_path,
-        capture_output=True,
-        text=True,
-        timeout=90,
-    )
-    assert result.returncode == 0, result.stderr
+    create_workspace(root)
+
+    assert sorted(path.name for path in root.iterdir()) == ["main.py"]

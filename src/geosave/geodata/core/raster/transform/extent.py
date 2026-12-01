@@ -88,7 +88,7 @@ def _widen_for_padding(
 def crop[T: (xr.DataArray, xr.Dataset)](
     raster: T, region: Region, *, mask: bool = True
 ) -> T:
-    """Crop one raster to a CRS-bearing region, preserving declared extent."""
+    """Crop one raster to a CRS-bearing region."""
     from odc.geo.xr import rasterize
 
     raster.gs.validate()
@@ -109,7 +109,7 @@ def crop_to_grid[T: (xr.DataArray, xr.Dataset)](
     mode: Padding = "constant",
     constant_value: int | float = 0,
 ) -> T:
-    """Return pixels on an exact aligned grid, clipping declared extent."""
+    """Return pixels on an exact aligned grid."""
     raster.gs.validate()
     source = cast("GeoBox", raster.gs.geobox)
     try:
@@ -146,4 +146,4 @@ def crop_to_grid[T: (xr.DataArray, xr.Dataset)](
     )
     selected = padded.assign_coords(xr_coords(geobox, dims=(y, x)))
     selected.encoding.pop("source", None)
-    return selected.gs.clip_extent(geobox.extent)
+    return selected

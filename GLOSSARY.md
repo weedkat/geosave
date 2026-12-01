@@ -1,181 +1,214 @@
 # GeoSave
 
-GeoSave connects native geospatial data with model development. Catalogs index data; they are optional for processing a raster.
+GeoSave turns geospatial data into model inputs and model outputs back into
+geospatial data, keeping each value's place, time and meaning throughout.
 
 ## Language
 
-### Data and models
+### Data
 
-**Catalog**: A table of geospatial Items and their assets, used to discover and
-select data. It is not a model input tensor.
-
-**Item**: One STAC observation. `RasterStac.from_dataset` groups an existing
-Item dimension (`time` by default); each group becomes one Item.
-_Avoid_: observation row, inventory row
-
-**Asset**: One file within an Item. Raster publication writes one COG per
-variable and Item, named `<root>/<item id>/<variable>.tif`.
-_Avoid_: inventory, layer
-
-**Sample**: The inputs belonging to one model example, with targets when labelled.
-A sample may contain one observation or a temporal window; it need not be a catalog row.
-
-**Scene**: Imagery associated with one observation. This does not imply one file,
-one grid, or one model-sized chip. Use explicit dimensions and grids to describe
-what a model accepts.
-
-**Grid**: For an affine raster, the CRS, affine transform and array shape that
-place its pixels. Resolution alone does not identify a grid. General DataTrees
-have caller-defined nodes; `RasterStac` separately owns the publication layout.
-
-**Stage**: One step of the processing pipeline: ingest, preprocess, predict,
-postprocess or publish. Only the predictor stage depends on an ML framework.
-_Avoid_: role, sub-processor, step
-
-**Module**: An `nn.Module` that a `ModelChain` composes, such as an encoder,
-decoder, head or monolith. A recipe names each module and its construction
-spec; a release stores them in order. The LightningModule that owns training
-is the task module, not a chain module.
-_Avoid_: component, stage (for a model part)
-
-
-**Recipe**: The former ModelSpec YAML declaration of processing calls.
-ModelSpec is disabled. Registered processing roles now describe ingestion,
-preprocessing and postprocessing; release integration is still open. See
-[release and inference](docs/contributing/design/release-inference.md).
-
-### Raster structure
-
-Terms follow CF, xarray and cf-xarray. See
-[raster structure](docs/concepts/xarray-structure.md).
-
-**Variable**:
-Any named array of a Dataset: pixels, coordinates, bounds, the CRS. A netCDF or
-Zarr store holds only variables; xarray lists all of them in `ds.variables`.
-
-**Coordinate**:
-A variable in `ds.coords`. Which variables are coordinates is xarray's
-in-memory classification, set by construction or decoding, not a CF property.
-A CF *coordinate variable* is the 1-D one named after its dimension (`time`,
-`x`); an *auxiliary coordinate* is named by a variable's `coordinates`
-attribute (`stac_properties`).
-
-**Data variable**:
-A variable in `ds.data_vars`. A **raster variable** is a data variable holding
-pixels; bounds and grid mapping variables are support variables, not rasters.
-_Avoid_: layer
+**Raster**:
+Pixels on a georeferenced grid: a Dataset with one variable per band, or a DataArray.
+_Avoid_: image (except as a model input), scene, layer
 
 **Band**:
-One spectral or file channel. It is a raster variable in a Dataset, or a
-position along the `band` dimension of a stacked DataArray.
+One channel of a raster: a variable of a Dataset, or a position on a DataArray's `band` dimension.
+_Avoid_: layer, channel (except in a tensor)
 
-**Reference**:
-An attribute naming another variable: `bounds`, `grid_mapping`, `coordinates`,
-`cell_measures`. After decoding, xarray may keep it in encoding instead of
-attrs; `.cf` reads either.
+**Raster tree**:
+A DataTree whose leaves are rasters. In a pipeline it has one leaf per collection.
+_Avoid_: sources, inputs
 
-**Attrs**:
-Metadata xarray shows and carries with a variable or Dataset.
-**Encoding**:
-How a variable is stored. Decoding moves consumed CF attributes, such as
-`scale_factor` or `bounds`, from attrs into encoding.
+**Leaf**:
+A raster node of a raster tree, without children.
+_Avoid_: group (a node in a file format)
 
-**Root attrs**:
-Attrs of a Dataset or DataTree node itself. A DataArray taken from a Dataset
-and a child node of a tree do not inherit them.
+**Vector**:
+Geometries with attributes, one row per geometry: a GeoDataFrame.
+_Avoid_: shapes, features
 
-**Attr group**:
-A validated, centrally readable set of attrs that mean one thing together
-(`Packing`, `Legend`, `Spectral`, `Description`, `ACDD`, …). It lives beside
-`.cf` as a structured view of the same attrs, not a separate store. A
-`gs.write_*` method states a value as the right attrs, encoding or variables.
+**Record**:
+One row of a vector.
+_Avoid_: feature
 
-**Cell**:
-The period one time label stands for, as two coordinates on the time
-dimension: `start_datetime(time)` and `end_datetime(time)`. A cell ends where
-the next starts (CF convention). They survive `ds[[...]]` and travel with a
-DataArray.
-_Avoid_: estimating cells from labels
+**Catalog**:
+A vector whose rows are STAC Items, used to discover and select data. It is never a model input.
+_Avoid_: inventory, index
 
-**Bounds**:
-The CF boundary variable a netCDF or Zarr file stores cells as,
-`time_bounds(time, bounds)`, named by `time`'s `bounds` attribute and sharing
-its `units` and `calendar`. GeoSave's readers turn it into a cell's two
-coordinates; it does not exist in memory.
+**Item**:
+One STAC Item: an observation's footprint, time, properties and assets.
+_Avoid_: observation row
 
-**Cell methods**:
-The CF `cell_methods` attribute stating how a variable's values were reduced
-over cells, such as `"time: mean"`.
+**Asset**:
+One file of an Item.
+_Avoid_: layer
 
-**Observation**:
-One label along the time dimension. A loader's grouping (`solar_day`, `id`)
-decides which source Items it combines.
+**Collection**:
+The product family Items belong to, such as Sentinel-2 L2A.
+_Avoid_: dataset, source
 
-**Observation period**:
-The STAC `start_datetime`/`end_datetime` of an Item. A label that is exactly
-one Item stating it gets it as its cell; a `solar_day` mosaic's cell is the
-local solar day; a **composite**'s cell is its resample bin.
+**Region**:
+A geometry with an optional timespan, independent of any pixel grid.
+_Avoid_: AOI, extent
+
+**Grid**:
+The CRS, affine transform and shape that place a raster's pixels. Resolution alone is not a grid.
+_Avoid_: extent, resolution
 
 **Timespan**:
-The inclusive overall period of a region or raster: one start and one end.
-_Avoid_: coverage, except ACDD `time_coverage_start`/`time_coverage_end`
+One start and one end covering a region or raster.
+_Avoid_: coverage, period
 
-**Grid mapping**:
-The scalar variable holding CRS parameters (`spatial_ref`), named by each
-raster variable's `grid_mapping`. ODC writes it (`gs.write_crs`) and reads it;
-`.cf.grid_mappings` also reads it when the CRS has a CF projection name.
-_Avoid_: CRS coordinate
+**Observation**:
+One label on a raster's time dimension.
+_Avoid_: acquisition (unless one sensor pass), frame
 
-**Description attributes**:
-`long_name`, `standard_name` and `units`, which say what a variable's values
-are (CF chapter 3), read together as the `Description` group.
-`.cf.standard_names` and `ds.cf["<standard name>"]` find variables by them.
+**Cell**:
+The period one time label stands for, from its start to its end.
+_Avoid_: bounds, interval
 
-**Packed data**:
-Stored values that decode as `stored * scale_factor + add_offset` (CF §8).
-**Stored values** are as written; **decoded values** are physical.
-_Avoid_: DN outside Sentinel-2 context, "packing" for the decoded state
+**Location**:
+Any path or URL GeoSave reads or writes, local or remote.
+_Avoid_: URI, store
+
+### Metadata
+
+**Attr group**:
+Attrs that mean one value together, such as a scale factor with its offset.
+_Avoid_: metadata block
+
+**Stamp**:
+Metadata a STAC load writes from the Items onto the loaded raster.
+_Avoid_: enrichment, decoration
 
 **Nodata**:
-The stored missing-data value, written as CF `_FillValue` (GDAL and ODC call
-it nodata). `missing_value` adds further codes.
+The stored value that marks a missing pixel. It is never a class.
+_Avoid_: ignore index (the value a loss skips)
+
+**Packed data**:
+Stored values that decode to physical values through a scale factor and offset.
+_Avoid_: DN outside Sentinel-2
 
 **Flags**:
-CF `flag_values` or `flag_masks` with `flag_meanings`: what class or bit each
-stored value stands for. `scl.cf == "cloud_high"` selects pixels by meaning. A
-**legend** is the flags plus a display **palette** (`color_map`), which CF
-does not define.
+What each stored class value or bit means, as CF stores it. A **legend** is flags with display colors.
+_Avoid_: codes
 
-**Declared extent**:
-GeoSave's `extent` attr with its `extent_crs` (`attrs.Extent`, read as
-`gs.extent`): the place data describes, independent of the **grid extent** its
-pixels cover. A merged prediction declares its source raster's extent.
+**Class map**:
+A model's class values mapped to class names; it is written onto predictions as flags.
+_Avoid_: labels, classes
 
-**Collection metadata**:
-The STAC Collection and extension URIs a Dataset retains in root attrs.
+**Color map**:
+Class values mapped to display colours.
+_Avoid_: palette (a colour sequence), colors
 
-**Observation properties**:
-STAC values stored as coordinates marked `stac_property`. The accessor's
-`stac_properties` mapping identifies each STAC key's coordinate. Loading retains
-properties requested with `with_properties`.
+**STAC property**:
+An Item property carried as a coordinate along the raster's time dimension.
 
 ### Sampling
 
-**Region**:
-A geometry and optional time interval, independent of pixel placement.
+**Bucket**:
+One calendar interval of temporal sampling, keeping at most one observation.
+_Avoid_: slot, bin
 
-**Slot**:
-One calendar interval in raster temporal sampling. First/last selection keeps
-one observation per slot; an empty slot excludes a window.
-
-**Window**:
-Consecutive calendar slots of a prepared raster, yielded by `gs.samples`.
-
-**Chip**:
-One fixed-size pixel window of a prepared raster. `RasterChipper` cuts chips along the spatial dimensions without choosing a CRS, resolution, or extent; `RasterMerger` places predictions back by the yielded `ChipLocation`.
-_Avoid_: tile, patch, crop
+**Temporal sample**:
+One model input in time: consecutive buckets of a prepared raster tree.
+_Avoid_: window, slice
 
 **Composite**:
-One Item made from several acquisitions, such as a monthly median. Its coverage
-may cross calendar slots; sampling requires an explicit policy for that case.
+One observation reduced from several, such as a monthly median.
 _Avoid_: mosaic, aggregate
+
+**Chip**:
+A fixed-size square of pixels cut from a raster for a model.
+_Avoid_: tile, patch
+
+**Chip location**:
+Where a chip sits: its source raster and pixel offset.
+
+**Context**:
+Non-pixel model inputs read from a raster beside its pixels, such as its centroid or day of year.
+_Avoid_: metadata, extras
+
+**Merge window**:
+The weights that merge overlapping chip logits back onto the grid.
+_Avoid_: window (alone)
+
+### Pipeline
+
+**Pipeline**:
+The interface for using a model: a region in, a published prediction out.
+_Avoid_: processor, runner
+
+**Stage**:
+One step of a pipeline: ingest, preprocess, predict or publish.
+_Avoid_: role, processor
+
+**Ingestor**:
+The stage that builds one collection's raster over a region.
+_Avoid_: loader, source
+
+**Step**:
+One preprocessing operation from a raster tree to a raster tree.
+_Avoid_: transform
+
+**Predictor**:
+The stage that runs a model over chips of each temporal sample, merges its logits and postprocesses them into the task's prediction.
+_Avoid_: runner, postprocessor
+
+**Logits**:
+A model's raw output, merged from chips before any postprocessing.
+_Avoid_: scores, outputs
+
+**Prediction**:
+The postprocessed model output over a region: a predicted raster for dense tasks, predicted geometries for detections.
+_Avoid_: product, result
+
+**Publisher**:
+The stage that writes a prediction in one product format.
+_Avoid_: persistor, exporter
+
+**Staging**:
+Writing an ingested raster tree to storage once, so later stages read it lazily.
+_Avoid_: cache
+
+### Model
+
+**Module**:
+An `nn.Module` a model chain composes: an encoder, decoder, head or monolith.
+_Avoid_: component, block, stage
+
+**Model chain**:
+Modules run in written order, connected by named values.
+_Avoid_: model graph, network
+
+**Named value**:
+A value inside a model chain, read and written by name.
+_Avoid_: port, tensor spec
+
+**Published value**:
+A constructor value a module offers the modules built after it, such as its channel counts.
+
+**Component**:
+A torch building block shared across tasks: a metric, optimizer setup, transform or criterion.
+_Avoid_: module
+
+**Task**:
+What a model predicts: segmentation, regression, classification or pretraining.
+
+**Method**:
+How a task is trained, such as supervised, FixMatch, mean teacher or masked image modelling.
+_Avoid_: recipe, strategy
+
+**Release**:
+A model chain or pipeline saved to the Hugging Face Hub with its configuration and weights.
+_Avoid_: export, artifact
+
+### Workspace
+
+**Workspace**:
+A user-owned project created from a starter, holding configs and processing code.
+_Avoid_: project, template
+
+**Starter**:
+The bundled files a workspace is created from: one task with one method.
+_Avoid_: template, scaffold

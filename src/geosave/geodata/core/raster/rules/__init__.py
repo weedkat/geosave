@@ -8,6 +8,3 @@ from collections.abc import Callable
 
 
 type Rule[DataT] = Callable[[DataT], None]
-
-
-__all__ = ["Rule"]

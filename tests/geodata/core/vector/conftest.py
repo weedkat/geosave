@@ -11,10 +11,10 @@ from odc.geo.geobox import GeoBox
 from shapely.geometry import box, mapping
 
 from tests.conftest import write_cogs
-from geosave.geodata import open_vector
+from geosave.geodata.io.openers import open_vector
 from tests.conftest import build_dataset
-from geosave.geodata.stac.catalog import concat_catalogs
-from geosave.geodata.stac.catalog import create_catalog
+from geosave.geodata.stac.catalog.collections import concat_catalogs
+from geosave.geodata.stac.catalog.items import create_catalog
 from geosave.geodata.core.vector.utils.time import TIMELESS
 from tests.geodata.conftest import item_table, write_collection_cogs
 from tests.geodata.conftest import create_file_items, create_test_collection
@@ -66,7 +66,7 @@ def items(grid, wide_grid, tmp_path_factory):
     radar_files = write_collection_cogs(radar, root)
     optical_rows = item_table(optical_files, prefix="a")
     radar_rows = item_table(radar_files, prefix="b")
-    path = concat_catalogs([optical_rows, radar_rows]).gs.to_geoparquet(
+    path = concat_catalogs([optical_rows, radar_rows]).stac.to_geoparquet(
         root / "items.parquet"
     )
     return open_vector(path)
@@ -106,28 +106,6 @@ def catalog():
     for collection in ("s2", "s1", "label"):
         collections.append(create_test_collection(collection, description=collection))
     return create_catalog(entries, collections=collections)
-
-
-def read_sample_ids(samples) -> list[list[str]]:
-    """Return each sample's Item ids, in sample order."""
-    sample_ids = []
-    for rows in samples:
-        sample_ids.append(rows["id"].tolist())
-    return sample_ids
-
-
-def create_scene_items(raster, root, collection=None):
-    """Build native Items from files written through the public raster API."""
-
-    template = "{time:%Y%m%d}_{variable}.tif" if "time" in raster.dims else "label.tif"
-    scenes = write_cogs(raster, root, format_paths=template)
-    return list(
-        create_file_items(
-            scenes,
-            collection=collection,
-            id_format="forest_{start:%Y%m%dT%H%M%S}",
-        )
-    )
 
 
 TILE_CRS = "EPSG:32633"

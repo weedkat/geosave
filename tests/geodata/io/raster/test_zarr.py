@@ -9,7 +9,7 @@ import pytest
 import xarray as xr
 from upath import UPath
 
-from geosave.geodata import open_raster, open_raster_tree
+from geosave.geodata.io.openers import open_raster, open_raster_tree
 from geosave.geodata.io.raster import zarr
 from tests.geodata.conftest import _refuse, build_raster
 

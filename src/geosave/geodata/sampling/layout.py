@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from itertools import accumulate
 from numbers import Integral, Real
 from typing import Literal
 
 from affine import Affine
 from odc.geo.geobox import GeoBox
-from odc.geo.geom import Geometry
 
 from geosave.geodata.utils.datetime import DateRange
 
@@ -22,7 +21,7 @@ CHIP_MODES = ("reflect", "edge", "wrap", "constant", "shift", "drop")
 
 @dataclass(frozen=True, slots=True)
 class ChipSource:
-    """The raster chips are cut from: its position in the input, grid, dates and extent.
+    """The raster chips are cut from: its position in the input, grid and dates.
 
     One instance is shared by all of a raster's chips. It compares by index,
     grid and dates, so a copy made by pickling, such as through a DataLoader
@@ -33,14 +32,11 @@ class ChipSource:
             input, from 0.
         geobox: The raster's grid.
         timespan: The time the raster covers, or None for a timeless raster.
-        extent: The place the raster declares it covers, which a merger
-            writes back onto its predictions; None when it declares none.
     """
 
     index: int
     geobox: GeoBox
     timespan: DateRange | None
-    extent: Geometry | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True, slots=True)

@@ -4,7 +4,12 @@ import questionary as qu
 import typer
 
 from .prompts import prompt_select
-from .templates import get_methods, get_tasks, read_method_description
+from .templates import (
+    find_training_package,
+    get_methods,
+    get_tasks,
+    read_method_description,
+)
 
 
 def select_method(task: str | None, method: str | None) -> tuple[str, str | None]:
@@ -35,3 +40,31 @@ def select_method(task: str | None, method: str | None) -> tuple[str, str | None
             f"Unknown method {method!r} for {task!r}. Choose from {', '.join(methods)}."
         )
     return task, method
+
+
+def select_training_source(
+    task: str, method: str | None, copy_training: bool | None
+) -> bool:
+    """Prompt for where the training code lives when the method's code is in the library.
+
+    Returns:
+        True to copy the training code into the workspace.
+
+    Raises:
+        typer.BadParameter: `copy_training` is set for a starter that owns its training code.
+    """
+    if method is None or find_training_package(task, method) is None:
+        if copy_training:
+            raise typer.BadParameter(f"{task} has no library training code to copy.")
+        return False
+
+    if copy_training is not None:
+        return copy_training
+
+    choices = [
+        qu.Choice("From the library: updates with geosave", value="library"),
+        qu.Choice("Copied into this workspace: yours to edit", value="copy"),
+    ]
+    answer = prompt_select("Training code:", choices)
+
+    return answer == "copy"

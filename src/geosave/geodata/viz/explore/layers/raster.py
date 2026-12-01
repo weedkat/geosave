@@ -437,7 +437,7 @@ class RasterLayer(Layer):
             covered = floats.gs.crop(geobox.extent, mask=False).compute()
             return covered.gs.reproject(geobox)
         names = list(self.select_shown_bands().data_vars)
-        return self.row.gs.read_pixels(geobox, variables=names)
+        return self.row.stac.read_pixels(geobox, variables=names)
 
     def _draw_pixels(self, sampled):
         """Draw the sampled view: a band's values, its classes' colours, or a composite."""

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from geosave.geodata.viz.explore import Explorer, RasterLayer
+from geosave.geodata.viz.explore.explorer import Explorer
+from geosave.geodata.viz.explore.layers import RasterLayer
 
 
 def test_header_export_is_generated_on_click_with_current_legends(scene):

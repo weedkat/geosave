@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from geosave.geodata.viz.explore import create_layer
+from geosave.geodata.viz.explore.layers import create_layer
 
 import os
 import json
@@ -16,7 +16,8 @@ from types import SimpleNamespace
 import panel as pn
 import pytest
 
-from geosave.geodata.viz.explore import Explorer, RasterLayer
+from geosave.geodata.viz.explore.explorer import Explorer
+from geosave.geodata.viz.explore.layers import RasterLayer
 from geosave.geodata.viz.explore.server import servers
 
 pytestmark = pytest.mark.slow
@@ -242,7 +243,7 @@ def test_native_catalog_selection_renders_and_removes_raster(
     app = tmp_path / "catalog_only.py"
     app.write_text(
         "import geosave as gs\n"
-        f"viewer = gs.open_vector({str(rgb_catalog)!r}).gs.explore(basemap='None')\n"
+        f"viewer = gs.open_vector({str(rgb_catalog)!r}).stac.explore(basemap='None')\n"
         "viewer.servable()\n"
     )
     with socket.socket() as sock:

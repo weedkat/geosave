@@ -4,7 +4,7 @@ import pytest
 import xarray as xr
 from odc.geo.geobox import GeoBox
 
-from geosave.geodata import CONTEXT_READERS
+from geosave.geodata.core.raster.utils.context import CONTEXT_READERS
 from tests.conftest import build_dataset
 from tests.geodata.conftest import build_raster
 

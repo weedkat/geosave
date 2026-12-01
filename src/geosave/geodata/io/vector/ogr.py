@@ -18,7 +18,7 @@ from geosave.geodata.io import storage
 from geosave.geodata.io.storage import Location, StorageOptions
 
 if TYPE_CHECKING:
-    from geosave.geodata import GeoDataFrame
+    from geosave.geodata.typing import GeoDataFrame
 
 GEOJSON_SUFFIXES = (".geojson", ".json")
 GEOPACKAGE_SUFFIXES = (".gpkg",)

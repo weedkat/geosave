@@ -5,7 +5,8 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from . import stamps as stamps
-    from .catalog import concat_catalogs, create_catalog
+    from geosave.geodata.stac.catalog.collections import concat_catalogs
+    from geosave.geodata.stac.catalog.items import create_catalog
     from .load import (
         StacLoadOptions,
         group_bands_by_grid,
@@ -21,8 +22,8 @@ _LAZY = {
     "StacClient": ".search.api",
     "StacQuery": ".search.query",
     "StacTable": ".search.table",
-    "create_catalog": ".catalog",
-    "concat_catalogs": ".catalog",
+    "create_catalog": ".catalog.items",
+    "concat_catalogs": ".catalog.collections",
     "StacLoadOptions": ".load",
     "load_dataset": ".load",
     "group_bands_by_grid": ".load",

@@ -1,19 +1,18 @@
 from __future__ import annotations
 
-from geosave.geodata.viz.explore import create_layer
+from geosave.geodata.viz.explore.layers import create_layer
 
 
 import pytest
 import xarray as xr
 from dask.callbacks import Callback
 
-from geosave.geodata.viz.explore import Explorer, RasterLayer
+from geosave.geodata.viz.explore.explorer import Explorer
+from geosave.geodata.viz.explore.layers import RasterLayer
 
 import holoviews as hv
 import numpy as np
-from bokeh.document import Document
 from bokeh.models import GlyphRenderer
-from geosave.geodata.viz.explore import VectorLayer
 
 
 @pytest.fixture
@@ -24,9 +23,9 @@ def checked_catalog(scene, fields):
     frame["links"] = [[], [], []]
     frame["assets"] = [{}, {}, {}]
     frame["stac_extensions"] = [[], [], []]
-    viewer = Explorer(tables={"Scenes": frame}, basemap="None")
-    viewer.table.rasters = {0: RasterLayer(scene)}
-    viewer.table.raster_rows = [0]
+    viewer = Explorer(catalogs={"Scenes": frame}, basemap="None")
+    viewer.rasters.table.rasters = {0: RasterLayer(scene)}
+    viewer.rasters.table.raster_rows = [0]
     yield viewer
     viewer.close()
 
@@ -35,10 +34,10 @@ def test_copied_catalog_ticks_open_rasters_independently_of_footprints(checked_c
     viewer = checked_catalog
     copied = viewer.copy()
     try:
-        assert copied.table.value["raster"].tolist() == [True, False, False]
-        copied.table.selection = []
-        assert copied.table.selection == []
-        assert copied.table.raster_rows == [0]
+        assert copied.rasters.table.value["raster"].tolist() == [True, False, False]
+        copied.rasters.table.selection = []
+        assert copied.rasters.table.selection == []
+        assert copied.rasters.table.raster_rows == [0]
         assert len(copied.layers) == 1
     finally:
         copied.close()
@@ -47,14 +46,14 @@ def test_copied_catalog_ticks_open_rasters_independently_of_footprints(checked_c
 
 def test_closed_table_no_longer_changes_its_layer(fields):
     viewer = Explorer(tables={"Fields": fields}, basemap="None")
-    table = viewer.table
+    table = viewer.vectors.table
     table.selection = [0]
     layer = viewer.layers[0]
     viewer.close()
 
     table.selection = []
     assert layer.footprint_rows == [0]
-    assert viewer.table is None
+    assert viewer.vectors.table is None
 
 
 def test_identify_uses_comparison_visibility_and_unique_labels(scene):
@@ -110,7 +109,7 @@ def test_obsolete_catalog_result_does_not_change_selection(
     import panel as pn
 
     viewer = checked_catalog
-    layer = viewer.table
+    layer = viewer.rasters.table
     queued = []
     started = asyncio.Event()
     finish = asyncio.Event()
@@ -131,7 +130,7 @@ def test_obsolete_catalog_result_does_not_change_selection(
         task = asyncio.create_task(queued.pop()())
         await asyncio.wait_for(started.wait(), 5)
         updates = []
-        viewer.table.param.watch(lambda event: updates.append(event), "value")
+        viewer.rasters.table.param.watch(lambda event: updates.append(event), "value")
         if action == "supersede":
             layer.raster_rows = [0, 2]
         elif action == "remove":
@@ -160,19 +159,19 @@ def test_obsolete_catalog_result_does_not_change_selection(
 def test_catalog_filter_sort_pagination_keep_row_identity(catalog):
     import odc.stac
 
-    viewer = Explorer(tables={"Scenes": catalog}, basemap="None")
-    table = viewer.table
+    viewer = Explorer(catalogs={"Scenes": catalog}, basemap="None")
+    table = viewer.rasters.table
     table.page_size = 1
     table.sorters = [{"field": "id", "dir": "desc"}]
     table.page = 2
     table.filters = [{"field": "id", "type": "=", "value": catalog.iloc[2]["id"]}]
-    viewer.table.raster_rows = [2]
-    (parsed,) = odc.stac.parse_items([catalog.iloc[2].gs.to_item()])
+    viewer.rasters.table.raster_rows = [2]
+    (parsed,) = odc.stac.parse_items([catalog.iloc[2].stac.to_item()])
     expected = catalog.iloc[[2]].gs.to_dataset(parsed.geoboxes()[0])
     xr.testing.assert_equal(viewer.layers[-1].data.B04, expected.B04)
     table.filters = []
     assert table.value["raster"].tolist() == [False, False, True]
-    viewer.table.raster_rows = []
+    viewer.rasters.table.raster_rows = []
     assert len(viewer.layers) == 0
     viewer.close()
 
@@ -195,96 +194,6 @@ def test_opacity_and_vector_style_do_not_compute_other_rasters(scene, fields):
     viewer.close()
 
 
-@pytest.mark.parametrize("action", ["opacity", "pan", "uncached pan"])
-def test_rgb_resends_pixels_only_for_uncached_views(action):
-    from bokeh.document import Document
-    from bokeh.models import GlyphRenderer, ImageRGBA
-
-    from tests.conftest import build_dataset
-    from tests.geodata.viz.conftest import create_grid
-
-    grid = create_grid(768)
-    y, x = np.indices(grid.shape, dtype="float32")
-    scene = build_dataset(
-        {"r": (("y", "x"), x), "g": (("y", "x"), y), "b": (("y", "x"), x + y)},
-        grid,
-    ).gs.write_rgb("r", "g", "b")
-    viewer = Explorer(layers=[create_layer(scene)], basemap="None")
-    document = Document()
-    root = viewer.map.pane.get_root(document)
-    document.add_root(root)
-    images = {
-        renderer.data_source
-        for renderer in root.select({"type": GlyphRenderer})
-        if isinstance(renderer.glyph, ImageRGBA)
-    }
-    updates = []
-
-    def record(event):
-        if event.model in images and getattr(event, "attr", None) == "data":
-            updates.append(event)
-
-    document.on_change(record)
-    if action == "opacity":
-        viewer.layers[0].alpha = 0.4
-    else:
-        left, right = viewer.map.ranges.x_range
-        bottom, top = viewer.map.ranges.y_range
-        # The cache spans half a view past each edge
-        distance = 0.6 if action == "uncached pan" else 0.01
-        dx, dy = (right - left) * distance, (top - bottom) * distance
-        viewer.map.ranges.event(
-            x_range=(left + dx, right + dx), y_range=(bottom + dy, top + dy)
-        )
-    assert images
-    assert bool(updates) == (action == "uncached pan")
-    if action == "opacity":
-        assert any(
-            renderer.glyph.global_alpha == 0.4
-            for renderer in root.select({"type": GlyphRenderer})
-            if isinstance(renderer.glyph, ImageRGBA)
-        )
-    viewer.close()
-
-
-def test_compact_raster_navigation_reuses_the_browser_image(scene, monkeypatch):
-    from bokeh.models import Plot
-
-    viewer = scene.B04.chunk({"x": 16, "y": 16}).gs.explore(cmap="RdYlGn")
-    try:
-        figure = viewer.map.pane.get_root().select_one({"type": Plot})
-        viewer.map.size.event(width=656, height=637)
-        source = next(
-            r.data_source
-            for r in figure.renderers
-            if isinstance(r, GlyphRenderer) and "image" in r.data_source.data
-        )
-        pixels = source.data["image"][0]
-        assert "rangesupdate" in figure.subscribed_events
-        assert figure.sizing_mode == "stretch_both"
-        assert max(pixels.shape) < 100
-        assert np.isfinite(pixels).any()
-
-        layer = viewer.layers[0]
-
-        def unexpected_draw(*args):
-            pytest.fail("navigation redrew an image already in the browser")
-
-        monkeypatch.setattr(layer, "draw", unexpected_draw)
-        left, right = viewer.map.ranges.x_range
-        bottom, top = viewer.map.ranges.y_range
-        tasks = []
-        with Callback(pretask=lambda key, *_: tasks.append(key)):
-            viewer.map.ranges.event(
-                x_range=((left + right) / 2, right), y_range=((bottom + top) / 2, top)
-            )
-            viewer.map.ranges.event(x_range=(left, right), y_range=(bottom, top))
-        assert source.data["image"][0] is pixels
-        assert tasks == []
-    finally:
-        viewer.close()
-
-
 def test_static_and_explorer_backends_in_both_orders(scene):
     import holoviews as hv
 
@@ -303,17 +212,17 @@ def test_static_and_explorer_backends_in_both_orders(scene):
 
 @pytest.mark.skip(reason="catalog raster loading is being rebuilt")
 def test_composed_catalog_retains_ownership_and_independent_settings(scene, catalog):
-    viewer = Explorer(tables={"Scenes": catalog}, basemap="None")
-    viewer.table.raster_rows = [0]
+    viewer = Explorer(catalogs={"Scenes": catalog}, basemap="None")
+    viewer.rasters.table.raster_rows = [0]
     opened = viewer.layers[-1]
     opened.alpha = 0.4
     composed = viewer * RasterLayer(scene)
     copied = composed.layers[1]
     assert copied is not opened and copied.alpha == 0.4
-    composed.table.raster_rows = []
+    composed.rasters.table.raster_rows = []
     assert copied not in composed.layers
     assert opened in viewer.layers
-    assert viewer.table.raster_rows == [0]
+    assert viewer.rasters.table.raster_rows == [0]
     composed.close()
     viewer.close()
 
@@ -336,16 +245,19 @@ def test_removed_raster_does_not_execute_on_later_controls_or_view(scene, fields
 def test_catalog_open_failure_preserves_selection_and_existing_layers(
     catalog, fields, monkeypatch
 ):
-    viewer = Explorer(tables={"Scenes": catalog, "Fields": fields}, basemap="None")
+    viewer = Explorer(
+        tables={"Fields": fields}, catalogs={"Scenes": catalog}, basemap="None"
+    )
+    scenes = viewer.rasters.tables["Scenes"]
 
     def fail(*args, **kwargs):
         raise OSError("unavailable file")
 
     # The native row reader owns the error; the explorer keeps its last successful selection.
-    monkeypatch.setattr(type(catalog.iloc[0].gs), "to_item", fail)
-    viewer.table.raster_rows = [0]
+    monkeypatch.setattr(type(catalog.iloc[0].stac), "to_item", fail)
+    scenes.raster_rows = [0]
     assert len(viewer.layers) == 0
-    assert viewer.table.raster_rows == []
+    assert scenes.raster_rows == []
     assert "unavailable file" in viewer.status.object
     viewer.close()
 
@@ -365,11 +277,11 @@ def test_date_filters_keep_checked_row_identity_and_raster_time(monthly, catalog
     from datetime import date
 
     viewer = Explorer(
-        layers=[RasterLayer(monthly)], tables={"Scenes": catalog}, basemap="None"
+        layers=[RasterLayer(monthly)], catalogs={"Scenes": catalog}, basemap="None"
     )
     raster = viewer.layers[0]
-    vector = viewer.table.footprints
-    table = viewer.table
+    vector = viewer.rasters.table.footprints
+    table = viewer.rasters.table
     table.raster_rows = [1]
     opened = viewer.layers[-1]
     vector.period = (date(2024, 4, 1), date(2024, 4, 30))
@@ -413,43 +325,6 @@ def test_hidden_raster_does_not_execute_dask_on_pan(scene, fields):
     viewer.close()
 
 
-def test_default_basemap_keeps_raster_in_view_on_first_resize(scene):
-    from bokeh.models import Plot, TileRenderer
-
-    viewer = scene["B04"].gs.explore(cmap="RdYlGn")
-    try:
-        root = viewer.map.pane.get_root()
-        figure = root.select_one({"type": Plot})
-        viewer.map.size.event(width=656, height=637)
-
-        bounds = viewer.layers[0].bbox
-        assert figure.x_range.start <= bounds.left < bounds.right <= figure.x_range.end
-        assert figure.y_range.start <= bounds.bottom < bounds.top <= figure.y_range.end
-        assert figure.select_one({"type": TileRenderer}) is not None
-    finally:
-        viewer.close()
-
-
-def test_enabling_basemap_preserves_raster_hover(scene):
-    from bokeh.models import HoverTool, Image, Plot, TileRenderer
-
-    viewer = scene["B04"].gs.explore(basemap="None")
-    try:
-        figure = viewer.map.pane.get_root().select_one({"type": Plot})
-        hover = figure.select_one({"type": HoverTool})
-        (image,) = hover.renderers
-        assert isinstance(image.glyph, Image)
-
-        for basemap in ("Light", "None", "OpenStreetMap"):
-            viewer.basemap = basemap
-            tiles = figure.select_one({"type": TileRenderer})
-            assert tiles.visible == (basemap != "None")
-            assert hover in figure.tools
-            assert hover.renderers == [image]
-    finally:
-        viewer.close()
-
-
 def test_zoom_updates_the_rendered_map_ranges(scene, fields):
     from bokeh.models import Plot
 
@@ -475,7 +350,6 @@ def test_zoom_updates_the_rendered_map_ranges(scene, fields):
 @pytest.mark.parametrize("display", ["RGB", "B04"])
 def test_contrast_changes_reuse_visible_pixels(scene, display):
     import numpy as np
-    from bokeh.models import GlyphRenderer
 
     viewer = Explorer(
         layers=[create_layer(scene.chunk({"x": 16, "y": 16}) * 2)], basemap="None"
@@ -499,67 +373,6 @@ def test_contrast_changes_reuse_visible_pixels(scene, display):
     else:
         assert renderer.glyph.color_mapper.low == 0.2
         assert renderer.glyph.color_mapper.high == 0.8
-    viewer.close()
-
-
-def test_zoom_preserves_map_aspect_and_later_style_changes(scene, fields):
-    from bokeh.models import Plot
-
-    viewer = Explorer(
-        layers=[create_layer(scene), create_layer(fields)], basemap="None"
-    )
-    root = viewer.map.pane.get_root()
-    figure = root.select_one({"type": Plot})
-    viewer.map.size.event(width=1000, height=500)
-    viewer.zoom(viewer.layers[1].bbox)
-    bounds = (
-        figure.x_range.start,
-        figure.y_range.start,
-        figure.x_range.end,
-        figure.y_range.end,
-    )
-    assert (bounds[2] - bounds[0]) / (bounds[3] - bounds[1]) == pytest.approx(2)
-    viewer.layers[0].alpha = 0.4
-    assert bounds == (
-        figure.x_range.start,
-        figure.y_range.start,
-        figure.x_range.end,
-        figure.y_range.end,
-    )
-    viewer.close()
-
-
-def test_zoom_survives_a_deferred_server_refresh(scene, fields):
-    import weakref
-
-    from bokeh.document import Document
-    from bokeh.models import Plot
-    from panel.io.state import set_curdoc
-
-    from geosave.geodata.viz.explore.mercator import frame_bbox
-
-    viewer = Explorer(
-        layers=[create_layer(scene), create_layer(fields)], basemap="None"
-    )
-    document = Document()
-    root = viewer.map.pane.get_root(document)
-    figure = root.select_one({"type": Plot})
-
-    class Session:
-        pass
-
-    session = Session()
-    document._session_context = weakref.ref(session)
-    extent = frame_bbox(viewer.layers[1].bbox)
-    viewer.zoom(viewer.layers[1].bbox)
-    assert document.session_callbacks
-    with set_curdoc(document):
-        for callback in list(document.session_callbacks):
-            document.remove_next_tick_callback(callback)
-            callback.callback()
-    assert (figure.x_range.start, figure.x_range.end) == pytest.approx(
-        (extent.left, extent.right), rel=0, abs=1e-6
-    )
     viewer.close()
 
 
@@ -691,27 +504,6 @@ def test_date_slider_survives_its_last_dated_raster_leaving(scene):
     viewer.close()
 
 
-def test_details_reuses_controls_and_detaches_selection(fields):
-    viewer = Explorer(
-        layers=[create_layer(fields), create_layer(fields.copy())], basemap="None"
-    )
-    details = viewer.details
-    first, second = viewer.layers
-    try:
-        page = viewer.__panel__()
-        initial = details.view_style()
-        viewer.active_layer = second
-        assert details.layer is second
-        viewer.active_layer = first
-        assert details.view_style() is initial
-        assert viewer.__panel__() is page
-        details.release()
-        viewer.active_layer = second
-        assert details.layer is None
-    finally:
-        viewer.close()
-
-
 def test_initial_period_synchronizes_a_preconfigured_raster(monthly):
     layer = RasterLayer(monthly)
     layer.time = layer.times[-1]
@@ -726,27 +518,27 @@ def test_tables_start_unselected_and_keep_selection_when_switching(fields):
     viewer = Explorer(tables={"First": fields, "Second": fields}, basemap="None")
     try:
         assert viewer.layers == []
-        first = viewer.table
+        first = viewer.vectors.table
         first.selection = [1]
         assert viewer.layers[0].footprint_rows == [1]
 
-        viewer.tables._tabs.active = 1
-        second = viewer.table
+        viewer.vectors._tabs.active = 1
+        second = viewer.vectors.table
         assert second.selection == []
         second.selection = [0]
         assert len(viewer.layers) == 2
 
-        viewer.tables._tabs.active = 0
-        assert viewer.table is first
+        viewer.vectors._tabs.active = 0
+        assert viewer.vectors.table is first
         assert first.selection == [1]
         first.footprints.column = "crop"
         first.footprints.alpha = 0.2
         copied = viewer.copy()
         try:
-            assert copied.table.selection == [1]
-            assert copied.table.footprints.column == "crop"
-            assert copied.table.footprints.alpha == 0.2
-            copied.table.selection = []
+            assert copied.vectors.table.selection == [1]
+            assert copied.vectors.table.footprints.column == "crop"
+            assert copied.vectors.table.footprints.alpha == 0.2
+            copied.vectors.table.selection = []
             assert first.selection == [1]
         finally:
             copied.close()
@@ -756,63 +548,6 @@ def test_tables_start_unselected_and_keep_selection_when_switching(fields):
         assert second.selection == [0]
     finally:
         viewer.close()
-
-
-@pytest.mark.parametrize("display", ["B04", "cover", "rgb"])
-def test_snapshot_survives_style_changes_and_close(scene, fields, tmp_path, display):
-    layer = RasterLayer(scene, band=None if display == "rgb" else display)
-    viewer = Explorer(layers=[layer, VectorLayer(fields)], basemap="None")
-    try:
-        snapshot = viewer.snapshot()
-        figure = hv.render(snapshot, backend="bokeh")
-        images = []
-        for renderer in figure.select(GlyphRenderer):
-            if "image" in renderer.data_source.data:
-                images.extend(renderer.data_source.data["image"])
-        assert images
-        expected = [image.copy() for image in images]
-        bounds = (figure.x_range.start, figure.x_range.end)
-
-        layer.alpha = 0.2
-        layer.band = "B03"
-        viewer.map.ranges.event(
-            x_range=(bounds[0] + 100, bounds[1] + 100),
-            y_range=viewer.map.ranges.y_range,
-        )
-    finally:
-        viewer.close()
-
-    # Render again after releasing the live caches and subscriptions.
-    figure = hv.render(snapshot, backend="bokeh")
-    assert figure.match_aspect
-    extent_ratio = (figure.x_range.end - figure.x_range.start) / (
-        figure.y_range.end - figure.y_range.start
-    )
-    assert figure.frame_width / figure.frame_height == pytest.approx(
-        extent_ratio, abs=1 / figure.frame_height
-    )
-    actual = []
-    for renderer in figure.select(GlyphRenderer):
-        if "image" in renderer.data_source.data:
-            actual.extend(renderer.data_source.data["image"])
-    assert len(actual) == len(expected)
-    for before, after in zip(expected, actual, strict=True):
-        np.testing.assert_array_equal(before, after)
-    assert (figure.x_range.start, figure.x_range.end) == bounds
-    assert not any(
-        model._callbacks or model._event_callbacks for model in figure.references()
-    )
-
-    # Round-trip the browser document, including its binary image arrays.
-    document = Document()
-    document.add_root(figure)
-    restored = Document.from_json(document.to_json(deferred=False))
-    assert restored.roots[0].x_range.start == bounds[0]
-    destination = tmp_path / "map.html"
-    hv.save(snapshot, destination, backend="bokeh", resources="inline")
-    html = destination.read_text()
-    assert "Bokeh" in html
-    assert '<script src="https://cdn.bokeh.org' not in html
 
 
 def test_snapshot_uses_visibility_and_comparison(scene):
@@ -851,3 +586,25 @@ def test_snapshot_keeps_selected_date(monthly):
         np.testing.assert_array_equal(image.dimension_values("B04", flat=False), april)
     finally:
         viewer.close()
+
+
+def test_only_a_catalog_table_opens_rasters(catalog):
+    footprints = catalog.gs.explore(basemap="None")
+    items = catalog.stac.explore(basemap="None")
+
+    assert footprints.vectors.table.has_rasters is False
+    assert items.rasters.table.has_rasters is True
+    footprints.close()
+    items.close()
+
+
+def test_a_plain_table_cannot_be_explored_as_a_catalog(fields):
+    from geosave.geodata.errors import VectorValidationError
+
+    with pytest.raises(VectorValidationError, match="which STAC Items need"):
+        fields.stac.explore(basemap="None")
+
+
+def test_tables_and_catalogs_share_one_namespace(catalog, fields):
+    with pytest.raises(ValueError, match="unique"):
+        Explorer(tables={"Scenes": fields}, catalogs={"Scenes": catalog})

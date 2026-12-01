@@ -32,13 +32,3 @@ def create_layers(items: Iterable[GeoData | Layer]) -> list[Layer]:
     for data in items:
         layers.append(create_layer(data))
     return layers
-
-
-__all__ = [
-    "GeoData",
-    "Layer",
-    "RasterLayer",
-    "VectorLayer",
-    "create_layer",
-    "create_layers",
-]

@@ -7,9 +7,4 @@ of the figure, with each name and colour shown once.
 
 import holoviews as hv
 
-from .raster import draw_raster
-from .vector import draw_vector
-
 hv.extension("matplotlib")
-
-__all__ = ["draw_raster", "draw_vector"]

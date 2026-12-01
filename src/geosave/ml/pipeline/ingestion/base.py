@@ -1,40 +1,33 @@
-"""Contract for a reader of one raster collection, and the ingest stage's output."""
+"""Contract for a builder of one raster from an external system."""
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
-from typing import Any
 
 import xarray as xr
 
-from geosave.geodata import GeoRegion
+from geosave.geodata.core.region import GeoRegion
 
 
-@dataclass(frozen=True)
-class IngestOutput:
-    """What the ingest stage hands the preprocessor: every collection in one tree.
+class RasterIngestor(ABC):
+    """A builder of one collection's raster over a region, from an external system.
+
+    An ingestor returns one lazy Dataset with every band it loads, such as
+    Sentinel-2 reflectance with its SCL. The pipeline places that Dataset in
+    its raster tree as the leaf `name`, beside the other ingestors' leaves, and
+    stages the tree when it is too large for memory.
 
     Attributes:
-        sources: One child per collection, in memory or reopened lazily from
-            the run's store.
-        metadata: Values a custom stage adds for a later one.
+        name: Name of the collection's leaf in the raster tree.
     """
 
-    sources: xr.DataTree
-    metadata: dict[str, Any] = field(default_factory=dict)
-
-
-class Ingestor(ABC):
-    """A reader of one collection's rasters over a region.
-
-    Each ingestor returns its own subtree under its name, lazily, so a
-    pipeline puts several side by side under one root and decides whether
-    to load them into memory or stage them.
-    """
+    name: str
 
     @abstractmethod
-    def __call__(self, region: GeoRegion) -> xr.DataTree:
-        """Read the collection over a region, lazily.
+    def __call__(self, region: GeoRegion) -> xr.Dataset:
+        """Build the collection's raster over a region.
 
         Args:
             region: Place and time span to read.
+
+        Returns:
+            One lazy Dataset `(time, y, x)`, one variable per band.
         """

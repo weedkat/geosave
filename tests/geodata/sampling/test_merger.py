@@ -7,16 +7,11 @@ import numpy as np
 import pytest
 import xarray as xr
 from odc.geo.geobox import GeoBox
-from odc.geo.geom import Geometry
-from shapely import Polygon
 
 import geosave as gs
-from geosave.geodata.sampling import (
-    ChipLocation,
-    RasterChipper,
-    RasterMerger,
-    create_chip_weights,
-)
+from geosave.geodata.sampling.layout import ChipLocation
+from geosave.geodata.sampling.chipper import RasterChipper
+from geosave.geodata.sampling.merger import RasterMerger, create_chip_weights
 from tests.geodata.sampling.conftest import GRID, build_scene, build_tree
 from tests.geodata.sampling.test_chipper import SMALL_GRID
 
@@ -108,7 +103,7 @@ def test_overlaps_average_and_uncovered_pixels_are_nan():
 
 
 @pytest.mark.parametrize("window", ["boxcar", "hann"])
-def test_overlapping_logits_use_the_chosen_window_before_decoding(window):
+def test_overlapping_logits_are_weighted_by_the_merge_window(window):
     chips = RasterChipper([build_tree(times=None)], size=4, overlap=2)
     merger = RasterMerger(chips, window=window)
     locations = iter(chips)
@@ -256,15 +251,3 @@ def test_a_staged_merger_refuses_an_existing_store(tmp_path):
 
     with pytest.raises(FileExistsError):
         RasterMerger(chips, store=tmp_path).add(location, chip_scores(location, 4))
-
-
-def test_the_merged_raster_declares_its_source_extent():
-    triangle = Geometry(Polygon(GRID.extent.exterior.coords[:3]), GRID.crs)
-    tree = build_tree(times=None)
-    tree["image"] = tree["image"].to_dataset().gs.write_extent(triangle)
-    chips = RasterChipper(tree, size=4)
-
-    (merged,) = merge_scores(chips)
-
-    assert chips.sources[0].extent == triangle
-    assert merged.gs.extent == triangle

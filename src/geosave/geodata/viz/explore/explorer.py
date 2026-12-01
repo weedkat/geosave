@@ -23,7 +23,7 @@ from .layers import (
 from .page import create_page
 from .comparison import Comparison
 from .page.map import BASEMAPS, Map
-from .page.table import AttributeTables
+from .page.table import AttributeTable, AttributeTables
 from .page.sidebar import LayerDetails, LayerList
 from .server import serve_explorer, stop_explorer
 
@@ -57,21 +57,30 @@ class Explorer(Viewer):
         *,
         layers: Sequence[Layer] = (),
         tables: Mapping[str, gpd.GeoDataFrame] | None = None,
+        catalogs: Mapping[str, gpd.GeoDataFrame] | None = None,
         basemap: str | None = None,
         height: int = 600,
     ):
-        """Show configured layers and independently browsable feature tables.
+        """Show configured layers and independently browsable tables.
 
         Args:
             layers: RasterLayer or VectorLayer objects displayed immediately.
-            tables: Named GeoDataFrames. No rows are selected initially.
-                Selecting rows displays their footprints; the Raster control
-                opens supported Item assets separately.
+            tables: Named GeoDataFrames. No rows are selected initially;
+                selecting rows displays their footprints.
+            catalogs: Named STAC Item tables, browsed like `tables`; the
+                Raster control also opens a row's raster assets.
             basemap: Basemap name; None uses Light.
             height: Inline page height in pixels. Served pages fill the browser.
+
+        Raises:
+            ValueError: Nothing is given to show, or two tables share a name.
+            VectorValidationError: A catalog's rows are not STAC Items.
         """
-        if not layers and not tables:
-            raise ValueError("an explorer needs layers or tables")
+        if not layers and not tables and not catalogs:
+            raise ValueError("an explorer needs layers, tables or catalogs")
+        repeated = (tables or {}).keys() & (catalogs or {}).keys()
+        if repeated:
+            raise ValueError(f"table names must be unique: {sorted(repeated)}")
         if any(not isinstance(layer, Layer) for layer in layers):
             raise TypeError("layers must contain RasterLayer or VectorLayer objects")
         backend = hv.Store.current_backend
@@ -95,7 +104,12 @@ class Explorer(Viewer):
         # The parts of the page that keep state of their own.
         self.status = pn.ui.Alert("", alert_type="danger", visible=False)
         self.comparison = Comparison()
-        self.tables = AttributeTables(self, tables or {})
+        self.vectors = AttributeTables(
+            self, tables or {}, title="Vectors", catalog=False
+        )
+        self.rasters = AttributeTables(
+            self, catalogs or {}, title="Rasters", catalog=True
+        )
         self.map = Map(self, height)
         self.details = LayerDetails(self)
         self.layer_list = LayerList(self)
@@ -167,7 +181,7 @@ class Explorer(Viewer):
             self.added_layers = remaining
             return
 
-        for table in self.tables.tables.values():
+        for table in self.list_tables():
             if layer is table.footprints:
                 table.selection = []
                 return
@@ -184,20 +198,30 @@ class Explorer(Viewer):
         if not isinstance(other, Explorer):
             return NotImplemented
 
-        overlap = self.tables.tables.keys() & other.tables.tables.keys()
+        overlap = {*self.vectors.tables, *self.rasters.tables} & {
+            *other.vectors.tables,
+            *other.rasters.tables,
+        }
         if overlap:
             raise ValueError(f"table names must be unique: {sorted(overlap)}")
         # Table composition needs the original records as well as selections.
-        frames = {}
+        tables = {}
+        catalogs = {}
         for viewer in (self, other):
-            for name, table in viewer.tables.tables.items():
-                frames[name] = table.data
+            for name, table in viewer.vectors.tables.items():
+                tables[name] = table.data
+            for name, table in viewer.rasters.tables.items():
+                catalogs[name] = table.data
         layers = []
         for viewer in (self, other):
             for layer in viewer.added_layers:
                 layers.append(layer.copy())
         combined = Explorer(
-            layers=layers, tables=frames, basemap=self.basemap, height=self.height
+            layers=layers,
+            tables=tables,
+            catalogs=catalogs,
+            basemap=self.basemap,
+            height=self.height,
         )
         self._copy_tables(combined)
         other._copy_tables(combined)
@@ -206,35 +230,46 @@ class Explorer(Viewer):
     def copy(self) -> Explorer:
         """Copy presentation state without reopening any raster assets."""
         layers = [layer.copy() for layer in self.added_layers]
-        frames = {}
-        for name, table in self.tables.tables.items():
-            frames[name] = table.data
+        tables = {}
+        for name, table in self.vectors.tables.items():
+            tables[name] = table.data
+        catalogs = {}
+        for name, table in self.rasters.tables.items():
+            catalogs[name] = table.data
         copied = Explorer(
-            layers=layers, tables=frames, basemap=self.basemap, height=self.height
+            layers=layers,
+            tables=tables,
+            catalogs=catalogs,
+            basemap=self.basemap,
+            height=self.height,
         )
         self._copy_tables(copied)
-        copied.tables._tabs.active = self.tables._tabs.active
+        copied.vectors._tabs.active = self.vectors._tabs.active
+        copied.rasters._tabs.active = self.rasters._tabs.active
         return copied
 
     def _copy_tables(self, viewer: Explorer) -> None:
-        for name, table in self.tables.tables.items():
-            copied = viewer.tables.tables[name]
-            copied.footprints.param.update(
-                column=table.footprints.column,
-                color=table.footprints.color,
-                alpha=table.footprints.alpha,
-                visible=table.footprints.visible,
-                period=table.footprints.period,
-            )
-            copied.filters = list(table.filters)
-            copied.sorters = list(table.sorters)
-            copied.page_size = table.page_size
-            copied.page = table.page
-            copied.selection = list(table.selection)
-            copied.rasters = {
-                position: raster.copy() for position, raster in table.rasters.items()
-            }
-            copied.raster_rows = list(table.rasters)
+        sections = ((self.vectors, viewer.vectors), (self.rasters, viewer.rasters))
+        for source, target in sections:
+            for name, table in source.tables.items():
+                copied = target.tables[name]
+                copied.footprints.param.update(
+                    column=table.footprints.column,
+                    color=table.footprints.color,
+                    alpha=table.footprints.alpha,
+                    visible=table.footprints.visible,
+                    period=table.footprints.period,
+                )
+                copied.filters = list(table.filters)
+                copied.sorters = list(table.sorters)
+                copied.page_size = table.page_size
+                copied.page = table.page
+                copied.selection = list(table.selection)
+                copied.rasters = {
+                    position: raster.copy()
+                    for position, raster in table.rasters.items()
+                }
+                copied.raster_rows = list(table.rasters)
 
     @property
     def layers_by_label(self) -> dict[str, Layer]:
@@ -249,10 +284,9 @@ class Explorer(Viewer):
             layers_by_label[label] = layer
         return layers_by_label
 
-    @property
-    def table(self):
-        """Return the table in the active tab."""
-        return self.tables.table
+    def list_tables(self) -> list[AttributeTable]:
+        """Return every table: the vector tables, then the raster catalogs."""
+        return [*self.vectors.tables.values(), *self.rasters.tables.values()]
 
     @property
     def region(self) -> Geometry | None:
@@ -280,7 +314,11 @@ class Explorer(Viewer):
         return shapes
 
     def _list_shown_layers(self) -> list[Layer]:
-        return [*self.added_layers, *self.tables.selected_layers()]
+        return [
+            *self.added_layers,
+            *self.vectors.selected_layers(),
+            *self.rasters.selected_layers(),
+        ]
 
     def _show_layers(self, *_: Any) -> None:
         self.layers = self._list_shown_layers()
@@ -418,7 +456,7 @@ class Explorer(Viewer):
             OSError: Another program listens on `port`.
 
         Examples:
-            >>> explorer = catalog.gs.explore()
+            >>> explorer = catalog.stac.explore()
             >>> server = explorer.serve()
             >>> explorer.stop()
         """
@@ -469,7 +507,8 @@ class Explorer(Viewer):
         # callbacks only, never widgets or the pane.
         self.is_closed = True
         self.map.release()
-        self.tables.release()
+        self.vectors.release()
+        self.rasters.release()
         self.details.release()
         self.layer_list.release()
         for watcher in self._watchers:

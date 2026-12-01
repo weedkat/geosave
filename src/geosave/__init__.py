@@ -1,104 +1,81 @@
-"""GeoSave's geodata surface, reached as `gs.open_raster` and `gs.open_vector`.
+"""GeoSave's data management namespace, imported as `gs` like `np` and `pd`.
 
-Importing the package imports `geodata`, which registers the `gs` accessor on
-xarray objects and GeoDataFrames, so `.gs` works right after
-`import geosave as gs`. torch and the viz stack stay unloaded until a
-member that needs them is called; `features` and `stac` load on first
-use.
+Importing the package registers the `gs` accessor on xarray objects and
+GeoDataFrames and the `stac` accessor on catalogs, so `.gs` works right after
+`import geosave as gs`. STAC, features and the Explorer load on first use;
+torch never loads. Model code is imported from `geosave.ml`.
 
 Examples:
     >>> import geosave as gs
-    >>> gs.open_raster("scene.tif").gs.variables
+    >>> scene = gs.open_raster("scene.tif")
+    >>> scene.gs.variables
     ('B04', 'B08')
 """
 
-from typing import TYPE_CHECKING
+from importlib import import_module
+from typing import TYPE_CHECKING, Any
 
-from geosave.geodata import (
-    RasterChipper,
-    RasterMerger,
-    collate,
-    iter_samples,
-    DataArray,
-    Dataset,
-    DataTree,
-    GeoRegion,
-    GeoCatalog,
-    GeoDataArray,
-    GeoDataFrame,
-    GeoDataset,
-    GeoDataTree,
-    GeoCatalogItem,
-    attrs,
-    class_percent,
-    configure_gdal,
-    io,
-    open_raster,
-    open_raster_tree,
-    open_vector,
-    random_crop,
-    summary,
-)
+from geosave.geodata import attrs, io
+from geosave.geodata.core.region import GeoRegion
+from geosave.geodata.core.raster.utils.statistics import class_percent, summary
+from geosave.geodata.io.openers import open_raster, open_raster_tree, open_vector
+from geosave.geodata.io.gdal_env import configure_gdal
+from geosave.geodata.sampling.batching import collate
+from geosave.geodata.sampling.chipper import RasterChipper
+from geosave.geodata.sampling.merger import RasterMerger
+from geosave.geodata.sampling.temporal import iter_samples
+from geosave.geodata.sampling.crop import random_crop
+
+if TYPE_CHECKING:
+    from geosave.geodata import features, stac
+    from geosave.geodata.stac import StacClient, StacQuery
+    from geosave.geodata.viz.explore.explorer import Explorer
+
+# Names whose dependencies are heavy, by the module that defines them.
+_LAZY = {
+    "features": "geosave.geodata.features",
+    "stac": "geosave.geodata.stac",
+    "StacClient": "geosave.geodata.stac",
+    "StacQuery": "geosave.geodata.stac",
+    "Explorer": "geosave.geodata.viz.explore.explorer",
+}
 
 __all__ = [
-    "DataArray",
-    "DataTree",
-    "Dataset",
-    "GeoDataFrame",
+    "Explorer",
     "GeoRegion",
-    "GeoDataArray",
-    "GeoDataset",
-    "GeoDataTree",
-    "GeoCatalog",
     "RasterChipper",
     "RasterMerger",
-    "collate",
-    "iter_samples",
-    "GeoCatalogItem",
     "StacClient",
     "StacQuery",
-    "create_catalog",
-    "StacItem",
     "attrs",
+    "class_percent",
+    "collate",
     "configure_gdal",
     "features",
     "io",
+    "iter_samples",
     "open_raster",
     "open_raster_tree",
     "open_vector",
     "random_crop",
     "stac",
-    "class_percent",
     "summary",
 ]
 
-# These bring their own heavy dependencies, so they load on first use.
-_LAZY = (
-    "StacClient",
-    "StacQuery",
-    "features",
-    "stac",
-    "create_catalog",
-    "StacItem",
-)
 
-if TYPE_CHECKING:
-    from geosave.geodata import StacClient, StacQuery, features, stac
-    from geosave.geodata.stac import StacItem, create_catalog
-
-
-def __getattr__(name: str) -> object:
-    """Fetch `StacClient`, `StacQuery`, `features` or `stac` from `geodata` on first use.
+def __getattr__(name: str) -> Any:
+    """Import a heavy public name on first use.
 
     Raises:
-        AttributeError: `name` is not part of the public surface.
+        AttributeError: `name` is not part of the public namespace.
     """
     if name not in _LAZY:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
-    from geosave import geodata
-
-    return getattr(geodata, name)
+    module = import_module(_LAZY[name])
+    if module.__name__.endswith(f".{name}"):
+        return module
+    return getattr(module, name)
 
 
 def __dir__() -> list[str]:

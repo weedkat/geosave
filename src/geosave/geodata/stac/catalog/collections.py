@@ -13,7 +13,7 @@ from .layout import FOOTER_KEY
 if TYPE_CHECKING:
     import pystac
 
-    from geosave.geodata import GeoDataFrame
+    from geosave.geodata.typing import GeoDataFrame
 
 # Links that place a Collection in a catalog tree; they do not define it.
 NAVIGATION_RELS = ("self", "root", "parent", "child", "item")
@@ -123,7 +123,7 @@ def concat_catalogs(catalogs: Sequence[gpd.GeoDataFrame]) -> GeoDataFrame:
         ValueError: No table is given, or two define one Collection differently.
 
     Examples:
-        >>> concat_catalogs([optical_rows, radar_rows]).gs.collections.keys()
+        >>> concat_catalogs([optical_rows, radar_rows]).stac.collections.keys()
         dict_keys(['optical', 'radar'])
     """
     if not catalogs:

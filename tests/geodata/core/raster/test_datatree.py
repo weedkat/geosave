@@ -7,7 +7,7 @@ import pandas as pd
 import pytest
 import xarray as xr
 
-from geosave.geodata import open_raster_tree
+from geosave.geodata.io.openers import open_raster_tree
 from geosave.geodata.errors import RasterValidationError
 from tests.conftest import build_tree
 from geosave.geodata.io import storage
@@ -16,10 +16,6 @@ from tests.geodata.conftest import (
     build_raster,
 )
 from tests.conftest import place
-
-from shapely import from_wkt
-from odc.geo.geom import Geometry
-from shapely import Polygon
 
 
 def test_to_dataset_inherits_coordinates_and_attrs_without_reading_pixels():
@@ -331,18 +327,6 @@ def test_grouped_tree_store_preserves_metadata_ownership_and_merge(
         assert raster.gs.geobox == source.gs.geobox
 
 
-def build_stac_layout():
-    """One collection, one Item, two assets: a STAC tree layout."""
-    scene = build_raster()
-    return xr.DataTree.from_dict(
-        {
-            "s2/item-a": xr.Dataset(coords={"time": np.datetime64("2025-06-01", "ns")}),
-            "s2/item-a/red": scene[["red"]],
-            "s2/item-a/nir": scene[["nir"]],
-        }
-    )
-
-
 def test_georeferenced_validation_checks_each_node():
     from geosave.geodata.errors import RasterValidationError
 
@@ -559,20 +543,6 @@ def test_a_reprojected_tree_chips_every_leaf_by_one_window():
     assert times == np.datetime64("2025-06-06")
 
 
-@pytest.fixture
-def city():
-    return Geometry(from_wkt("POLYGON ((13 52, 14 52, 13 53, 13 52))"), "EPSG:4326")
-
-
-def test_a_dataset_unions_variable_extents(city):
-    left = build_raster()[["red"]].gs.write_extent(city)
-    other = Geometry(from_wkt("POLYGON ((15 52, 16 52, 15 53, 15 52))"), "EPSG:4326")
-    right = build_raster()[["nir"]].gs.write_extent(other.to_crs("EPSG:3857"))
-    dataset = xr.Dataset({"red": left.red, "nir": right.nir})
-    expected = city.union(other)
-    assert dataset.gs.region.extent.geom.equals_exact(expected.geom, 1e-8)
-
-
 def test_tree_requires_raster_leaves_and_accepts_a_root_raster():
     from geosave.geodata.errors import RasterValidationError
 
@@ -601,7 +571,9 @@ def test_a_tree_converts_to_tensors_that_carry_their_grid():
     mask = (build_raster()[["red"]] > 1500).astype("uint8").rename(red="cover")
     tree = xr.DataTree.from_dict({"image": scene, "label": mask})
 
-    pixels, context = tree.gs.to_tensor(context={"transform": "transform", "crs": "crs"})
+    pixels, context = tree.gs.to_tensor(
+        context={"transform": "transform", "crs": "crs"}
+    )
 
     assert list(pixels) == ["image", "label"]
     assert list(context) == ["transform", "crs"]
@@ -624,7 +596,7 @@ def test_a_tree_converts_to_tensors_that_carry_their_grid():
 
 def test_context_names_add_their_readers_tensors():
     torch = pytest.importorskip("torch")
-    from geosave.geodata import CONTEXT_READERS
+    from geosave.geodata.core.raster.utils.context import CONTEXT_READERS
 
     scene = build_raster(times=2)
     tree = xr.DataTree.from_dict({"image": scene})
@@ -640,7 +612,7 @@ def test_context_names_add_their_readers_tensors():
 
 
 def test_a_tree_reads_pixels_by_node_path_and_context_by_key():
-    from geosave.geodata import CONTEXT_READERS
+    from geosave.geodata.core.raster.utils.context import CONTEXT_READERS
 
     scene = build_raster(times=2).astype("float32")
     mask = (build_raster()[["red"]] > 1500).astype("uint8").rename(red="cover")
@@ -791,9 +763,8 @@ def test_validation_requires_grid_coordinates_on_each_leaf(coordinates):
         tree.gs.validate()
 
 
-def test_crop_to_grid_clips_shared_extent_at_its_owner():
+def test_crop_to_grid_keeps_shared_group_attrs_at_their_owner():
     source = build_raster().chunk()
-    source = source.gs.write_extent(source.gs.geobox.extent)
     shared = xr.Dataset(
         coords={"platform": "sentinel-2"}, attrs={**source.attrs, "license": "CC0"}
     )
@@ -809,7 +780,6 @@ def test_crop_to_grid_clips_shared_extent_at_its_owner():
     )
     assert cropped["image"].attrs == {}
     assert cropped.attrs["license"] == "CC0"
-    assert cropped.attrs["extent"] == source.gs.crop_to_grid(target).attrs["extent"]
     xr.testing.assert_identical(cropped.platform, tree.platform)
     xr.testing.assert_identical(tree, before)
 
@@ -863,20 +833,3 @@ def test_tree_spatial_dims_are_those_of_the_shared_geobox():
     tree = xr.DataTree.from_dict({"/image": raster, "/label": raster[["red"]]})
 
     assert tree.gs.spatial_dims == ("y", "x")
-
-
-def test_tree_extent_is_the_union_of_its_leaves():
-    raster = build_raster()
-    grid = raster.gs.geobox.extent
-    corners = grid.exterior.coords
-    lower = Geometry(Polygon(corners[:3]), grid.crs)
-    upper = Geometry(Polygon([corners[0], corners[2], corners[3]]), grid.crs)
-    tree = xr.DataTree.from_dict(
-        {
-            "image": raster.gs.write_extent(lower),
-            "label": raster[["red"]].gs.write_extent(upper),
-        }
-    )
-
-    assert tree.gs.extent.area == pytest.approx(grid.area)
-    assert xr.DataTree.from_dict({"image": raster}).gs.extent is None

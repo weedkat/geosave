@@ -13,8 +13,8 @@ import xarray as xr
 from odc.geo.geobox import GeoBox
 from odc.geo.xr import xr_coords
 
-from geosave.geodata import configure_gdal
-from geosave.geodata.stac.catalog import create_catalog
+from geosave.geodata.io.gdal_env import configure_gdal
+from geosave.geodata.stac.catalog.items import create_catalog
 from tests.conftest import build_dataset as build
 from tests.conftest import build_tree
 from geosave.geodata.io import storage
@@ -85,7 +85,7 @@ def create_file_items(
     from datetime import datetime as DateTime
 
     import pystac
-    from geosave.geodata import open_raster
+    from geosave.geodata.io.openers import open_raster
 
     with ExitStack() as opened:
         groups = {}

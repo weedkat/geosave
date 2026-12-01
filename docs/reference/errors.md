@@ -1,12 +1,8 @@
-# Errors and warnings
+# geosave.errors
 
-Exceptions stop an operation. Warnings describe an operation that continues with
-a data loss or an assumption. Standard dependency exceptions can also propagate.
+Exceptions and warnings, for callers that handle them separately.
 
-## Exceptions
-
-::: geosave.geodata.errors
-
-## Warnings
-
-::: geosave.geodata.warnings
+::: geosave.errors
+    options:
+      show_root_heading: false
+      show_submodules: false

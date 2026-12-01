@@ -1,30 +1,4 @@
-from typing import TYPE_CHECKING, assert_type
-
-from geosave.geodata.stac.catalog import create_catalog
-
-
-if TYPE_CHECKING:
-    import pystac
-
-    from geosave import GeoCatalog, open_vector
-    from geosave.geodata import Dataset
-    from geosave.geodata.core import GeoCatalogItem
-    from geosave.geodata.io.vector import geoparquet, ogr
-
-    def check_row_reader(row: GeoCatalogItem) -> None:
-        assert_type(row.to_item(), pystac.Item)
-
-    def check_accessors(item: pystac.Item) -> None:
-        catalog = create_catalog([item])
-        assert_type(catalog.gs, GeoCatalog)
-        assert_type(catalog.gs.to_items(), list[pystac.Item])
-        assert_type(catalog.gs.to_dataset(), Dataset)
-
-        # File readers retain the same accessor for feature and Item rows.
-        assert_type(open_vector("items.parquet").gs, GeoCatalog)
-        assert_type(geoparquet.open_geoparquet("items.parquet").gs, GeoCatalog)
-        ogr.open_geojson("plots.geojson").gs.crs
-        ogr.open_geopackage("plots.gpkg").gs.crs
+"""Importing geosave registers the accessors on the native classes."""
 
 
 def test_native_containers_dispatch_in_a_fresh_process():
@@ -40,7 +14,13 @@ def test_native_containers_dispatch_in_a_fresh_process():
         import xarray as xr
         from shapely.geometry import box, mapping
         import geosave as gs
-        from geosave.geodata.stac.catalog import create_catalog
+        from geosave.geodata.core.raster.dataarray import GeoDataArray
+        from geosave.geodata.core.raster.dataset import GeoDataset
+        from geosave.geodata.core.raster.datatree import GeoDataTree
+        from geosave.geodata.core.vector.catalog import GeoCatalog
+        from geosave.geodata.core.vector.item import GeoItem
+        from geosave.geodata.core.vector.record import GeoRecord
+        from geosave.geodata.core.vector.vector import GeoVector
 
         band = xr.DataArray(np.zeros((2, 2)), dims=("y", "x"))
         dataset = band.to_dataset(name="red")
@@ -50,14 +30,18 @@ def test_native_containers_dispatch_in_a_fresh_process():
                           bbox=[0, 0, 1, 1], datetime=datetime(2024, 1, 1, tzinfo=UTC),
                           properties={}, collection="image")
         item.add_asset("image", pystac.Asset(href="/data/image.tif"))
-        catalog = create_catalog([item])
-        for value, accessor in [(band, gs.GeoDataArray), (dataset, gs.GeoDataset),
-                                (tree, gs.GeoDataTree), (vector, gs.GeoCatalog),
-                                (catalog, gs.GeoCatalog),
-                                (catalog.iloc[0], gs.GeoCatalogItem)]:
+        catalog = gs.stac.create_catalog([item])
+        for value, accessor in [(band, GeoDataArray), (dataset, GeoDataset),
+                                (tree, GeoDataTree), (vector, GeoVector),
+                                (catalog, GeoVector),
+                                (catalog.iloc[0], GeoRecord)]:
             assert type(value.gs) is accessor
+        # Every vector has `stac`; its operations validate the Item columns.
+        assert type(vector.stac) is GeoCatalog
+        assert type(catalog.stac) is GeoCatalog
+        assert type(catalog.iloc[0].stac) is GeoItem
         assert isinstance(catalog, gpd.GeoDataFrame)
-        assert type(catalog.iloc[:0].gs) is gs.GeoCatalog
-        assert type(vector.iloc[:0].gs) is gs.GeoCatalog
+        assert type(catalog.iloc[:0].stac) is GeoCatalog
+        assert type(vector.iloc[:0].gs) is GeoVector
     """)
     subprocess.run([sys.executable, "-c", code], check=True)

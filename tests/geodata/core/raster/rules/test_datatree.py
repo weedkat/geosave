@@ -9,6 +9,7 @@ from geosave.geodata.core.raster.rules.datatree import (
     same_chunks,
     compatible_concat,
     compatible_merge,
+    one_level,
     splittable,
 )
 from geosave.geodata.errors import RasterValidationError
@@ -195,3 +196,23 @@ def test_same_chunks_names_the_nodes_chunked_another_way():
     )
     with pytest.raises(RasterValidationError, match=r"chunked 2 ways \(image; label\)"):
         same_chunks(mixed)
+
+
+def test_one_level_accepts_one_raster_leaf_per_child_of_the_root():
+    tree = xr.DataTree.from_dict({"s2": build_raster(), "dem": build_raster()})
+
+    assert tree.gs.validate(one_level) is None
+
+
+def test_one_level_refuses_a_group_and_names_it():
+    tree = build_raster().gs.to_tree("s2", groups={"image": ["red", "nir"]})
+
+    with pytest.raises(RasterValidationError, match="group") as error:
+        tree.gs.validate(one_level)
+
+    assert error.value.path == "s2"
+
+
+def test_one_level_refuses_a_raster_on_the_root():
+    with pytest.raises(RasterValidationError, match="root"):
+        xr.DataTree(build_raster()).gs.validate(one_level)

@@ -14,16 +14,11 @@ import geopandas as gpd
 import orjson
 from stac_geoparquet.arrow import to_parquet
 
+from geosave.geodata.core.vector.rules.catalog import stac_collections
 from geosave.geodata.io import storage
 from geosave.geodata.io.vector import geoparquet
-from geosave.geodata.stac.catalog import (
-    FOOTER_KEY,
-    read_collections,
-    stac_collections,
-    stac_items,
-    to_arrow,
-    write_collections,
-)
+from geosave.geodata.stac.catalog.layout import FOOTER_KEY, to_arrow
+from geosave.geodata.stac.catalog.collections import read_collections, write_collections
 
 if TYPE_CHECKING:
     import pystac
@@ -43,7 +38,7 @@ def write_stac_geoparquet(
 ) -> UPath:
     """Write an item table as one stac-geoparquet file.
 
-    Selected by `rows.gs.to_geoparquet` from its catalog metadata. Rows are
+    Called by `rows.stac.to_geoparquet`. Rows are
     written as they are, with their absolute asset hrefs, so any
     stac-geoparquet reader locates the assets. The table's Collections,
     reconciled with any supplied definitions, go in the file's footer
@@ -70,7 +65,7 @@ def write_stac_geoparquet(
         >>> write_stac_geoparquet(catalog, "data/forest.parquet")
         PosixUPath('data/forest.parquet')
     """
-    stac_items(rows)
+    rows.stac.validate()
     stored_collections = select_stored_collections(rows, collections)
     parquet_options = resolve_parquet_options(**write_options)
     row_group_size = parquet_options.pop("row_group_size", None)
@@ -127,7 +122,7 @@ def select_stored_collections(
     stated.extend(collections or ())
     described = rows.copy()
     write_collections(described, stated)
-    stac_collections(described)
+    described.stac.validate(stac_collections)
 
     named = set()
     if "collection" in rows:

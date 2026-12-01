@@ -10,7 +10,9 @@ import pytest
 import xarray as xr
 from dask.callbacks import Callback
 
-from geosave.geodata.sampling import ChipLocation, RasterChipper, iter_samples
+from geosave.geodata.sampling.layout import ChipLocation
+from geosave.geodata.sampling.chipper import RasterChipper
+from geosave.geodata.sampling.temporal import iter_samples
 from geosave.geodata.sampling.temporal import (
     choose_bucket_positions,
     find_filled_buckets,
@@ -47,13 +49,15 @@ def test_sequences_and_single_raster_or_stream_preserve_the_element_type():
         ("last", [["06-28", "07-23"], ["09-11", "10-21"]]),
     ],
 )
-def test_a_slot_keeps_one_observation_and_an_empty_slot_ends_a_window(keep, expected):
+def test_a_bucket_keeps_one_observation_and_an_empty_bucket_ends_a_sample(
+    keep, expected
+):
     windows = iter_samples([build_tree()], "MS", size=2, keep=keep)
 
     assert [format_times(w["image"]) for w in windows] == expected
 
 
-def test_stride_spaces_the_windows():
+def test_stride_spaces_the_samples():
     single = iter_samples([build_tree()], "MS")
     assert [format_times(w["image"]) for w in single] == [
         ["06-28"],
@@ -66,7 +70,7 @@ def test_stride_spaces_the_windows():
     assert [format_times(w["image"]) for w in pairs] == [["06-28", "07-23"]]
 
 
-def test_a_dataset_and_a_dataarray_split_into_lazy_windows():
+def test_a_dataset_and_a_dataarray_split_into_lazy_samples():
     scene = build_scene()
     scene = scene.assign_coords(
         start_datetime=("time", DATES), end_datetime=("time", DATES)
@@ -94,7 +98,7 @@ def test_a_dataset_and_a_dataarray_split_into_lazy_windows():
     ]
 
 
-def test_a_tree_windows_its_dated_nodes_and_keeps_static_ones_whole():
+def test_a_tree_samples_its_dated_nodes_and_keeps_static_ones_whole():
     tree = build_tree()
 
     windows = list(iter_samples([tree], "MS", size=2))
@@ -104,7 +108,7 @@ def test_a_tree_windows_its_dated_nodes_and_keeps_static_ones_whole():
     assert dict(windows[1]["label"].sizes) == {"y": 10, "x": 10}
 
 
-def test_windows_need_a_shared_datetime_time_dimension():
+def test_samples_need_a_shared_datetime_time_dimension():
     with pytest.raises(ValueError, match="time"):
         next(iter_samples([build_scene(times=None)], "MS"))
     with pytest.raises(ValueError, match="time"):
@@ -118,7 +122,7 @@ def test_windows_need_a_shared_datetime_time_dimension():
         next(iter_samples(observations, "MS"))
 
 
-def test_stopping_after_one_window_slices_only_one_tree(monkeypatch):
+def test_stopping_after_one_sample_slices_only_one_tree(monkeypatch):
     tree = build_tree()
     slices = []
     original = xr.DataTree.map_over_datasets
@@ -135,7 +139,7 @@ def test_stopping_after_one_window_slices_only_one_tree(monkeypatch):
     assert len(slices) == 1
 
 
-def test_windowing_requires_a_datetime_dimension_but_keeps_scalar_dated_leaves():
+def test_sampling_requires_a_datetime_dimension_but_keeps_scalar_dated_leaves():
     scene = build_scene()
     static = scene.isel(time=0)
     tree = xr.DataTree.from_dict({"image": scene, "label": static})
@@ -181,7 +185,7 @@ def test_sampling_keeps_source_positions_on_a_shared_unsorted_timeline():
         )
 
 
-def test_independent_timelines_meet_by_slot_without_reading_pixels():
+def test_independent_timelines_meet_by_bucket_without_reading_pixels():
     source = build_raster(times=2).chunk()
     tree = xr.DataTree.from_dict({"a": source, "b": source.isel(time=[1, 0])})
 
@@ -206,7 +210,7 @@ def build_sensors() -> xr.DataTree:
     )
 
 
-def test_sensors_on_their_own_dates_share_monthly_slots():
+def test_sensors_on_their_own_dates_share_monthly_buckets():
     windows = list(iter_samples(build_sensors(), "MS", size=2))
 
     assert len(windows) == 1
@@ -215,7 +219,7 @@ def test_sensors_on_their_own_dates_share_monthly_slots():
     assert dict(windows[0]["label"].to_dataset().sizes) == {"y": 10, "x": 10}
 
 
-def test_a_slot_empty_in_one_sensor_skips_or_refuses_the_window():
+def test_a_bucket_empty_in_one_sensor_skips_or_refuses_the_sample():
     tree = build_sensors()
     tree["s1"] = tree["s1"].to_dataset().isel(time=[1, 2])  # July only
 
@@ -241,7 +245,7 @@ def test_a_group_holding_time_selects_its_nodes_together():
     assert window.attrs == {"title": "monthly"}
 
 
-def test_a_window_with_an_empty_slot_raises_before_any_window_is_yielded():
+def test_a_sample_with_an_empty_bucket_raises_before_any_sample_is_yielded():
     # August holds no observation; June-July is complete but comes first.
     windows = iter_samples([build_tree()], "MS", size=2, missing="raise")
 
@@ -249,7 +253,7 @@ def test_a_window_with_an_empty_slot_raises_before_any_window_is_yielded():
         next(windows)
 
 
-def test_a_composite_fills_the_slots_a_raw_series_skips():
+def test_a_composite_fills_the_buckets_a_raw_series_skips():
     scene = build_scene()
     monthly = scene.gs.composite("MS", "median", interpolation="linear")
 
@@ -321,7 +325,7 @@ def test_an_empty_or_missing_timeline_fills_no_bucket():
         find_filled_buckets([build_raster()], "D")
 
 
-def test_a_window_selects_lazily_and_leaves_static_rasters_alone():
+def test_a_sample_selects_lazily_and_leaves_static_rasters_alone():
     times = pd.DatetimeIndex(["2025-06-03", "2025-06-28", "2025-07-23"])
     raster = build_raster(times=3).assign_coords(time=times).chunk()
     buckets = pd.DatetimeIndex(["2025-06-01", "2025-07-01"])

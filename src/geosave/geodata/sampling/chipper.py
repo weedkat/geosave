@@ -147,9 +147,7 @@ class RasterChipper[T: Raster]:
         sources = []
         for index, raster in enumerate(self.rasters):
             raster.gs.validate()
-            sources.append(
-                ChipSource(index, raster.gs.geobox, raster.gs.timespan, raster.gs.extent)
-            )
+            sources.append(ChipSource(index, raster.gs.geobox, raster.gs.timespan))
         self.sources = tuple(sources)
 
     def __iter__(self) -> Iterator[tuple[ChipLocation, T]]:

@@ -35,7 +35,6 @@ if TYPE_CHECKING:
     from odc.geo import SomeResolution
     from .transform.warp import Resampling
     from .transform.extent import Padding, Region
-    from odc.geo.geom import Geometry
     from geosave.geodata.core.region import GeoRegion
     from collections.abc import Mapping, Sequence
 
@@ -46,14 +45,14 @@ if TYPE_CHECKING:
 
     from odc.geo import SomeCRS
 
-    from geosave.geodata import DataArray, Dataset, GeoDataFrame
+    from geosave.geodata.typing import DataArray, Dataset, GeoDataFrame
     from dask.delayed import Delayed
     from upath import UPath
     from geosave.geodata.io.storage import Location, StorageOptions
     from geosave.geodata.io.raster.netcdf import NetCDFWriteOptions
     from geosave.geodata.io.raster.zarr import ZarrWriteOptions
     from geosave.geodata.utils.color import Palette
-    from geosave.geodata.viz.explore import Explorer
+    from geosave.geodata.viz.explore.explorer import Explorer
 
 
 class GeoDataArray(
@@ -320,7 +319,7 @@ class GeoDataArray(
             mask: Fill pixels outside the geometry with declared nodata.
 
         Returns:
-            Lazy raster covering the region, retaining its declared extent.
+            Lazy raster covering the region.
 
         Raises:
             TypeError: Region has no CRS.
@@ -350,8 +349,7 @@ class GeoDataArray(
             constant_value: Fill for `"constant"`, keeping the dtype.
 
         Returns:
-            DataArray on exactly `geobox`. A declared extent is clipped to it;
-            time and other coordinates, nodata and other attrs are kept.
+            DataArray on exactly `geobox`; time and other coordinates, nodata and other attrs are kept.
 
         Raises:
             ValueError: This raster has no regular grid, or `geobox` is not
@@ -372,14 +370,14 @@ class GeoDataArray(
 
     @property
     def region(self) -> GeoRegion:
-        """Read the declared extent, falling back to this array's grid, with its time span.
+        """Read this array's grid footprint with its time span.
 
         Returns:
             Region over this object's coverage and time span, which names its
             centroid and place and formats both into a filename.
 
         Raises:
-            ValueError: This object has neither an extent nor a locatable grid.
+            RasterValidationError: This array has no locatable grid.
 
         Examples:
             >>> ds["ndvi"].gs.region.format("{lat:.2f}N_{lon:.2f}E_{start:%Y%m%d}")
@@ -387,46 +385,9 @@ class GeoDataArray(
         """
         from geosave.geodata.core.region import GeoRegion
 
-        if self.extent is not None:
-            return GeoRegion(self.extent, timespan=self.timespan)
         self.validate()
         geobox = cast("GeoBox", self.geobox)
         return GeoRegion(geobox.extent, timespan=self.timespan)
-
-    def write_extent(self, extent: Geometry | None) -> DataArray:
-        """Record the declared extent without changing pixels or grid.
-
-        Args:
-            extent: CRS-aware geometry to preserve, or None to clear it.
-
-        Returns:
-            Shallow copy with updated extent attrs. Slicing and reprojection
-            preserve this declaration until it is explicitly changed.
-
-        Raises:
-            ValueError: The extent is invalid, empty, lacks a CRS or is not 2D.
-        """
-        if extent is None:
-            return attrs.clear_attrs(self._data, attrs.Extent)
-        return attrs.stamp_attrs(self._data, attrs.Extent.from_geometry(extent))
-
-    def clip_extent(self, geometry: Geometry) -> DataArray:
-        """Narrow the declared extent to a geometry, as a crop narrows coverage.
-
-        Args:
-            geometry: CRS-aware geometry the pixels now cover at most.
-
-        Returns:
-            Shallow copy whose declared extent is the intersection, cleared
-            when the two do not meet. Without a declared extent, unchanged.
-        """
-        extent = attrs.Extent.from_attrs(self._data.attrs)
-        if extent is None:
-            return cast("DataArray", self._data)
-        clipped = extent.clip(geometry)
-        if clipped is None:
-            return attrs.clear_attrs(self._data, attrs.Extent)
-        return attrs.stamp_attrs(self._data, clipped)
 
     def write_nodata(self, value: float | int | None) -> DataArray:
         """Write the stored value standing for this band's nodata pixels.
@@ -928,7 +889,8 @@ class GeoDataArray(
         Examples:
             >>> ds["label"].gs.explore() * fields
         """
-        from geosave.geodata.viz.explore import Explorer, RasterLayer
+        from geosave.geodata.viz.explore.explorer import Explorer
+        from geosave.geodata.viz.explore.layers import RasterLayer
 
         layer = RasterLayer(self._data, cmap=cmap, alpha=alpha)
         return Explorer(layers=[layer], basemap=basemap)
@@ -972,7 +934,7 @@ class GeoDataArray(
             >>> ds["ndvi"].gs.plot(cmap="YlGn")
             >>> ds["ndvi"].gs.plot(cols=6)  # one panel per bucket
         """
-        from geosave.geodata.viz.plot import draw_raster
+        from geosave.geodata.viz.plot.raster import draw_raster
 
         name = str(self._data.name) if self._data.name is not None else "value"
         return draw_raster(

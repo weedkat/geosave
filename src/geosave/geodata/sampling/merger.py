@@ -227,7 +227,7 @@ class RasterMerger:
             mean = self.divide(self.sums[index], self.weights[index])
             dims = (BAND_DIMENSION, *source.geobox.dimensions)
             raster = wrap_xr(mean, source.geobox, axis=1, dims=dims)
-            merged.append(raster.gs.write_extent(source.extent))
+            merged.append(raster)
         return tuple(merged)
 
     def divide(self, sums: Any, weights: Any) -> Any:

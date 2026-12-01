@@ -20,7 +20,7 @@ from geosave.geodata.errors import CollectionNotFoundError
 from .query import SearchParams, StacQuery
 
 if TYPE_CHECKING:
-    from geosave.geodata import GeoDataFrame
+    from geosave.geodata.typing import GeoDataFrame
 
 CDSE_URL = "https://stac.dataspace.copernicus.eu/v1/"
 CDSE_S3_URL = "https://eodata.dataspace.copernicus.eu"
@@ -108,7 +108,7 @@ class StacClient:
             >>> client.search(StacQuery(collections=["forest"]))["id"].tolist()
             ['forest_20250601', 'forest_20250611']
         """
-        from geosave.geodata.stac.catalog import create_catalog
+        from geosave.geodata.stac.catalog.items import create_catalog
 
         items = self.search_items(query)
         collection_ids = dict.fromkeys(

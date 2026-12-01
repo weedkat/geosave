@@ -9,15 +9,14 @@ from typing import TYPE_CHECKING, Any, cast
 import geopandas as gpd
 import pandas as pd
 
-from .collections import read_collections, write_collections
+from .collections import write_collections
 from .hrefs import ABSOLUTE_HREF
-from .layout import ITEM_COLUMNS, to_arrow
-from .rules import stac_items
+from .layout import ITEM_COLUMNS
 
 if TYPE_CHECKING:
     import pystac
 
-    from geosave.geodata import GeoDataFrame
+    from geosave.geodata.typing import GeoDataFrame
 
 # One Item as STAC JSON: open-ended fields under the keys the specification names.
 type ItemJSON = dict[str, Any]
@@ -115,29 +114,6 @@ def to_item_dict(item: pystac.Item) -> ItemJSON:
             located_links.append(link)
     item_dict["links"] = located_links
     return item_dict
-
-
-def to_items(rows: gpd.GeoDataFrame) -> list[pystac.Item]:
-    """Convert Item rows to native pystac Items; `rows.gs.to_items` calls this.
-
-    Returns:
-        One Item per row, in row order, with WGS84 geometry, linked to the
-        Collection the table defines for it.
-
-    Raises:
-        VectorValidationError: The rows are not STAC Items.
-    """
-    from stac_geoparquet.arrow import stac_table_to_items
-
-    stac_items(rows)
-    if rows.empty:
-        return []
-
-    collections_by_id = read_collections(rows.attrs)
-    items = []
-    for item_dict in stac_table_to_items(to_arrow(rows)):
-        items.append(build_item(item_dict, collections_by_id))
-    return items
 
 
 def build_item(

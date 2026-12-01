@@ -8,6 +8,7 @@ import pytest
 from shapely.geometry import box
 
 from geosave.geodata import io
+from geosave.geodata.io.openers import open_vector
 
 
 def build_plots() -> gpd.GeoDataFrame:
@@ -24,7 +25,7 @@ def build_plots() -> gpd.GeoDataFrame:
 def test_a_geopackage_reads_back_the_frame_written(tmp_path) -> None:
     written = build_plots()
 
-    restored = io.open_vector(io.write_geopackage(written, tmp_path / "plots.gpkg"))
+    restored = open_vector(io.write_geopackage(written, tmp_path / "plots.gpkg"))
 
     pd.testing.assert_frame_equal(restored, written, check_dtype=False)
     assert restored.crs == written.crs
@@ -39,13 +40,13 @@ def test_caller_layer_metadata_sits_beside_the_frame_attrs(tmp_path) -> None:
     )
 
     assert pyogrio.read_info(path)["layer_metadata"]["source"] == "survey"
-    assert io.open_vector(path).attrs == build_plots().attrs
+    assert open_vector(path).attrs == build_plots().attrs
 
 
 def test_a_geoparquet_reads_back_the_rows_written(tmp_path) -> None:
     written = build_plots()
 
-    restored = io.open_vector(io.write_geoparquet(written, tmp_path / "plots.parquet"))
+    restored = open_vector(io.write_geoparquet(written, tmp_path / "plots.parquet"))
 
     pd.testing.assert_frame_equal(restored, written)
     assert restored.crs == written.crs
@@ -54,7 +55,7 @@ def test_a_geoparquet_reads_back_the_rows_written(tmp_path) -> None:
 def test_geojson_reads_back_the_rows_in_wgs84(tmp_path) -> None:
     written = build_plots()
 
-    restored = io.open_vector(io.write_geojson(written, tmp_path / "plots.geojson"))
+    restored = open_vector(io.write_geojson(written, tmp_path / "plots.geojson"))
 
     # GeoJSON is WGS84 by specification and has no slot for frame attrs.
     assert restored.crs == "EPSG:4326"

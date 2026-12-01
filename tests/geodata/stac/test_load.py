@@ -13,7 +13,8 @@ from affine import Affine
 from odc.geo.geom import BoundingBox
 from odc.geo.geobox import GeoBox
 
-from geosave.geodata import io, open_raster, stac
+from geosave.geodata import io, stac
+from geosave.geodata.io.openers import open_raster
 from geosave.geodata.features import ndvi
 from geosave.geodata.stac import StacQuery
 from geosave.geodata.stac.load import group_bands_by_grid, load_dataset

@@ -26,7 +26,8 @@ from odc.geo.geobox import GeoBox
 from odc.geo.xr import xr_coords
 from shapely.geometry import box
 import xarray as xr
-from geosave.geodata.viz.explore import Explorer, RasterLayer, VectorLayer
+from geosave.geodata.viz.explore.explorer import Explorer
+from geosave.geodata.viz.explore.layers import RasterLayer, VectorLayer
 from geosave.geodata.viz.explore.page.map import Map
 from geosave.geodata.viz.explore.page.sidebar import LayerList
 from geosave.geodata.viz.explore.page import sidebar

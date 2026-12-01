@@ -11,7 +11,7 @@ import xarray as xr
 from odc.geo.geobox import GeoBox
 
 if TYPE_CHECKING:
-    from geosave.geodata import GeoDataFrame
+    from geosave.geodata.typing import GeoDataFrame
 
 _POLYGONIZABLE = frozenset(
     np.dtype(name) for name in ("uint8", "uint16", "int16", "int32", "float32")

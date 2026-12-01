@@ -70,12 +70,14 @@ for task in get_tasks():
         assert result.exit_code == 0, result.output
         assert (project / '.env.example').is_file()
         assert (project / '.gitignore').is_file()
-        assert (project / 'training/__init__.py').is_file()
         assert (project / 'configs' / f'{method}.yaml').is_file()
-        if task != 'lightning':
-            assert (project / 'pipeline.py').is_file()
         projects.append(project)
-assert len(projects) == 7
+assert len(projects) == 6
+
+result = runner.invoke(app, ['create', 'demo-blank', '--task', 'blank'])
+assert result.exit_code == 0, result.output
+assert Path('demo-blank/configs/train.yaml').is_file()
+assert Path('demo-blank/training/dataset.py').is_file()
 """
     env = dict(os.environ, PYTHONPATH=str(installed))
     result = subprocess.run(

@@ -7,9 +7,7 @@ import pytest
 import xarray as xr
 from upath import UPath
 
-from geosave.geodata import (
-    open_raster,
-)
+from geosave.geodata.io.openers import open_raster
 from geosave.geodata.io.raster import netcdf
 from tests.geodata.conftest import build_raster
 
@@ -91,7 +89,7 @@ def test_a_remote_netcdf_reads_lazily_through_its_filesystem(bucket):
 
 
 def test_a_tree_round_trips_through_one_netcdf_file(tmp_path):
-    from geosave.geodata import open_raster_tree
+    from geosave.geodata.io.openers import open_raster_tree
     from tests.geodata.core.raster.test_datatree import build_stac_catalog
 
     tree = build_stac_catalog()["s2"].copy()

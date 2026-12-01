@@ -1,44 +1,26 @@
-"""Turn the ingested sources into model inputs, one per temporal window."""
+"""Turn a one-level raster tree into model inputs, one per temporal sample."""
 
-from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Literal
 
 import xarray as xr
 
-from geosave.geodata.sampling import iter_samples
+from geosave.geodata.core.conventions import TIME_COORDINATE
+from geosave.geodata.core.raster.rules import datatree as tree_rules
+from geosave.geodata.sampling.temporal import iter_samples
 from geosave.geodata.utils.datetime import Freq
-from geosave.ml.pipeline.ingestion import IngestOutput
+from geosave.ml.pipeline.typing import RasterTree, TemporalSamples
 
-from .steps import Step
-
-
-@dataclass(frozen=True)
-class PreprocessOutput:
-    """What the preprocess stage hands the predictor: the model inputs.
-
-    Attributes:
-        windows: One prepared tree per temporal window, still lazy; its
-            raster node paths name the model's inputs.
-        metadata: Values a custom stage adds for a later one.
-
-    Raises:
-        ValueError: There is no window to predict.
-    """
-
-    windows: tuple[xr.DataTree, ...]
-    metadata: dict[str, Any] = field(default_factory=dict)
-
-    def __post_init__(self) -> None:
-        if not self.windows:
-            raise ValueError("the preprocessor produced no complete temporal window")
+from geosave.ml.pipeline.preprocessing.steps.base import Step
 
 
 class Preprocessor:
-    """Run steps in order on the ingested tree, then split it into temporal windows.
+    """Run steps in order on a one-level raster tree, then split it into temporal samples.
 
-    Each step turns a tree into a tree, so their order is the recipe: decode
-    before compositing, mask clouds before reducing over time. A window keeps
-    one observation per time bucket in every dated node. Each window is one
+    Each leaf of the tree is one raster, and each step turns a one-level tree
+    into a one-level tree, so their order is the recipe: decode before
+    compositing, mask clouds before reducing over time. Temporal sampling
+    applies to each dated leaf on its own dates: the leaves share the calendar
+    buckets, and each keeps its own observation in a bucket. Each sample is one
     model input on its own grid, still lazy.
 
     Args:
@@ -50,12 +32,19 @@ class Preprocessor:
         time_keep: Which observation a bucket keeps when several occupy it.
         time_missing: `"skip"` omits windows with empty buckets. `"raise"`
             rejects the prepared tree before yielding any window.
+        time_axis: Whether a window keeps `time`. False gives each dated node
+            its one observation without `time`, for a model that reads single
+            images; it needs `time_freq` and a `time_window` of 1.
+
+    Raises:
+        ValueError: `time_axis` is False without `time_freq` or with a
+            `time_window` above 1.
 
     Examples:
         >>> preprocessor = Preprocessor(
         ...     [MaskAndScale(), Composite("MS", "median")], time_freq="MS"
         ... )
-        >>> windows = preprocessor(ingested).windows
+        >>> temporal_samples = preprocessor(raster_tree)
     """
 
     def __init__(
@@ -67,41 +56,67 @@ class Preprocessor:
         time_stride: int = 1,
         time_keep: Literal["first", "last"] = "last",
         time_missing: Literal["skip", "raise"] = "skip",
+        time_axis: bool = True,
     ) -> None:
+        if not time_axis and (time_freq is None or time_window != 1):
+            raise ValueError(
+                "time_axis=False needs time_freq and time_window=1, so each "
+                "window holds one observation"
+            )
         self.steps = steps
         self.time_freq = time_freq
         self.time_window = time_window
         self.time_stride = time_stride
         self.time_keep: Literal["first", "last"] = time_keep
         self.time_missing: Literal["skip", "raise"] = time_missing
+        self.time_axis = time_axis
 
-    def __call__(self, ingested: IngestOutput) -> PreprocessOutput:
-        """Return each window of the prepared tree.
+    def __call__(self, raster_tree: RasterTree) -> TemporalSamples:
+        """Return the prepared tree as one model input per temporal window.
 
         Args:
-            ingested: The ingest stage's output.
+            raster_tree: One raster leaf per collection under the root.
 
         Returns:
             The prepared tree with each dated node on each window's
             observations, or the whole prepared tree when `time_freq` is None.
 
         Raises:
+            RasterValidationError: The tree is not one level: the root holds
+                rasters, or a child is a group.
             ValueError: A step refuses the tree, no window is complete, or a
                 window has an empty bucket under `time_missing="raise"`.
         """
-        prepared = ingested.sources
+        raster_tree.gs.validate(tree_rules.one_level)
+        prepared = raster_tree
         for step in self.steps:
             prepared = step(prepared)
 
         if self.time_freq is None:
-            return PreprocessOutput((prepared,))
+            return (prepared,)
 
-        windows = iter_samples(
-            prepared,
-            self.time_freq,
-            size=self.time_window,
-            stride=self.time_stride,
-            keep=self.time_keep,
-            missing=self.time_missing,
+        temporal_samples = tuple(
+            iter_samples(
+                prepared,
+                self.time_freq,
+                size=self.time_window,
+                stride=self.time_stride,
+                keep=self.time_keep,
+                missing=self.time_missing,
+            )
         )
-        return PreprocessOutput(tuple(windows))
+        if not temporal_samples:
+            raise ValueError("the preprocessor produced no complete temporal window")
+        if self.time_axis:
+            return temporal_samples
+
+        def squeeze_time(raster: xr.Dataset) -> xr.Dataset:
+            # Static nodes have no `time`; `time` stays as a scalar coordinate.
+            if TIME_COORDINATE not in raster.dims:
+                return raster
+            return raster.squeeze(TIME_COORDINATE)
+
+        single_images = []
+        for sample in temporal_samples:
+            single_images.append(sample.map_over_datasets(squeeze_time))
+        return tuple(single_images)

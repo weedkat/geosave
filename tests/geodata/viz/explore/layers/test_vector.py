@@ -1,8 +1,9 @@
-from geosave.geodata.viz.explore import create_layer
+from geosave.geodata.viz.explore.layers import create_layer
 import pytest
 from tests.geodata.conftest import create_test_collection
 
-from geosave.geodata.viz.explore import Explorer, VectorLayer
+from geosave.geodata.viz.explore.explorer import Explorer
+from geosave.geodata.viz.explore.layers import VectorLayer
 from tests.conftest import place
 
 
@@ -14,7 +15,7 @@ def test_dense_vectors_use_bounded_datashader_images(kind, count, column):
     import numpy as np
     from shapely import box
 
-    from geosave.geodata.viz.explore import VectorLayer
+    from geosave.geodata.viz.explore.layers import VectorLayer
 
     x = np.arange(count) % 100
     y = np.arange(count) // 100
@@ -34,7 +35,7 @@ def test_dense_vectors_use_bounded_datashader_images(kind, count, column):
 
 
 def test_glyph_layers_do_not_redraw_on_pan(fields, monkeypatch):
-    from geosave.geodata.viz.explore import VectorLayer
+    from geosave.geodata.viz.explore.layers import VectorLayer
 
     renders = []
     render = VectorLayer.render
@@ -55,7 +56,7 @@ def test_glyph_layers_do_not_redraw_on_pan(fields, monkeypatch):
 
 
 def test_categories_take_sorted_palette_colours_shared_by_map_and_legend(fields):
-    from geosave.geodata.viz.explore import VectorLayer
+    from geosave.geodata.viz.explore.layers import VectorLayer
 
     frame = fields.assign(
         crop=["rice", "palm"] * (len(fields) // 2) + ["rice"] * (len(fields) % 2)
@@ -86,7 +87,7 @@ def test_unchecked_footprint_is_not_drawn(fields):
 
 def test_frame_without_assets_offers_no_rasters(fields):
     viewer = Explorer(tables={"Fields": fields}, basemap="None")
-    assert viewer.table.has_rasters is False
+    assert viewer.vectors.table.has_rasters is False
     viewer.close()
 
 
@@ -94,10 +95,10 @@ def test_frame_without_assets_offers_no_rasters(fields):
 def test_checking_a_raster_row_adds_its_layer(catalog):
     import time
 
-    from geosave.geodata.viz.explore import RasterLayer
+    from geosave.geodata.viz.explore.layers import RasterLayer
 
-    viewer = Explorer(tables={"Scenes": catalog}, basemap="None")
-    layer = viewer.table
+    viewer = Explorer(catalogs={"Scenes": catalog}, basemap="None")
+    layer = viewer.rasters.table
     assert layer.has_rasters is True
 
     layer.raster_rows = [0]
@@ -125,7 +126,7 @@ def test_map_click_picks_without_opening_rasters(catalog):
 
 def test_catalog_status_does_not_replace_drawn_geometry(fields):
     viewer = Explorer(tables={"Fields": fields}, basemap="None")
-    table = viewer.table
+    table = viewer.vectors.table
     table.selection = [0]
     layer = viewer.layers[0]
     original = layer.draw(None)
@@ -160,7 +161,7 @@ def test_catalog_display_aligns_every_grid_onto_the_finest_node(tmp_path, shifte
     )
     coarse = coarse.pipe(place, grid).gs.write_nodata(0)
     from geosave.geodata.io.raster.geotiff import write_cog
-    from geosave.geodata.stac.catalog import create_catalog
+    from geosave.geodata.stac.catalog.items import create_catalog
     from tests.geodata.conftest import create_file_items
 
     paths = {
@@ -178,8 +179,8 @@ def test_catalog_display_aligns_every_grid_onto_the_finest_node(tmp_path, shifte
     catalog = create_catalog(
         [item], collections=[create_test_collection("optical", description="Optical")]
     )
-    viewer = Explorer(tables={"Scenes": catalog}, basemap="None")
-    layer = viewer.table
+    viewer = Explorer(catalogs={"Scenes": catalog}, basemap="None")
+    layer = viewer.rasters.table
     # Nested or shifted, the display resamples onto the finest node grid.
     opened = layer.open_row_raster(0)
     assert opened.data.gs.geobox == fine.gs.geobox

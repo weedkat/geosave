@@ -10,7 +10,7 @@ import rasterio
 from odc.geo.geobox import GeoBox
 from rasterio.transform import from_origin
 
-from geosave.geodata import GeoRegion
+from geosave.geodata.core.region import GeoRegion
 from geosave.ml.pipeline.ingestion.sentinel2_l2a import (
     SCL_CLASSES,
     Provider,
@@ -87,7 +87,6 @@ def create_ingestor(provider: Provider, **options) -> Sentinel2L2AIngestor:
     return Sentinel2L2AIngestor(
         "s2",
         ["B04", "B03", "B02", "SCL"],
-        groups={"image": ["B04", "B03", "B02"], "scl": ["SCL"]},
         provider=provider,
         chunks=2,
         **options,
@@ -99,17 +98,14 @@ def refuse(*args, **kwargs):
 
 
 @pytest.mark.parametrize("provider", list(Provider))
-def test_every_provider_loads_into_the_configured_tree(tmp_path, provider):
+def test_every_provider_loads_one_dataset_of_every_band(tmp_path, provider):
     ingestor = create_ingestor(provider)
     item = write_item(tmp_path, provider)
 
     with dask.config.set(scheduler=refuse):
-        tree = ingestor.load([item], GRID)
+        image = ingestor.load([item], GRID)
 
-    assert tree.groups == ("/", "/s2", "/s2/image", "/s2/scl")
-    image = tree["s2/image"].to_dataset()
-    scl = tree["s2/scl"].to_dataset()
-    assert list(image.data_vars) == ["B04", "B03", "B02"]
+    assert list(image.data_vars) == ["B04", "B03", "B02", "SCL"]
     assert image.odc.geobox == GRID
     assert image.B04.chunks == ((1,), (2, 2), (2, 2))
     assert image.B04.attrs["common_name"] == "red"
@@ -119,14 +115,14 @@ def test_every_provider_loads_into_the_configured_tree(tmp_path, provider):
         -0.1,
         0,
     )
-    np.testing.assert_allclose(image.gs.mask_and_scale().B04.values, 0.1)
+    np.testing.assert_allclose(image[["B04"]].gs.mask_and_scale().B04.values, 0.1)
 
     # SCL keeps its class IDs when 20 m pixels land on the 10 m grid.
-    assert scl.SCL.gs.flags.classes == SCL_CLASSES
-    assert scl.SCL.gs.flags.colors[6] == "#0000FF"  # Water in the Sentinel-2 palette.
+    assert image.SCL.gs.flags.classes == SCL_CLASSES
+    assert image.SCL.gs.flags.colors[6] == "#0000FF"  # Water in the Sentinel-2 palette.
     expected = CLASSES.repeat(2, axis=0).repeat(2, axis=1)
-    np.testing.assert_array_equal(scl.SCL.isel(time=0).values, expected)
-    assert scl.SCL.attrs.get("scale_factor", 1) == 1
+    np.testing.assert_array_equal(image.SCL.isel(time=0).values, expected)
+    assert image.SCL.attrs.get("scale_factor", 1) == 1
 
 
 @pytest.mark.parametrize(
@@ -162,7 +158,7 @@ def test_a_region_loads_one_step_per_day_on_the_configured_grid(tmp_path):
     ingestor.search = lambda region: items
     region = GeoRegion.from_geometry(GRID.extent, timespan=("2024-12-31", "2025-01-01"))
 
-    image = ingestor(region)["s2/image"].to_dataset()
+    image = ingestor(region)
 
     assert image.time.dt.strftime("%Y-%m-%d").values.tolist() == [
         "2024-12-31",
@@ -193,16 +189,14 @@ def test_a_provider_ingests_a_region(provider):
     ingestor = Sentinel2L2AIngestor(
         "s2",
         ["B04", "B08", "SCL"],
-        groups={"image": ["B04", "B08"], "scl": ["SCL"]},
         provider=provider,
     )
 
-    tree = ingestor(region)
+    image = ingestor(region)
 
-    image = tree["s2/image"].to_dataset()
     assert image.sizes["time"] == 1
     assert image.B04.gs.packing.add_offset == -0.1
-    assert tree["s2/scl"].to_dataset().SCL.gs.flags.classes == SCL_CLASSES
+    assert image.SCL.gs.flags.classes == SCL_CLASSES
 
 
 def create_region_ingestor(tmp_path, **options) -> Sentinel2L2AIngestor:
@@ -218,18 +212,3 @@ def create_region_ingestor(tmp_path, **options) -> Sentinel2L2AIngestor:
 
 
 REGION = GeoRegion.from_geometry(GRID.extent, timespan=("2024-12-31", "2025-01-01"))
-
-
-def test_without_groups_the_collection_is_one_node(tmp_path):
-    provider = Provider.planetary_computer
-    ingestor = Sentinel2L2AIngestor(
-        "image", ["B04", "SCL"], provider=provider, chunks=2
-    )
-    item = write_item(tmp_path, provider, day=datetime(2025, 1, 1))
-
-    tree = ingestor.load([item], GRID)
-
-    assert list(tree.children) == ["image"]
-    assert list(tree["image"].to_dataset().data_vars) == ["B04", "SCL"]
-    pixels = tree.gs.to_tensor()
-    assert list(pixels) == ["image"]

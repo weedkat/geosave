@@ -12,7 +12,6 @@ from .groups.acdd import ACDD
 from .groups.cf import CFDescription, CFFlags, CFPacking
 from .groups.display import Display
 from .groups.eo import EOBand
-from .groups.extent import Extent
 from .groups.stac import StacCollection, StacProperty
 
 __all__ = [
@@ -25,7 +24,6 @@ __all__ = [
     "Decoded",
     "Display",
     "EOBand",
-    "Extent",
     "StacCollection",
     "StacProperty",
     "clear_attrs",

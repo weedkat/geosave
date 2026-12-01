@@ -163,7 +163,7 @@ def test_search_attaches_only_returned_collections(monkeypatch):
 
     found = client.search(StacQuery(collections=["s2", "absent"]))
 
-    assert list(found.gs.collections) == ["s2"]
+    assert list(found.stac.collections) == ["s2"]
     found.attrs["stac-geoparquet"]["collections"]["s2"]["description"] = "changed"
     assert client.collection("s2").description == "Rows"
 

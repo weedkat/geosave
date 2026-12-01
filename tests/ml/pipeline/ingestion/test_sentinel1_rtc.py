@@ -10,7 +10,7 @@ import rasterio
 from odc.geo.geobox import GeoBox
 from rasterio.transform import from_origin
 
-from geosave.geodata import GeoRegion
+from geosave.geodata.core.region import GeoRegion
 from geosave.ml.pipeline.ingestion.sentinel1_rtc import (
     NODATA,
     Provider,
@@ -63,17 +63,13 @@ def refuse(*args, **kwargs):
     raise AssertionError("loading must stay lazy")
 
 
-def test_backscatter_loads_lazily_into_the_configured_tree(tmp_path):
-    ingestor = Sentinel1RTCIngestor(
-        "s1", ["VV", "VH"], groups={"sar": ["VV", "VH"]}, chunks=2
-    )
+def test_backscatter_loads_lazily_into_one_dataset(tmp_path):
+    ingestor = Sentinel1RTCIngestor("s1", ["VV", "VH"], chunks=2)
     item = write_item(tmp_path)
 
     with dask.config.set(scheduler=refuse):
-        tree = ingestor.load([item], GRID)
+        sar = ingestor.load([item], GRID)
 
-    assert tree.groups == ("/", "/s1", "/s1/sar")
-    sar = tree["s1/sar"].to_dataset()
     assert list(sar.data_vars) == ["VV", "VH"]
     assert sar.odc.geobox == GRID
     assert sar.VV.dtype == np.float32
@@ -87,7 +83,7 @@ def test_backscatter_loads_lazily_into_the_configured_tree(tmp_path):
 
 
 def test_a_region_loads_one_step_per_day(tmp_path):
-    ingestor = Sentinel1RTCIngestor("s1", ["VV"], groups={"sar": ["VV"]})
+    ingestor = Sentinel1RTCIngestor("s1", ["VV"])
     items = [
         write_item(tmp_path, datetime(2024, 12, 31)),
         write_item(tmp_path, datetime(2025, 1, 12)),
@@ -95,7 +91,7 @@ def test_a_region_loads_one_step_per_day(tmp_path):
     ingestor.search = lambda region: items
     region = GeoRegion.from_geometry(GRID.extent, timespan=("2024-12-31", "2025-01-12"))
 
-    sar = ingestor(region)["s1/sar"].to_dataset()
+    sar = ingestor(region)
 
     assert sar.time.dt.strftime("%Y-%m-%d").values.tolist() == [
         "2024-12-31",
@@ -110,7 +106,7 @@ def test_bands_outside_the_polarizations_are_refused():
 
 
 def test_no_items_are_refused():
-    ingestor = Sentinel1RTCIngestor("s1", ["VV"], groups={"sar": ["VV"]})
+    ingestor = Sentinel1RTCIngestor("s1", ["VV"])
 
     with pytest.raises(ValueError, match="no Sentinel-1 RTC acquisition"):
         ingestor.load([], GRID)
@@ -124,11 +120,10 @@ def test_planetary_computer_ingests_ascending_passes():
     ingestor = Sentinel1RTCIngestor(
         "s1",
         ["VV", "VH"],
-        groups={"sar": ["VV", "VH"]},
         filter="sat:orbit_state = 'ascending'",
     )
 
-    sar = ingestor(region)["s1/sar"].to_dataset()
+    sar = ingestor(region)
 
     assert sar.sizes["time"] == 5
     assert sar.VV.dtype == np.float32

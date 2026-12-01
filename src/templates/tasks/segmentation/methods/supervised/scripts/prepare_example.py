@@ -40,7 +40,7 @@ def main() -> None:
     from processing.preprocessing import Reflectance
 
     sources = xr.DataTree.from_dict({"image": sample_raster()})
-    prepared = Reflectance().preprocess(sources)
+    prepared = Reflectance()(sources)
     print(prepared["image"].to_dataset().compute())
 
 

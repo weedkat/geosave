@@ -8,7 +8,7 @@ import dask
 import numpy as np
 from pystac.extensions.raster import RasterBand
 
-from geosave.geodata import open_raster
+from geosave.geodata.io.openers import open_raster
 from geosave.geodata.stac.extensions import raster
 from tests.geodata.conftest import build_raster, flat
 from tests.geodata.stac.extensions.conftest import _empty

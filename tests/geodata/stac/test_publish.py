@@ -8,7 +8,9 @@ import xarray as xr
 import pystac
 import pytest
 
-from geosave.geodata import GeoRegion, attrs, stac, open_raster
+from geosave.geodata import attrs, stac
+from geosave.geodata.core.region import GeoRegion
+from geosave.geodata.io.openers import open_raster
 from geosave.geodata.stac import StacItem
 from tests.geodata.conftest import build_raster, create_test_collection, _refuse
 

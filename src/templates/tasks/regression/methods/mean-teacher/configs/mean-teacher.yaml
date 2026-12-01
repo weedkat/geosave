@@ -16,7 +16,7 @@ trainer:
       logging_interval: epoch
   - class_path: lightning.pytorch.callbacks.RichProgressBar
 model:
-  class_path: training.teacher_module.Module
+  class_path: geosave.ml.torch.tasks.regression.mean_teacher.Module
   init_args:
     model_chain:
       encoder:
@@ -51,17 +51,23 @@ model:
     - mae
     - rmse
     - r2
+    unlabeled_weight: 1.0
+    rampup_steps: 1000
+    ema: 0.99
 data:
-  class_path: training.teacher_datamodule.DataModule
+  class_path: geosave.ml.torch.tasks.regression.mean_teacher.DataModule
   init_args:
     train:
-      class_path: training.datasets.MyDataset
+      class_path: datasets.MyDataset
       init_args:
         split: train
     val:
-      class_path: training.datasets.MyDataset
+      class_path: datasets.MyDataset
       init_args:
         split: val
+    test: null
+    layers:
+    - image
     batch_size: 8
     num_workers: 4
     augmentations:
@@ -72,7 +78,7 @@ data:
       init_args:
         p: 0.5
     unlabeled:
-      class_path: training.unlabeled.MyUnlabeledDataset
+      class_path: datasets.MyUnlabeledDataset
     strong_augmentations:
     - name: RandomGaussianNoise
       init_args:

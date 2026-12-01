@@ -1,20 +1,17 @@
 from __future__ import annotations
 
 from pathlib import Path
-from uuid import uuid4
 
 import geopandas as gpd
 import pytest
 from shapely.geometry import box
 
-from geosave.geodata import (
-    open_vector,
-)
+from geosave.geodata.io.openers import open_vector
 from tests.geodata.conftest import create_test_collection
 
 
 def make_catalog():
-    from geosave.geodata.stac.catalog import create_catalog
+    from geosave.geodata.stac.catalog.items import create_catalog
     from tests.geodata.stac.conftest import entry
 
     collection = create_test_collection(
@@ -30,12 +27,12 @@ def test_write_selects_stac_encoding_and_preserves_collection_and_codec(
     import pyarrow.parquet as pq
 
     rows = make_catalog()
-    saved = rows.gs.to_geoparquet(tmp_path / "items.parquet", **options)
+    saved = rows.stac.to_geoparquet(tmp_path / "items.parquet", **options)
     metadata = pq.read_metadata(saved)
     assert b"stac-geoparquet" in metadata.metadata
     assert metadata.row_group(0).column(0).compression == "ZSTD"
     restored = open_vector(saved)
-    assert restored.gs.collections["optical"].license == "CC-BY-4.0"
+    assert restored.stac.collections["optical"].license == "CC-BY-4.0"
     assert restored.iloc[0]["id"] == rows.iloc[0]["id"]
 
 
@@ -52,7 +49,7 @@ def test_item_rows_with_lost_metadata_are_not_written_as_features(tmp_path):
 
     rows = make_catalog()
     rows.attrs.clear()
-    with pytest.raises(ValueError, match="metadata"):
+    with pytest.raises(ValueError, match="rows.stac.to_geoparquet"):
         geoparquet.write_geoparquet(rows, tmp_path / "unmarked.parquet")
     assert not list(tmp_path.iterdir())
 
@@ -61,12 +58,13 @@ def test_selected_catalog_columns_retain_metadata_and_cannot_be_rewritten_as_fea
     tmp_path,
 ):
     from geosave.geodata.io.vector import stac_geoparquet
+    from geosave.geodata.stac.catalog.collections import read_collections
 
     first = stac_geoparquet.write_stac_geoparquet(
         make_catalog(), tmp_path / "original.parquet"
     )
     selected = open_vector(first, columns=["id", "geometry"])
-    assert selected.gs.collections["optical"].description == "Reflectance"
+    assert read_collections(selected.attrs)["optical"].description == "Reflectance"
     with pytest.raises(ValueError, match="assets"):
         selected.gs.to_geoparquet(tmp_path / "partial.parquet")
     assert not (tmp_path / "partial.parquet").exists()
@@ -87,10 +85,6 @@ def test_geoparquet_catalog_supports_bbox_and_column_filtering(
     selected = open_vector(path, bbox=(-1, -1, 2, 2), columns=["name", "geometry"])
 
     assert list(selected.name) == ["near"]
-
-
-def memory_catalog() -> str:
-    return f"memory://geosave-tests/{uuid4()}/catalog.parquet"
 
 
 @pytest.mark.integration

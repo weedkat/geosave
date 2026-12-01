@@ -22,7 +22,8 @@ from odc.geo.xr import xr_coords
 from shapely.geometry import Point, box
 
 import geosave  # noqa: F401
-from geosave.geodata.viz.explore import Explorer, RasterLayer
+from geosave.geodata.viz.explore.explorer import Explorer
+from geosave.geodata.viz.explore.layers import RasterLayer
 
 
 def create_explorer() -> Explorer:

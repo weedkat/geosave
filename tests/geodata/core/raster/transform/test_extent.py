@@ -130,8 +130,7 @@ def test_crop_takes_a_vector_in_another_crs() -> None:
 
 def _scene(times: int = 2):
     band = _band(times).chunk({"y": 2, "x": 2})
-    band = band.gs.write_extent(band.gs.geobox.extent)
-    return band.to_dataset().gs.write_extent(band.gs.geobox.extent)
+    return band.to_dataset()
 
 
 @pytest.mark.parametrize("mode", ["constant", "edge", "reflect", "wrap"])
@@ -162,16 +161,14 @@ def test_crop_to_grid_pads_as_numpy_pads_the_whole_raster_lazily(mode, window):
     assert chip.red.dtype == np.uint16
 
 
-def test_crop_to_grid_keeps_model_context_and_clips_extent():
+def test_crop_to_grid_keeps_model_context():
     scene = _scene()
     grid = scene.gs.geobox.translate_pix(3, 3).crop((2, 2))
     chip = scene.gs.crop_to_grid(grid, mode="reflect")
     np.testing.assert_array_equal(chip.time.values, scene.time.values)
     assert chip.time.attrs == scene.time.attrs
     assert chip.red.gs.nodata == 0
-    inside = scene.gs.geobox.translate_pix(3, 3).crop((1, 1)).extent
-    for extent in (chip.gs.region.extent, chip.red.gs.region.extent):
-        assert extent.symmetric_difference(inside).area < 1e-6
+    assert chip.gs.region.extent == grid.extent
     assert chip.spatial_ref.attrs["GeoTransform"].split()[::3] == ["30", "10"]
 
 
@@ -189,7 +186,7 @@ def test_crop_to_grid_rejects_unaligned_or_disjoint_grids():
 
 
 def test_selected_chip_round_trips_through_geotiff(tmp_path):
-    from geosave.geodata import open_raster
+    from geosave.geodata.io.openers import open_raster
     from geosave.geodata.io import write_cog
 
     scene = _scene(times=0)

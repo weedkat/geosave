@@ -1,15 +1,30 @@
 # Supervised chip classification
 
-Predict one class per image chip. Supply prepared tensors under `inputs` and a scalar integer `target` for each chip.
+Predict one class per image chip. Each sample holds prepared tensors under
+`inputs` and a scalar integer `target`.
 
-Implement the split reader in `training/datasets.py` and set the class count and data selection in `configs/supervised.yaml`. The LightningModule trains and evaluates the supplied labeled chips.
+## Train
 
-Run training after connecting the Datasets.
+1. Write `datasets.py` with a `MyDataset` returning the `Sample` of the
+   classification task.
+2. Set the class count and data selection in `configs/supervised.yaml`.
+3. Run:
 
 ```bash
 python main.py fit --config configs/supervised.yaml
 ```
 
-`pipeline.py` connects the stages in `processing/`. The Dataset can call the same `processing.preprocessing.preprocess` on stored source rasters before producing its tensors. The DataModule augments prepared batches during training.
+## Where the code lives
 
-The region pipeline reads Sentinel-2 reflectance. Prediction over chip footprints, class-label postprocessing and writing are project extension points.
+| File | Holds |
+| --- | --- |
+| `configs/*.yaml` | the training run: model chain, data, optimizer, callbacks |
+| `processing/preprocessing.py` | the `Reflectance` step, shared by training and prediction |
+| `training/` | the Lightning module, datamodule and dataset, when created with `--copy-training`; edit them freely |
+
+Without `training/`, the config selects the classes of `geosave.ml.torch.tasks.classification.supervised` from the
+library, and they update with geosave. Subclass one in the workspace and point
+its `class_path` at your class to change it. With `training/`, `datasets.py`
+imports its sample types from `training` when it defines them.
+
+Region prediction for chip classification has no library predictor yet.

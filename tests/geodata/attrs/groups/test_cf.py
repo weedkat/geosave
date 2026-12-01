@@ -88,7 +88,7 @@ def _labelled():
 
 @pytest.mark.parametrize("suffix", ["zarr", "nc", "tif"])
 def test_flags_and_colours_survive_each_raster_format(tmp_path, suffix) -> None:
-    from geosave.geodata import open_raster
+    from geosave.geodata.io.openers import open_raster
 
     labelled = _labelled()
     path = tmp_path / f"label.{suffix}"

@@ -2,7 +2,6 @@
 
 from datetime import UTC, datetime
 
-import numpy as np
 import pystac
 import xarray as xr
 
@@ -40,14 +39,3 @@ def pixels(*names: str) -> xr.Dataset:
     for name in names:
         variables[name] = (("y", "x"), [[1]])
     return xr.Dataset(variables)
-
-
-def stepped(*items: pystac.Item) -> xr.Dataset:
-    """Stand in for an ODC result with one `time` step per Item, in this order."""
-    times = []
-    for item in items:
-        times.append(item.datetime.replace(tzinfo=None))
-    return xr.Dataset(
-        {"red": (("time", "y", "x"), np.zeros((len(items), 1, 1)))},
-        coords={"time": np.array(times, dtype="datetime64[ns]")},
-    )

@@ -1,15 +1,53 @@
 # Mean Teacher dense regression
 
-Train a regression model on labeled pixel values and unlabeled imagery. The student learns from known target values and matches the moving-average teacher on unlabeled images.
+Train on labelled pixel values and unlabelled imagery. The student learns from
+known targets and matches the moving-average teacher on unlabelled images.
 
-Implement the labeled reader in `training/datasets.py` and the unlabeled reader in `training/unlabeled.py`. Set the variable names and data selection in `configs/mean-teacher.yaml`. Edit `training/teacher_module.py` for the consistency loss and teacher updates, and `training/teacher_datamodule.py` for the weak and strong views.
+## Train
 
-Run training after connecting the Datasets.
+1. Write `datasets.py` with a labelled `MyDataset` returning the regression
+   `Sample`, and a `MyUnlabeledDataset` returning its `InputSample`.
+2. Set the variable names and data selection in `configs/mean-teacher.yaml`.
+3. Run:
 
 ```bash
 python main.py fit --config configs/mean-teacher.yaml
 ```
 
-`pipeline.py` connects the stages in `processing/`. The Dataset can call the same `processing.preprocessing.preprocess` on stored source rasters before producing its tensors. The DataModule augments prepared batches during training.
+## Where the code lives
 
-The region pipeline reads Sentinel-2 reflectance. Spatial prediction, the output variables and their storage format are project extension points.
+| File | Holds |
+| --- | --- |
+| `configs/*.yaml` | the training run: model chain, data, optimizer, callbacks |
+| `processing/preprocessing.py` | the `Reflectance` step, shared by training and prediction |
+| `training/` | the Lightning module, datamodule and dataset, when created with `--copy-training`; edit them freely |
+
+Without `training/`, the config selects the classes of `geosave.ml.torch.tasks.regression.mean_teacher` from the
+library, and they update with geosave. Subclass one in the workspace and point
+its `class_path` at your class to change it. With `training/`, `datasets.py`
+imports its sample types from `training` when it defines them.
+
+## Predict and release
+
+`configs/pipeline.yaml` turns a region into a published map with the trained
+model: Sentinel-2 ingestion, the `Reflectance` step, the predictor and COG
+publishing. Set the predictor's settings there.
+
+```python
+import geosave as gs
+from geosave.ml import Pipeline
+from geosave.ml.torch.tasks.regression.mean_teacher import Module
+
+checkpoint = "artifacts/<model_name>/version_0/checkpoints/last.ckpt"
+module = Module.load_from_checkpoint(checkpoint, weights_only=False)  # your own checkpoint
+pipeline = Pipeline.from_config("configs/pipeline.yaml", module.model)
+
+region = gs.GeoRegion.from_bbox((-121.82, 38.52, -121.79, 38.55), timespan="2025-06")
+quantities = pipeline(pipeline.ingest(region))
+pipeline.publisher(quantities, "output/2025-06")
+
+pipeline.push_to_hub("your-account/your-model")  # model and pipeline, loaded back with Pipeline.from_pretrained
+```
+
+With `--copy-training`, import `Module` from `training` instead. `module.model` is
+the student; `module.teacher`, its moving average, is often the better model to release.

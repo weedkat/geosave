@@ -17,7 +17,8 @@ from matplotlib.colors import to_hex
 from odc.geo.geom import BoundingBox
 from shapely.geometry import Point
 
-from geosave.geodata.utils.datetime import find_overlapping, read_row_spans
+from geosave.geodata.core.vector.utils.time import parse_timespans
+from geosave.geodata.utils.datetime import find_overlapping
 from geosave.geodata.viz import shapes
 from geosave.geodata.utils.color import CATEGORY_PALETTE
 from geosave.geodata.viz.colors import DEFAULT_CMAP
@@ -235,7 +236,7 @@ class VectorLayer(Layer):
 
     def get_dates(self):
         """Read each row's first and last instant, to whole days."""
-        starts, ends = read_row_spans(self.data)
+        starts, ends = parse_timespans(self.data)
         return starts.dt.normalize(), ends.dt.normalize()
 
     def filter_dates(self, table, period):

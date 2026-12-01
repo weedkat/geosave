@@ -1,10 +1,11 @@
 """The contract of a module in a `ModelChain`, and the tensor types modules pass.
 
-A chain keeps one record of named values. A module reads its forward
-parameters from it by name and writes its returned values under the names in
-its `returns`. The chain checks each read against the record's type hint
-when it is built, so annotate a custom module's forward with these types to
-connect it to the library's modules.
+Every value in a chain has a name. A module reads its forward parameters
+from values of those names and writes its returned values under the names in
+its `returns`; a `ModuleSpec` may rename both. The chain checks each read
+against the type hint of the value it receives when it is built, so annotate
+a custom module's forward with these types to connect it to the library's
+modules.
 
 Examples:
     >>> from geosave.ml.torch.typing import FeatureMap

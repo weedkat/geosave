@@ -70,7 +70,6 @@ if TYPE_CHECKING:
     from odc.geo import SomeResolution
     from .transform.warp import Resampling
     from .transform.extent import Padding, Region
-    from odc.geo.geom import Geometry
     from geosave.geodata.core.region import GeoRegion
     import pystac
     from collections.abc import Hashable, Mapping, Sequence
@@ -82,7 +81,7 @@ if TYPE_CHECKING:
 
     from .utils.context import ContextReader, ContextTensors
 
-    from geosave.geodata import DataArray, Dataset, DataTree
+    from geosave.geodata.typing import DataArray, Dataset, DataTree
     from dask.delayed import Delayed
     from upath import UPath
     from geosave.geodata.io.raster.netcdf import NetCDFWriteOptions
@@ -90,7 +89,7 @@ if TYPE_CHECKING:
     from geosave.geodata.io.raster.geotiff import COGWriteOptions
     from geosave.geodata.io.storage import Location, StorageOptions
     from geosave.geodata.utils.color import Palette
-    from geosave.geodata.viz.explore import Explorer
+    from geosave.geodata.viz.explore.explorer import Explorer
 
 
 class GeoDataset(
@@ -400,7 +399,7 @@ class GeoDataset(
             mask: Fill pixels outside the geometry with declared nodata.
 
         Returns:
-            Lazy raster covering the region, retaining its declared extent.
+            Lazy raster covering the region.
 
         Raises:
             TypeError: Region has no CRS.
@@ -430,8 +429,7 @@ class GeoDataset(
             constant_value: Fill for `"constant"`, keeping the dtype.
 
         Returns:
-            Dataset on exactly `geobox`. A declared extent is clipped to it;
-            time and other coordinates, nodata and other attrs are kept.
+            Dataset on exactly `geobox`; time and other coordinates, nodata and other attrs are kept.
 
         Raises:
             ValueError: This raster has no regular grid, or `geobox` is not
@@ -452,14 +450,14 @@ class GeoDataset(
 
     @property
     def region(self) -> GeoRegion:
-        """Read the declared extent or union of spatial variable extents, with the time span.
+        """Read this raster's grid footprint with its time span.
 
         Returns:
             Region over this object's coverage and time span, which names its
             centroid and place and formats both into a filename.
 
         Raises:
-            ValueError: This object has neither an extent nor a locatable grid.
+            RasterValidationError: The raster has no locatable grid.
 
         Examples:
             >>> ds["ndvi"].gs.region.format("{lat:.2f}N_{lon:.2f}E_{start:%Y%m%d}")
@@ -467,82 +465,9 @@ class GeoDataset(
         """
         from geosave.geodata.core.region import GeoRegion
 
-        if self.extent is not None:
-            return GeoRegion(self.extent, timespan=self.timespan)
-        geometry = None
-        for name in self.variables:
-            variable = self._data[name]
-            if variable.gs.spatial_dims is None:
-                continue
-            member = variable.gs.region.extent
-            if geometry is None:
-                geometry = member
-            elif geometry != member:
-                geometry = geometry.union(member.to_crs(geometry.crs))
-        if geometry is not None:
-            return GeoRegion(geometry, timespan=self.timespan)
         self.validate()
         geobox = cast("GeoBox", self.geobox)
         return GeoRegion(geobox.extent, timespan=self.timespan)
-
-    def write_extent(self, extent: Geometry | None) -> Dataset:
-        """Record the declared extent on the Dataset and its spatial variables.
-
-        Args:
-            extent: CRS-aware geometry to preserve, or None to clear it.
-
-        Returns:
-            Shallow copy retaining pixels and grid. Selected spatial variables
-            retain the declaration; nonspatial variables remain unchanged.
-
-        Raises:
-            ValueError: The extent is invalid, empty, lacks a CRS or is not 2D.
-
-        Examples:
-            >>> located = ds.gs.write_extent(city)
-            >>> located.red.gs.region.extent == city
-            True
-        """
-        if extent is None:
-            written = attrs.clear_attrs(self._data, attrs.Extent)
-        else:
-            written = attrs.stamp_attrs(self._data, attrs.Extent.from_geometry(extent))
-        for name, variable in written.data_vars.items():
-            if variable.gs.spatial_dims is not None:
-                written[name] = variable.gs.write_extent(extent)
-        return written
-
-    def clip_extent(self, geometry: Geometry) -> Dataset:
-        """Narrow the declared extents to a geometry, as a crop narrows coverage.
-
-        Args:
-            geometry: CRS-aware geometry the pixels now cover at most.
-
-        Returns:
-            Shallow copy whose root and variable extents are each intersected
-            with `geometry`, cleared where they do not meet.
-        """
-        raster = self._data
-        extent = attrs.Extent.from_attrs(raster.attrs)
-        if extent is not None:
-            narrowed = extent.clip(geometry)
-            if narrowed is None:
-                raster = attrs.clear_attrs(raster, attrs.Extent)
-            else:
-                raster = attrs.stamp_attrs(raster, narrowed)
-        else:
-            raster = raster.copy(deep=False)
-
-        # Only variables declaring their own extent change; assigning them in
-        # one call aligns the Dataset once instead of once per variable.
-        clipped_bands = {}
-        for name in self.variables:
-            band = raster[name]
-            if attrs.Extent.from_attrs(band.attrs) is not None:
-                clipped_bands[name] = band.gs.clip_extent(geometry)
-        if clipped_bands:
-            raster = raster.assign(clipped_bands)
-        return cast("Dataset", raster)
 
     def _target_variables(self, target: list[str] | None) -> list[str]:
         """Select variables for metadata writes without treating a name as characters."""
@@ -837,7 +762,8 @@ class GeoDataset(
             >>> ds.gs.explore("ndvi", basemap="Imagery") * fields
             >>> ds.gs.explore(rgb=("B08", "B04", "B03"))
         """
-        from geosave.geodata.viz.explore import Explorer, RasterLayer
+        from geosave.geodata.viz.explore.explorer import Explorer
+        from geosave.geodata.viz.explore.layers import RasterLayer
 
         layer = RasterLayer(self._data, band, rgb=rgb, cmap=cmap, alpha=alpha)
         return Explorer(layers=[layer], basemap=basemap)
@@ -889,7 +815,7 @@ class GeoDataset(
             >>> ds.gs.plot(rgb=("B08", "B04", "B03"), clim=(0.0, 0.3))
             >>> ds.gs.plot("ndvi", cmap="YlGn") + ds.gs.write_rgb("B04", "B03", "B02").gs.plot()
         """
-        from geosave.geodata.viz.plot import draw_raster
+        from geosave.geodata.viz.plot.raster import draw_raster
 
         return draw_raster(
             self._data,
@@ -1144,7 +1070,7 @@ class GeoDataset(
 
         Examples:
             >>> item = product.gs.publish_item("out", id="khdtk-20250601")
-            >>> stac.create_catalog([item]).gs.to_geoparquet("out/catalog.parquet")
+            >>> stac.create_catalog([item]).stac.to_geoparquet("out/catalog.parquet")
         """
         from geosave.geodata import stac
 

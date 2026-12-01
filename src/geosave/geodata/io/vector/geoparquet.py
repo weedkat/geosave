@@ -22,7 +22,7 @@ from geosave.geodata.io import storage
 from geosave.geodata.io.storage import Location, StorageOptions
 
 if TYPE_CHECKING:
-    from geosave.geodata import GeoDataFrame
+    from geosave.geodata.typing import GeoDataFrame
 
 SUFFIXES = (".parquet", ".geoparquet")
 
@@ -45,7 +45,7 @@ class ParquetFooter:
     @property
     def holds_items(self) -> bool:
         """Return whether the columns are those of a STAC Item table."""
-        from geosave.geodata.stac.catalog import ITEM_COLUMNS
+        from geosave.geodata.stac.catalog.layout import ITEM_COLUMNS
 
         return all(key in self.columns for key in ITEM_COLUMNS)
 
@@ -116,7 +116,7 @@ def open_geoparquet(
         **open_options: Supported GeoPandas and Parquet read options.
 
     Returns:
-        Native GeoDataFrame with its stable `GeoCatalog` accessor. Item
+        Native GeoDataFrame; Item rows also carry the `stac` accessor. Item
         tables mirror the file's `stac-geoparquet` footer metadata in
         `attrs` and state every asset by absolute href: one a file stores
         relative is resolved against that file.
@@ -128,7 +128,8 @@ def open_geoparquet(
         >>> open_geoparquet("plots.parquet", columns=["name"]).columns
         Index(['name', 'geometry'], dtype='object')
     """
-    from geosave.geodata.stac.catalog import FOOTER_KEY, resolve_hrefs
+    from geosave.geodata.stac.catalog.layout import FOOTER_KEY
+    from geosave.geodata.stac.catalog.hrefs import resolve_hrefs
 
     # PyArrow accepts engine-specific keywords that GeoPandas cannot type.
     parquet_options = cast(
@@ -242,14 +243,9 @@ def write_geoparquet(
         >>> write_geoparquet(plots, "plots.parquet", compression="zstd")
         PosixUPath('plots.parquet')
     """
-    from geosave.geodata.stac.catalog import FOOTER_KEY, ITEM_COLUMNS
+    from geosave.geodata.core.vector.rules.catalog import plain_features
 
-    if FOOTER_KEY in gdf.attrs or all(key in gdf for key in ITEM_COLUMNS):
-        raise ValueError(
-            "Item rows are written as STAC GeoParquet; write them with "
-            "rows.gs.to_geoparquet or write_stac_geoparquet, after "
-            "stac.catalog.create_catalog gives them their catalog metadata"
-        )
+    gdf.gs.validate(plain_features)
     # PyArrow accepts engine-specific keywords that GeoPandas cannot type.
     parquet_options = cast(
         "dict[str, Any]", dict(write_options.pop("parquet_options", {}))

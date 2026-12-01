@@ -5,7 +5,7 @@ import pytest
 from dask.callbacks import Callback
 
 from geosave.geodata.io.raster.geotiff import write_cog
-from geosave.geodata.viz.explore import RasterLayer
+from geosave.geodata.viz.explore.layers import RasterLayer
 
 
 @pytest.fixture(autouse=True)
@@ -117,18 +117,18 @@ def test_a_read_covers_only_the_shown_date(monthly, monkeypatch):
 def test_row_layer_reads_its_rows_shown_bands(catalog, monkeypatch):
     import odc.stac
 
-    from geosave.geodata.core.vector.item import GeoCatalogItem
+    from geosave.geodata.core.vector.item import GeoItem
 
     requested = []
-    original = GeoCatalogItem.read_pixels
+    original = GeoItem.read_pixels
 
     def read_and_record(self, geobox, *, variables=None):
         requested.append(list(variables))
         return original(self, geobox, variables=variables)
 
-    monkeypatch.setattr(GeoCatalogItem, "read_pixels", read_and_record)
+    monkeypatch.setattr(GeoItem, "read_pixels", read_and_record)
     row = catalog.iloc[1]
-    (parsed,) = odc.stac.parse_items([row.gs.to_item()])
+    (parsed,) = odc.stac.parse_items([row.stac.to_item()])
     layer = RasterLayer(catalog.iloc[[1]].gs.to_dataset(parsed.geoboxes()[0]), row=row)
 
     image = layer.draw(create_layer_view(layer)).values()[0]
@@ -149,7 +149,7 @@ def test_geographic_file_renders_through_its_windows(tmp_path):
     from odc.geo.geobox import GeoBox
 
     from tests.conftest import build_dataset as build_raster
-    from geosave.geodata.io import open_raster
+    from geosave.geodata.io.openers import open_raster
 
     grid = GeoBox.from_bbox((100, 0, 101, 1), "EPSG:4326", shape=(64, 64))
     values = np.random.default_rng(0).random((64, 64)).astype("float32")
@@ -263,7 +263,7 @@ def test_rgb_scene_overview_is_bounded(scene, tmp_path):
     from odc.geo.geobox import GeoBox
 
     from tests.conftest import build_dataset as build_raster
-    from geosave.geodata.io import open_raster
+    from geosave.geodata.io.openers import open_raster
 
     grid = GeoBox.from_bbox((0, 0, 5120, 5120), crs=3857, shape=(512, 512))
     data = build_raster(
@@ -320,7 +320,7 @@ def test_multiband_item_viewport_uses_the_loaded_band_names(tmp_path):
     from datetime import UTC, datetime
 
     from geosave.geodata.io.raster.geotiff import write_cog
-    from geosave.geodata.stac.catalog import create_catalog
+    from geosave.geodata.stac.catalog.items import create_catalog
     from tests.geodata.conftest import create_file_items
     from tests.geodata.conftest import build_raster
 
@@ -338,7 +338,7 @@ def test_multiband_item_viewport_uses_the_loaded_band_names(tmp_path):
     entry.assets["image"].extra_fields["bands"] = [{"name": "red"}, {"name": "nir"}]
     catalog = create_catalog([entry])
     row = catalog.iloc[0]
-    scene = catalog.gs.to_dataset(source.gs.geobox)
+    scene = catalog.stac.to_dataset(geobox=source.gs.geobox)
     name = list(scene.data_vars)[1]
     layer = RasterLayer(scene, row=row, band=name)
 
@@ -351,7 +351,7 @@ def test_multiband_item_viewport_uses_the_loaded_band_names(tmp_path):
 
 
 def test_dataset_viewport_keeps_calculations_on_file_pixels(tmp_path):
-    from geosave.geodata.io import open_raster
+    from geosave.geodata.io.openers import open_raster
     from geosave.geodata.io.raster.geotiff import write_cog
     from tests.geodata.conftest import build_raster
 

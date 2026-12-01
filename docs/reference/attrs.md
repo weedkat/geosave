@@ -1,13 +1,8 @@
-# Metadata groups
+# gs.attrs
 
-Read and write metadata through accessor methods for everyday use. These APIs
-provide validated groups for custom operations.
-See [Describe raster values](../basics/attrs.md) and [Metadata behavior](../concepts/metadata.md).
+Attr groups: attrs that mean one value together, read with `.gs` properties and set with `write_*` methods.
 
 ::: geosave.geodata.attrs
-
-## Stamp groups
-
-::: geosave.geodata.attrs.stamp.stamp_attrs
-
-::: geosave.geodata.attrs.stamp.clear_attrs
+    options:
+      show_root_heading: false
+      show_submodules: false

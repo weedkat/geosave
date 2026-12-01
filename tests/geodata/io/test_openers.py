@@ -8,14 +8,13 @@ import pyarrow.parquet as pq
 import pytest
 import xarray as xr
 
-from geosave.geodata import open_vector
+from geosave.geodata.io.openers import open_vector
 from geosave.geodata.io.raster import geotiff
 from geosave.geodata.io.openers import open_raster
 from tests.geodata.conftest import build_raster
 
-from shapely import from_wkt
-from odc.geo.geom import Geometry
 from geosave.geodata import io
+from geosave.geodata.io.openers import open_raster_tree
 
 import zarr
 from geosave.geodata.io.raster import netcdf
@@ -32,7 +31,7 @@ def test_a_plain_vector_reads_back_with_its_own_columns(tmp_path, suffix):
     import geopandas as gpd
     from shapely.geometry import Point
 
-    from geosave.geodata import open_vector
+    from geosave.geodata.io.openers import open_vector
 
     plots = gpd.GeoDataFrame(
         {"class": [1, 2]}, geometry=[Point(0, 0), Point(1, 1)], crs="EPSG:4326"
@@ -118,7 +117,7 @@ def test_dataset_and_tree_openers_preserve_the_requested_shape_without_computing
         xr.testing.assert_equal(restored, source)
 
     with dask.config.set(scheduler=refuse):
-        tree = io.open_raster_tree(path)
+        tree = open_raster_tree(path)
     with tree:
         assert isinstance(tree, xr.DataTree)
         assert tree.groups == (("/", "/scene") if grouped else ("/",))
@@ -174,7 +173,7 @@ def test_group_selection_is_not_supported_for_banded_files():
 
 def test_tree_opening_requires_a_hierarchical_format():
     with pytest.raises(ValueError, match="which this opener does not read"):
-        io.open_raster_tree("scene.tif")
+        open_raster_tree("scene.tif")
 
 
 @pytest.mark.parametrize("suffix", [".geojson", ".gpkg", ".parquet"])
@@ -263,29 +262,6 @@ def test_a_raster_on_a_filesystem_gdal_lacks_reads_back(bucket, tmp_path):
         open_raster(f"{bucket}/missing.tif")
 
 
-@pytest.mark.parametrize("suffix", ["nc", "zarr", "tif"])
-def test_extent_round_trip(tmp_path, suffix):
-    geometry = Geometry(
-        from_wkt(
-            "MULTIPOLYGON (((0 0, 4 0, 4 4, 0 4, 0 0), "
-            "(1 1, 1 2, 2 2, 2 1, 1 1)), ((5 0, 6 0, 5 1, 5 0)))"
-        ),
-        "EPSG:3857",
-    )
-    raster = build_raster().gs.write_extent(geometry)
-    path = tmp_path / f"raster.{suffix}"
-    if suffix == "nc":
-        io.raster.netcdf.write_netcdf(raster, path)
-    elif suffix == "zarr":
-        io.raster.zarr.write_zarr(raster, path)
-    else:
-        io.raster.geotiff.write_cog(raster, path)
-    with io.open_raster(path) as restored:
-        assert restored.gs.region.extent == geometry
-        assert restored.red.gs.region.extent == geometry
-        np.testing.assert_array_equal(restored.red.values, raster.red.values)
-
-
 # A GeoTIFF holds one band stack with one packing; per-variable packing is
 # netCDF's and Zarr's.
 @pytest.mark.parametrize(
@@ -316,7 +292,7 @@ def test_both_representations_round_trip_per_variable_packing(
 
     writer(written.chunk({"x": 1, "y": 1}), path)
 
-    with io.open_raster(path, mask_and_scale=False) as restored:
+    with open_raster(path, mask_and_scale=False) as restored:
         assert restored.gs.geobox == source.gs.geobox
         for name in source.data_vars:
             assert restored[name].dtype == source[name].dtype
@@ -328,7 +304,7 @@ def test_both_representations_round_trip_per_variable_packing(
             )
             assert restored[name].attrs["_FillValue"] == 65535
 
-    with io.open_raster(path, mask_and_scale=True) as restored:
+    with open_raster(path, mask_and_scale=True) as restored:
         for name in source.data_vars:
             np.testing.assert_allclose(
                 restored[name], expected[name], atol=1e-7, equal_nan=True
@@ -342,9 +318,9 @@ def test_both_representations_round_trip_per_variable_packing(
 
     # Rewriting an externally decoded read must also encode exactly once.
     rewritten = tmp_path / f"rewritten.{suffix}"
-    with io.open_raster(path, mask_and_scale=True) as loaded:
+    with open_raster(path, mask_and_scale=True) as loaded:
         writer(loaded, rewritten)
-    with io.open_raster(rewritten, mask_and_scale=False) as restored:
+    with open_raster(rewritten, mask_and_scale=False) as restored:
         np.testing.assert_array_equal(restored.red, source.red)
 
     if suffix == "zarr":

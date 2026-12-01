@@ -1,45 +1,61 @@
+"""`rows.stac` converts and writes Item tables, and names what a plain table lacks."""
+
 from __future__ import annotations
 
 import geopandas as gpd
+import pandas as pd
 import pytest
-from shapely.geometry import Point
+from shapely.geometry import box
 
-from geosave.geodata.core.vector.catalog import dated, valid_geometry
+from geosave import open_vector
+from geosave.geodata.core.vector.catalog import GeoCatalog
+from geosave.geodata.core.vector.vector import GeoVector
 from geosave.geodata.errors import VectorValidationError
+from geosave.geodata.stac.catalog.items import create_catalog
+from tests.geodata.conftest import create_test_collection
+from tests.geodata.stac.conftest import entry
 
 
-def build_rows(**columns) -> gpd.GeoDataFrame:
-    """One Item row per entry of `id`, at the origin, with the Item columns."""
-    count = len(columns["id"])
-    fields = {"links": [[]] * count, "stac_extensions": [[]] * count}
-    fields["assets"] = [{"image": {"href": "/data/image.tif"}}] * count
-    fields.update(columns)
-    return gpd.GeoDataFrame(fields, geometry=[Point(0, 0)] * count, crs=4326)
+def test_an_item_table_is_a_vector_with_items():
+    catalog = create_catalog([entry()])
+
+    assert type(catalog.gs) is GeoVector
+    assert type(catalog.stac) is GeoCatalog
 
 
-def test_a_catalog_keeps_its_collections_through_geoparquet(catalog, tmp_path):
-    from geosave import open_vector
+def test_a_plain_table_names_the_item_columns_it_lacks():
+    plots = gpd.GeoDataFrame({"crop": ["maize"]}, geometry=[box(0, 0, 1, 1)], crs=4326)
 
-    path = catalog.gs.to_geoparquet(tmp_path / "items.parquet")
+    with pytest.raises(VectorValidationError) as raised:
+        plots.stac.to_items()
 
-    assert set(open_vector(path).gs.collections) == {"s2", "s1", "label"}
-
-
-def test_valid_geometry_names_the_broken_row() -> None:
-    rows = build_rows(id=["fine", "broken"])
-    rows.loc[1, "geometry"] = None
-
-    with pytest.raises(VectorValidationError, match="position 1.*broken"):
-        rows.gs.validate(valid_geometry)
-
-
-def test_dated_refuses_a_period_that_ends_before_it_starts():
-    rows = build_rows(
-        id=["invalid"],
-        datetime=["2025-01-15"],
-        start_datetime=["2025-02-01"],
-        end_datetime=["2025-01-01"],
+    assert str(raised.value).startswith(
+        "Missing columns ['id', 'links', 'assets', 'stac_extensions'], which STAC Items need."
     )
 
-    with pytest.raises(VectorValidationError, match="end_datetime precedes"):
-        rows.gs.validate(dated)
+
+def test_item_rows_stay_items_through_a_merge_that_drops_attrs():
+    catalog = create_catalog([entry()])
+    scores = pd.DataFrame({"id": [catalog.loc[0, "id"]], "score": [0.9]})
+
+    merged = catalog.merge(scores, on="id")
+
+    assert not merged.attrs
+    assert merged.stac.to_items()[0].id == catalog.loc[0, "id"]
+
+
+def test_collections_survive_a_stac_geoparquet_round_trip(tmp_path):
+    collection = create_test_collection("optical", description="Reflectance")
+    catalog = create_catalog([entry()], collections=[collection])
+
+    path = catalog.stac.to_geoparquet(tmp_path / "items.parquet")
+
+    assert open_vector(path).stac.collections["optical"].description == "Reflectance"
+
+
+def test_item_rows_do_not_write_as_plain_features(tmp_path):
+    catalog = create_catalog([entry()])
+
+    with pytest.raises(VectorValidationError, match="rows.stac.to_geoparquet"):
+        catalog.gs.to_geoparquet(tmp_path / "features.parquet")
+    assert not list(tmp_path.iterdir())

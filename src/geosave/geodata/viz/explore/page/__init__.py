@@ -50,7 +50,8 @@ def create_page(explorer: Explorer) -> pn.ui.Page:
         pn.ui.Column(
             explorer.status,
             Reflow(object=explorer.map, sizing_mode="stretch_both"),
-            explorer.tables,
+            explorer.vectors,
+            explorer.rasters,
             sizing_mode="stretch_both",
             margin=0,
         )

@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Hashable
+from collections.abc import Hashable, Sequence
+from typing import TYPE_CHECKING, Self
 
-
-class RegionFetchError(RuntimeError):
-    """A STAC search matched no items for a region."""
+if TYPE_CHECKING:
+    import pandas as pd
 
 
 class CollectionNotFoundError(LookupError):
@@ -57,4 +57,52 @@ class RasterValidationError(ValueError):
 
 
 class VectorValidationError(ValueError):
-    """Explain invalid spatial records with row context and a suggested correction."""
+    """Explain invalid spatial records: which rows, what is wrong, how to fix it.
+
+    Rules raise it through `missing_columns` or `at_rows`, so every message
+    reads `<subject>: <problem>. <fix>`. Rows are named by index label, which
+    a row accessor's one-row table keeps, so one message serves a table and
+    a row.
+    """
+
+    # Rows named in one message; the rest are counted.
+    NAMED_ROWS = 5
+
+    @classmethod
+    def missing_columns(cls, missing: Sequence[str], *, spec: str, fix: str) -> Self:
+        """Name the columns a spec needs that the table or row lacks.
+
+        Args:
+            missing: Absent columns, in the order the spec lists them.
+            spec: What needs them, such as "STAC Items".
+            fix: How to obtain rows that have them.
+        """
+        return cls(f"Missing columns {list(missing)}, which {spec} need. {fix}")
+
+    @classmethod
+    def at_rows(
+        cls, rows: pd.DataFrame, broken: pd.Series, problem: str, *, fix: str
+    ) -> Self:
+        """Name the rows that break a rule by index label, and by id when rows have one.
+
+        Args:
+            rows: The table the rule checked.
+            broken: True for each offending row, in row order.
+            problem: What is wrong with each of them.
+            fix: How to correct them.
+        """
+        import numpy as np
+
+        # Read by position: index labels may repeat, as after a concat.
+        selected = np.asarray(broken, dtype=bool)
+        labels = rows.index[selected].tolist()
+        ids = rows["id"].to_numpy()[selected].tolist() if "id" in rows else None
+        names = []
+        for position in range(min(len(labels), cls.NAMED_ROWS)):
+            name = repr(labels[position])
+            if ids is not None:
+                name += f" (id {ids[position]!r})"
+            names.append(name)
+        if len(labels) > cls.NAMED_ROWS:
+            names.append(f"{len(labels) - cls.NAMED_ROWS} more")
+        return cls(f"Rows {', '.join(names)}: {problem}. {fix}")

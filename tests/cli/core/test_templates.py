@@ -8,7 +8,7 @@ def test_template_discovery_ignores_non_recipes(tmp_path, monkeypatch):
     for task, method in [
         ("segmentation", "supervised"),
         ("segmentation", "fixmatch"),
-        ("lightning", "boilerplate"),
+        ("regression", "supervised"),
     ]:
         folder = tasks / task / "methods" / method
         folder.mkdir(parents=True)
@@ -17,7 +17,7 @@ def test_template_discovery_ignores_non_recipes(tmp_path, monkeypatch):
     (tasks / "segmentation/methods/__pycache__").mkdir()
     (tasks / "empty").mkdir()
     monkeypatch.setattr(templates, "TASKS_DIR", tasks)
-    assert templates.get_tasks() == ["lightning", "segmentation"]
+    assert templates.get_tasks() == ["regression", "segmentation"]
     assert templates.get_methods("segmentation") == ["supervised", "fixmatch"]
     assert templates.get_methods("unknown") == []
     assert (

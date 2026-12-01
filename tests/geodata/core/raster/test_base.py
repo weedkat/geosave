@@ -6,11 +6,9 @@ import numpy as np
 import pandas as pd
 import pytest
 import xarray as xr
-from odc.geo.geom import Geometry
-from shapely import Polygon
 
 
-from geosave.geodata import GeoDataset
+from geosave.geodata.core.raster.dataset import GeoDataset
 from geosave.geodata.core.raster.rules.datatree import same_geobox, same_grid
 from tests.geodata.conftest import build_raster, flat
 
@@ -80,7 +78,7 @@ def test_gs_reads_native_spatial_names() -> None:
 
 
 def test_a_band_read_from_disk_uses_native_cf_precision(tmp_path) -> None:
-    from geosave.geodata import open_raster
+    from geosave.geodata.io.openers import open_raster
 
     (written,) = flat(
         write_cogs(build_raster(packed=True), tmp_path, format_paths="scene.tif")
@@ -192,7 +190,7 @@ def test_tree_validation_allows_different_extents_unless_requested():
 
 
 def test_validation_errors_explain_correction_and_preserve_tree_context():
-    from geosave.geodata import RasterValidationError
+    from geosave.geodata.errors import RasterValidationError
 
     unlocated = xr.Dataset(
         {"red": (("y", "x"), np.ones((2, 3)))},
@@ -365,17 +363,3 @@ def test_chunk_heights_follow_dask_and_are_none_in_memory():
     chunked = raster.chunk(time=1, y=1, x=2)
     assert chunked.gs.chunk_heights == (1, 1)
     assert chunked.red.gs.chunk_heights == (1, 1)
-
-
-def test_extent_is_declared_only_never_the_grid():
-    raster = build_raster()
-    triangle = Geometry(
-        Polygon(raster.gs.geobox.extent.exterior.coords[:3]), raster.gs.crs
-    )
-
-    assert raster.gs.extent is None
-    assert raster.red.gs.extent is None
-    located = raster.gs.write_extent(triangle)
-    assert located.gs.extent == triangle
-    assert located.red.gs.extent == triangle
-    assert located.gs.write_extent(None).gs.extent is None

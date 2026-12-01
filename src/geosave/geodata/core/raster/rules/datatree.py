@@ -153,6 +153,29 @@ def one_raster(tree: xr.DataTree) -> None:
         raise RasterValidationError("Select one raster leaf first")
 
 
+def one_level(tree: xr.DataTree) -> None:
+    """Require a root without rasters whose every child is a raster leaf.
+
+    Each leaf is then one raster named by its path from the root, such as a
+    model input read by `to_tensor`.
+
+    Raises:
+        RasterValidationError: The root holds raster variables, or a child is
+            a group.
+    """
+    if tree.data_vars:
+        raise RasterValidationError(
+            "The root holds raster variables; place each raster in a child leaf"
+        )
+    for name, child in tree.children.items():
+        if child.children:
+            raise RasterValidationError(
+                f"This node is a group; a one-level tree holds one raster leaf "
+                f"per child of the root, such as {name}_{next(iter(child.children))!s}",
+                path=name,
+            )
+
+
 def splittable(dim: str) -> Rule[xr.DataTree]:
     """Require one raster leaf that can be split by position along `dim`.
 

@@ -10,8 +10,9 @@ from pystac.extensions.eo import EOExtension
 from pystac.extensions.projection import ProjectionExtension
 
 
-from geosave.geodata import GeoRegion, io, stac
-from geosave.geodata.stac.catalog import create_catalog
+from geosave.geodata import io, stac
+from geosave.geodata.core.region import GeoRegion
+from geosave.geodata.stac.catalog.items import create_catalog
 from tests.geodata.conftest import build_raster, raster_item
 
 
@@ -123,7 +124,7 @@ def local_catalog(tmp_path):
             },
         ),
     )
-    path = create_catalog([item]).gs.to_geoparquet(
+    path = create_catalog([item]).stac.to_geoparquet(
         tmp_path / "local.parquet", collections=[collection]
     )
     client = stac.StacTable(path)

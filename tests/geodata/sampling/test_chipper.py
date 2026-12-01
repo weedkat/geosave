@@ -12,11 +12,8 @@ from odc.geo.geobox import GeoBox
 
 import geosave as gs
 from geosave.geodata.errors import RasterValidationError
-from geosave.geodata.sampling import (
-    ChipLocation,
-    RasterChipper,
-    lay_chip_offsets,
-)
+from geosave.geodata.sampling.layout import ChipLocation, lay_chip_offsets
+from geosave.geodata.sampling.chipper import RasterChipper
 from tests.geodata.sampling.conftest import (
     DATES,
     GRID,
@@ -139,7 +136,7 @@ def test_chips_number_through_several_rasters_on_their_own_grids():
     assert chips[12][1].gs.geobox == SMALL_GRID[2:6, 4:8]
 
 
-def test_time_windows_are_rasters_like_any_other():
+def test_temporal_samples_are_rasters_like_any_other():
     windows = gs.iter_samples([build_tree()], "MS", size=2, keep="last")
     chips = list(RasterChipper(windows, size=5))
     assert len(chips) == 2 * 4
@@ -148,7 +145,7 @@ def test_time_windows_are_rasters_like_any_other():
     assert dict(chips[4][1]["label"].sizes) == {"y": 5, "x": 5}
 
 
-def test_each_chip_names_its_window_and_the_window_dates():
+def test_each_chip_names_its_sample_and_the_sample_dates():
     windows = list(gs.iter_samples([build_tree()], "MS", size=2, keep="last"))
     sources = []
     for location, _ in RasterChipper(windows, size=5):
@@ -167,7 +164,7 @@ def test_each_chip_names_its_window_and_the_window_dates():
 
 
 @pytest.mark.parametrize("kind", ["array", "dataset", "tree"])
-def test_single_rasters_and_streams_yield_identical_windows_and_chips(kind):
+def test_single_rasters_and_streams_yield_identical_samples_and_chips(kind):
     tree = build_tree()
     scene = tree["image"].to_dataset()
     raster = {"array": scene.red, "dataset": scene, "tree": tree}[kind]

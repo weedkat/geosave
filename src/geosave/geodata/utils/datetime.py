@@ -214,43 +214,6 @@ def parse_stem_dates(stem: str) -> DateRange | None:
     return min(start for start, _ in covered), max(end for _, end in covered)
 
 
-# Columns a vector row dates itself by, as STAC names them.
-ROW_TIME_COLUMNS = ("datetime", "start_datetime", "end_datetime")
-
-
-def read_row_spans(rows: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
-    """Read each row's first and last instant as naive UTC.
-
-    A row states `datetime`, or `start_datetime` and `end_datetime`. A missing
-    bound falls back to `datetime`; without either it stays NaT, which reads
-    as open.
-
-    Args:
-        rows: Vector rows with any of the STAC time columns.
-
-    Returns:
-        Start instants and end instants, indexed as `rows`.
-
-    Examples:
-        >>> starts, ends = read_row_spans(items)
-        >>> starts.dt.strftime("%Y-%m-%d").tolist()
-        ['2024-03-08', '2024-03-28']
-    """
-    no_instants = pd.Series(pd.NaT, index=rows.index, dtype="datetime64[ns]")
-    instants_by_column = {}
-    for column in ROW_TIME_COLUMNS:
-        if column in rows:
-            stamps = pd.to_datetime(rows[column], utc=True, format="mixed")
-            instants_by_column[column] = stamps.dt.tz_convert(None)
-    nominal_instants = instants_by_column.get("datetime", no_instants)
-    start_instants = instants_by_column.get("start_datetime", nominal_instants)
-    end_instants = instants_by_column.get("end_datetime", nominal_instants)
-    return (
-        start_instants.fillna(nominal_instants),
-        end_instants.fillna(nominal_instants),
-    )
-
-
 def find_overlapping(
     start_instants: pd.Series, end_instants: pd.Series, timespan: DateRange
 ) -> np.ndarray:

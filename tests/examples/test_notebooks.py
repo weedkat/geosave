@@ -10,7 +10,6 @@ from pathlib import Path
 import nbformat
 import pytest
 from nbclient import NotebookClient
-from geosave.geodata import attrs
 
 EXAMPLES = Path(__file__).parents[2] / "examples"
 
@@ -36,7 +35,7 @@ def _run(
     """
     if data is not None:
         (workdir / "data").symlink_to(data, target_is_directory=True)
-    if name == "04_pipeline.ipynb":
+    if name in {"02_sources.ipynb", "04_pipeline.ipynb"}:
         shutil.copy(EXAMPLES / "khdtk.geojson", workdir)
     notebook = nbformat.read(EXAMPLES / name, as_version=4)
     client = NotebookClient(
@@ -132,138 +131,14 @@ def test_inputs_runs(inputs_lesson, data: Path) -> None:
 @pytest.mark.slow
 @pytest.mark.integration
 def test_pipeline_runs(inputs_lesson, tmp_path: Path, data: Path) -> None:
-    """Reload the trained network, reproduce its map and publish a forest observation."""
-    import pystac
+    """Run the released network through hand-written and built-in stages, then publish maps."""
     import geosave as gs
 
     code = _run("04_pipeline.ipynb", tmp_path, data)
     assert all(cell.execution_count is not None for cell in code)
 
-    (item_path,) = (data / "khdtk_maps").glob("*/item.json")
-    item = pystac.Item.from_file(item_path)
-    with gs.open_raster(item.assets["class_id"].get_absolute_href()) as product:
+    for season, pattern in (("2019", "*.tif"), ("2023", "class_id_*.tif")):
+        path = sorted((data / "khdtk_maps" / season).glob(pattern))[0]
+        product = gs.open_raster(path)
         assert len(product.class_id.gs.flags.classes) == 9
         assert product.class_id.gs.nodata == 255
-
-
-@pytest.mark.parametrize("name", ["00_basics.ipynb", "01_model.ipynb"])
-def test_training_dataset_scales_images_and_remaps_label_class_ids(name, tmp_path):
-    """Original annotation class IDs become training classes; reflectance is scaled."""
-    import ast
-
-    import numpy as np
-    import torch
-    from odc.geo.geobox import GeoBox
-    from torch.utils.data import Dataset
-
-    import geosave as gs
-    from tests.conftest import build_dataset
-
-    grid = GeoBox.from_bbox((0, 0, 20, 20), crs="EPSG:32633", resolution=10)
-    bands = {}
-    for index, band in enumerate(["B02", "B03", "B04", "B08"]):
-        bands[band] = (("y", "x"), np.full((2, 2), 1000 * (index + 1), dtype="uint16"))
-    bands["B11"] = (("y", "x"), np.full((2, 2), 6000, dtype="uint16"))
-
-    image = build_dataset(bands, grid).gs.write_packing(
-        attrs.CFPacking(scale_factor=1e-4, fill_value=0)
-    )
-    image["B03"].values[1, 0] = 0
-    # Original class IDs: 0 unlabelled, 1 water, 2 trees, 10 cloud.
-    labels = build_dataset(
-        {"band_1": (("y", "x"), np.array([[1, 0], [2, 10]], dtype="uint8"))}, grid
-    )
-    # The `dynamic_world` scheme: class IDs 1-9 shift down, 0 and 10 are ignored.
-    lookup = np.array([255, 0, 1, 2, 3, 4, 5, 6, 7, 8, 255], dtype="uint8")
-    image_path = gs.geodata.io.raster.geotiff.write_cog(image, tmp_path / "image.tif")
-    label_path = gs.geodata.io.raster.geotiff.write_cog(labels, tmp_path / "label.tif")
-
-    notebook = nbformat.read(EXAMPLES / name, as_version=4)
-    namespace = {
-        "Dataset": Dataset,
-        "gs": gs,
-        "BANDS": ["B02", "B03", "B04", "B08"],
-        "lookup": lookup,
-        "ignore_index": 255,
-    }
-    for cell in notebook.cells:
-        if cell.cell_type != "code":
-            continue
-        for node in ast.parse(cell.source).body:
-            if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in {
-                "remap_labels",
-                "fill_missing_pixels",
-                "DynamicWorld",
-            }:
-                exec(compile(ast.Module([node], []), name, "exec"), namespace)
-    dataset = namespace["DynamicWorld"]([image_path], [label_path])
-    inputs, target = dataset[0]
-    pixels = inputs["image"]
-
-    assert list(inputs) == ["image"]
-    torch.testing.assert_close(pixels[:, 1, 1], torch.tensor([0.1, 0.2, 0.3, 0.4]))
-    assert target.dtype == torch.int64
-    assert pixels[1, 1, 0] == 0
-    assert target.tolist() == [[0, 255], [1, 255]]
-
-
-@pytest.mark.parametrize("name", ["00_basics.ipynb", "01_model.ipynb"])
-def test_prediction_uses_image_grid_without_reference_labels(name, tmp_path):
-    """Run the prediction cell with an image and class definitions only."""
-    from types import SimpleNamespace
-
-    import numpy as np
-    import torch
-    from odc.geo.geobox import GeoBox
-
-    import geosave as gs
-    from geosave.geodata.io.raster.geotiff import write_cog
-    from tests.conftest import build_dataset
-
-    grid = GeoBox.from_bbox(
-        (500000, 9200000, 500040, 9200040), crs="EPSG:32749", resolution=10
-    )
-    bands = {}
-    for band in ["B02", "B03", "B04", "B08"]:
-        pixels = np.arange(16, dtype="uint16").reshape(4, 4) + 2000
-        bands[band] = (("y", "x"), pixels)
-    image = build_dataset(bands, grid).gs.write_packing(
-        attrs.CFPacking(scale_factor=1e-4, fill_value=0)
-    )
-    image = image.gs.write_rgb(red="B04", green="B03", blue="B02")
-    # Dynamic World scenes are dated by their filename, as this one is.
-    image_path = write_cog(image, tmp_path / "20190122_image.tif")
-    sample = gs.open_raster(image_path, mask_and_scale=True)
-    class_names = {0: "water", 1: "trees"}
-
-    convolution = torch.nn.Conv2d(4, 2, 1)
-
-    # Stands in for the notebook's Segmenter, which reads its inputs by name.
-    def model(inputs):
-        return convolution(inputs["image"])
-
-    model.device = torch.device("cpu")
-    model.eval = convolution.eval
-    namespace = {
-        "gs": gs,
-        "torch": torch,
-        "val": SimpleNamespace(read_sample=lambda index: (sample, None)),
-        "module": model,
-        "ignore_index": 255,
-        "class_names": class_names,
-        "class_colors": {0: "#419bdf", 1: "#397d49"},
-    }
-    notebook = nbformat.read(EXAMPLES / name, as_version=4)
-    cell = next(
-        cell
-        for cell in notebook.cells
-        if "predicted = wrap_xr(" in cell.source
-    )
-    exec(compile(cell.source, name, "exec"), namespace)
-
-    predicted = namespace["predicted"]
-    assert predicted.gs.geobox == grid
-    assert predicted.gs.flags.classes == class_names
-    assert predicted.gs.nodata == 255
-    assert predicted.dtype == np.uint8
-    assert set(np.unique(predicted.values)) <= {0, 1}

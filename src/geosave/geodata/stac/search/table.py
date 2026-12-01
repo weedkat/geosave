@@ -16,7 +16,7 @@ from geosave.geodata.io.storage import create_upath
 from .query import SearchParams, StacQuery
 
 if TYPE_CHECKING:
-    from geosave.geodata import GeoDataFrame
+    from geosave.geodata.typing import GeoDataFrame
     from geosave.geodata.io.storage import Location
 
 
@@ -62,7 +62,7 @@ class StacTable:
 
     def search(self, query: StacQuery | SearchParams) -> GeoDataFrame:
         """Return matching Items as a native catalog with Collection metadata."""
-        from geosave.geodata.stac.catalog import create_catalog
+        from geosave.geodata.stac.catalog.items import create_catalog
 
         items = self.search_items(query)
         identities = dict.fromkeys(

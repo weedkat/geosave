@@ -17,10 +17,11 @@ import xarray as xr
 from odc.geo import CRS
 from odc.geo.geobox import GeoBox
 
-from geosave.geodata import GeoRegion, stac
+from geosave.geodata import stac
+from geosave.geodata.core.region import GeoRegion
 from geosave.geodata.stac import StacClient, StacQuery
 
-from .base import Ingestor
+from .base import RasterIngestor
 
 # 1. Product ------------------------------------------------------------------
 
@@ -70,7 +71,7 @@ class Provider(Enum):
 # 3. Ingestor -----------------------------------------------------------------
 
 
-class Sentinel1RTCIngestor(Ingestor):
+class Sentinel1RTCIngestor(RasterIngestor):
     """Load the Sentinel-1 RTC acquisitions over a region.
 
     Every band is float32 terrain-flattened gamma0 backscatter in linear
@@ -79,11 +80,8 @@ class Sentinel1RTCIngestor(Ingestor):
     in polar regions.
 
     Args:
-        name: Name of the collection node.
+        name: Name of the collection's leaf in the raster tree.
         bands: Polarizations to load, such as `["VV", "VH"]`.
-        groups: Child node names mapping a partition of `bands`, such as
-            `{"sar": ["VV", "VH"]}`. None keeps every band in the collection
-            node itself.
         provider: Catalog to read.
         resolution: Pixel size of the region grid, in CRS units.
         crs: CRS of the region grid; None uses the region's UTM zone.
@@ -93,17 +91,17 @@ class Sentinel1RTCIngestor(Ingestor):
         chunks: Spatial chunk side in pixels.
         time_chunks: Dates per chunk; -1 puts every date in one chunk, which
             suits composites, and 1 suits reading a few dates at a time. A
-            staged tree keeps this layout.
+            staged raster tree keeps this layout.
 
     Raises:
         ValueError: A band is not a Sentinel-1 polarization.
 
     Examples:
         >>> ingestor = Sentinel1RTCIngestor(
-        ...     "sar", ["VV", "VH"], filter="sat:orbit_state = 'ascending'"
+        ...     "s1", ["VV", "VH"], filter="sat:orbit_state = 'ascending'"
         ... )
-        >>> ingestor(region)["sar"]
-        <xarray.DataTree 'sar'> ...
+        >>> ingestor(region)
+        <xarray.Dataset> ...
     """
 
     def __init__(
@@ -111,7 +109,6 @@ class Sentinel1RTCIngestor(Ingestor):
         name: str,
         bands: list[str],
         *,
-        groups: dict[str, list[str]] | None = None,
         provider: Provider = Provider.planetary_computer,
         resolution: float = 10.0,
         crs: str | None = None,
@@ -124,7 +121,6 @@ class Sentinel1RTCIngestor(Ingestor):
             if band not in POLARIZATIONS:
                 raise ValueError(f"{band!r} is not a Sentinel-1 polarization")
         self.name = name
-        self.groups = groups
         self.bands = bands
         self.provider = provider
         self.source = provider.value
@@ -136,14 +132,17 @@ class Sentinel1RTCIngestor(Ingestor):
         self.chunks = chunks
         self.time_chunks = time_chunks
 
-    def __call__(self, region: GeoRegion) -> xr.DataTree:
-        """Load every acquisition over a region onto the configured grid, lazily.
+    def __call__(self, region: GeoRegion) -> xr.Dataset:
+        """Load every acquisition over a region onto the configured grid.
 
         Args:
             region: Place and time span to read.
 
         Returns:
-            The collection's subtree; pixels are read when computed.
+            One lazy Dataset, one variable per band.
+
+        Raises:
+            ValueError: No acquisition covers the region.
         """
         crs = self.crs if self.crs is not None else CRS.utm(region.extent.centroid)
         geobox = GeoBox.from_geopolygon(
@@ -158,12 +157,11 @@ class Sentinel1RTCIngestor(Ingestor):
             query = query.set_filter(self.filter)
         return self.client.search_items(query)
 
-    def load(self, items: list[pystac.Item], geobox: GeoBox) -> xr.DataTree:
+    def load(self, items: list[pystac.Item], geobox: GeoBox) -> xr.Dataset:
         """Load the provider's Items onto a grid, one step per solar day.
 
         Raises:
-            ValueError: No Items, or groups that are empty or do not partition
-                the bands.
+            ValueError: No Items.
         """
         if not items:
             raise ValueError("no Sentinel-1 RTC acquisition to load")
@@ -181,4 +179,4 @@ class Sentinel1RTCIngestor(Ingestor):
             nodata=NODATA,
             resampling=self.resampling,
         )
-        return dataset.gs.to_tree(self.name, groups=self.groups)
+        return dataset
