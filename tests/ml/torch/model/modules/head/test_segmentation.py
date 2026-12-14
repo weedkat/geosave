@@ -9,7 +9,8 @@ from geosave.ml.torch.model.chain.published import Published
 
 
 class StubEncoder(torch.nn.Module):
-    returns = ("pyramid",)
+    inputs = ("image",)
+    outputs = ("pyramid",)
 
     input_size: Published[int | tuple[int, int]]
 
@@ -23,7 +24,8 @@ class StubEncoder(torch.nn.Module):
 
 
 class StubDecoder(torch.nn.Module):
-    returns = ("feature_map",)
+    inputs = ("pyramid",)
+    outputs = ("feature_map",)
 
     feature_channels: Published[int]
 
@@ -41,7 +43,10 @@ def test_earlier_modules_supply_the_feature_width_and_input_size() -> None:
         {
             "encoder": {"class_path": f"{__name__}.StubEncoder"},
             "decoder": {"class_path": f"{__name__}.StubDecoder"},
-            "head": {"name": "segmentation", "init_args": {"num_classes": 3}},
+            "head": {
+                "name": "segmentation",
+                "init_args": {"num_classes": 3},
+            },
         }
     )
 

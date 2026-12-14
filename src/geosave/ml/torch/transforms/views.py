@@ -4,6 +4,8 @@ from typing import TypedDict
 
 import torch
 
+from geosave.geodata.raster.context.typing import ContextTensors
+
 from .augmenter import DataKey, ImageAugmenter
 
 type Inputs = dict[str, torch.Tensor]
@@ -23,8 +25,8 @@ class Views(TypedDict):
 
 
 def augment_views(
-    inputs: Inputs,
-    layers: list[str],
+    pixels: Inputs,
+    context: ContextTensors,
     augmenter: ImageAugmenter,
     strong_augmenter: ImageAugmenter,
 ) -> Views:
@@ -34,22 +36,18 @@ def augment_views(
     weak view labels the strong view pixel by pixel.
 
     Args:
-        inputs: Batched named tensors of one unlabeled batch.
-        layers: Names of the pixel tensors to augment together.
+        pixels: Batched pixel tensors to augment together, keyed by input name.
+        context: Named chip context tensors shared by both views.
         augmenter: Augmentation shared with labeled training.
         strong_augmenter: Photometric augmentation drawn for the strong view.
 
     Returns:
         The weak and the strong view; other tensors are shared by both.
     """
-    keys: list[DataKey] = ["input" for _ in layers]
+    keys: list[DataKey] = ["input" for _ in pixels]
+    weak_pixels = augmenter(*pixels.values(), data_keys=keys)
+    strong_pixels = strong_augmenter(*weak_pixels, data_keys=keys)
 
-    weak = dict(inputs)
-    images = augmenter(*(weak[name] for name in layers), data_keys=keys)
-    weak.update(zip(layers, images, strict=True))
-
-    strong = dict(weak)
-    images = strong_augmenter(*(strong[name] for name in layers), data_keys=keys)
-    strong.update(zip(layers, images, strict=True))
-
-    return {"weak": weak, "strong": strong}
+    weak = dict(zip(pixels, weak_pixels, strict=True))
+    strong = dict(zip(pixels, strong_pixels, strict=True))
+    return {"weak": {**weak, **context}, "strong": {**strong, **context}}

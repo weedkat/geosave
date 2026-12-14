@@ -5,7 +5,6 @@ from torch import nn
 
 from geosave.ml.torch.model.chain.config import ModuleConfig
 from geosave.ml.torch.model.chain.published import Published
-from geosave.ml.torch.model.chain.registry import MODULES
 
 
 class Encoder(nn.Module):
@@ -30,14 +29,9 @@ class Decoder(nn.Module):
         return pyramid
 
 
-def test_a_config_selects_a_registered_or_an_importable_class():
-    assert ModuleConfig(name="dinov3").find_class() is MODULES["dinov3"]
-    assert ModuleConfig(class_path="torch.nn.Identity").find_class() is nn.Identity
-
-
-def test_a_completed_config_writes_out_published_and_default_arguments():
+def test_a_completed_config_writes_out_published_arguments_before_standard_ones():
     spec = ModuleConfig(class_path=f"{__name__}.Decoder").complete(
-        [{"encoder": Encoder(channels=8)}]
+        [{"encoder": Encoder(channels=8)}], {"channels": 3}
     )
 
     assert spec.init_args == {"channels": 8}
@@ -47,7 +41,7 @@ def test_a_completed_config_writes_out_published_and_default_arguments():
 def test_a_release_turns_upstream_weights_off():
     spec = ModuleConfig(class_path=f"{__name__}.Encoder", init_args={"channels": 8})
 
-    released = spec.complete({}).release()
+    released = spec.complete([], {}).release()
 
     assert released == {
         "class_path": f"{__name__}.Encoder",

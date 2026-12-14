@@ -1,7 +1,7 @@
 import typer
 from dotenv import load_dotenv
 
-from .commands.create import create
+from .create import create
 
 app = typer.Typer(
     help="GeoSave CLI",

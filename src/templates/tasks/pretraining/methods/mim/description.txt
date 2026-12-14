@@ -1,1 +1,0 @@
-Reconstruct hidden patches of unlabeled imagery. Supply a project Dataset.

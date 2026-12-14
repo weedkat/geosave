@@ -10,8 +10,7 @@
   "exclude": [
     "**/__pycache__",
     "workspace",
-    "examples",
-    "src/templates"
+    "examples"
   ],
   "reportMissingTypeStubs": false
 }

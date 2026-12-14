@@ -32,6 +32,15 @@ class TestOutline:
 
         assert isinstance(lines, hv.Path) and isinstance(points, hv.Points)
 
+    def test_draws_single_and_multipart_points_together(self) -> None:
+        sites = frame(Point(1, 2), MultiPoint([(3, 4), (5, 6)]))
+
+        (points,) = sites.gs.plot()
+
+        assert sorted(points.dimension_values("x")) == [1, 3, 5]
+        assert sorted(points.dimension_values("y")) == [2, 4, 6]
+        hv.render(points)
+
     def test_overlays_mixed_geometry(self) -> None:
         drawn = frame(Polygon(RING), Point(20, 20)).gs.plot()
 

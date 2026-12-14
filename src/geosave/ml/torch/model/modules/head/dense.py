@@ -1,20 +1,22 @@
 from __future__ import annotations
 
+from typing import ClassVar
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
 from geosave.ml.torch.typing import FeatureMap
 
 
 class DenseHead(nn.Module):
     """Map one decoded feature map to per-pixel outputs.
 
-    Optional conv refinement, then dropout, then a 1x1 projection. Serves
-    segmentation logits and pixelwise regression alike; ``num_classes`` is the
-    output channel count either way.
+    Optional convolution and dropout precede the final 1x1 projection.
+    Each output channel represents a class logit or a regression estimate.
 
     Args:
-        num_classes: number of output channels (classes or regression outputs).
+        out_channels: Number of output channels.
         feature_channels: channel width of the decoded feature map. Auto-wired
             from whatever fills the 'decoder' slot during chain construction; set
             it directly for standalone use.
@@ -28,11 +30,12 @@ class DenseHead(nn.Module):
         dropout: Dropout2d probability before the projection; ``0.0`` => no dropout.
     """
 
-    returns = ("logits",)
+    inputs: ClassVar[tuple[str, ...]] = ("feature_map",)
+    outputs: ClassVar[tuple[str, ...]] = ("raw_outputs",)
 
     def __init__(
         self,
-        num_classes: int,
+        out_channels: int,
         feature_channels: int,
         input_size: int | tuple[int, int] | None = None,
         hidden_channels: int | None = None,
@@ -55,25 +58,26 @@ class DenseHead(nn.Module):
             in_channels = hidden_channels
         if dropout > 0.0:
             layers.append(nn.Dropout2d(dropout))
-        layers.append(nn.Conv2d(in_channels, num_classes, kernel_size=1))
+        layers.append(nn.Conv2d(in_channels, out_channels, kernel_size=1))
         self.layers = nn.Sequential(*layers)
 
     def forward(self, feature_map: FeatureMap) -> torch.Tensor:
-        """Project feature map to per-pixel logits, resized to `input_size` if given.
+        """Project features to per-pixel outputs, resized to `input_size` if given.
 
         Args:
             feature_map: (B, feature_channels, H, W) decoded feature map.
 
         Returns:
-            (B, num_classes, H, W) logits tensor.
+            Tensor shaped (B, out_channels, H, W).
         """
-        logits = self.layers(feature_map)
+        raw_outputs = self.layers(feature_map)
 
-        if self.input_size is not None and logits.shape[-2:] != self.input_size:
-            logits = F.interpolate(
-                logits,
+        if self.input_size is not None and raw_outputs.shape[-2:] != self.input_size:
+            raw_outputs = F.interpolate(
+                raw_outputs,
                 size=self.input_size,
                 mode="bilinear",
                 align_corners=False,
             )
-        return logits
+
+        return raw_outputs

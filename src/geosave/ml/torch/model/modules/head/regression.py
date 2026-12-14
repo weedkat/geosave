@@ -18,17 +18,21 @@ class RegressionHead(DenseHead):
         hidden_channels: Width of an optional 3x3 conv refinement. None
             projects linearly.
         dropout: Dropout2d probability before the projection.
-        units: Unit the values are in, shared by every variable. None states
-            no unit.
+        shared_unit: Unit shared by every output variable. None leaves it
+            unspecified.
 
     Raises:
         ValueError: `variables` is empty or names a variable twice.
 
     Examples:
-        >>> head = RegressionHead(variables=["biomass"], feature_channels=256, units="t/ha")
+        >>> head = RegressionHead(
+        ...     variables=["biomass"], feature_channels=256, shared_unit="t/ha"
+        ... )
         >>> head.variables
         ['biomass']
     """
+
+    outputs = ("estimates",)
 
     def __init__(
         self,
@@ -37,7 +41,7 @@ class RegressionHead(DenseHead):
         input_size: int | tuple[int, int] | None = None,
         hidden_channels: int | None = None,
         dropout: float = 0.0,
-        units: str | None = None,
+        shared_unit: str | None = None,
     ) -> None:
         if not variables:
             raise ValueError("a regression head needs at least one variable")
@@ -45,11 +49,11 @@ class RegressionHead(DenseHead):
         if repeated:
             raise ValueError(f"variables name {repeated} more than once")
         super().__init__(
-            num_classes=len(variables),
+            out_channels=len(variables),
             feature_channels=feature_channels,
             input_size=input_size,
             hidden_channels=hidden_channels,
             dropout=dropout,
         )
         self.variables = list(variables)
-        self.units = units
+        self.shared_unit = shared_unit

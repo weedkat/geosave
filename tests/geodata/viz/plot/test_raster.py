@@ -1,3 +1,6 @@
+import subprocess
+import sys
+
 import holoviews as hv
 import matplotlib
 import numpy as np
@@ -6,8 +9,8 @@ import xarray as xr
 from matplotlib.axes import Axes
 from odc.geo.geobox import GeoBox
 
+from geosave.geodata.raster import attrs
 from tests.conftest import build_dataset as build_raster
-from geosave.geodata import attrs
 
 matplotlib.use("agg")
 hv.extension("matplotlib")
@@ -163,3 +166,18 @@ class TestVariables:
         # Dropping the attrs drops the colour interpretation write_rgb recorded.
         with pytest.raises(ValueError, match="records no composite"):
             rgb.drop_attrs().gs.plot()
+
+
+def test_plot_import_leaves_matplotlib_current() -> None:
+    """Figures display static: importing hvPlot must not leave bokeh current."""
+    script = (
+        "import holoviews as hv\n"
+        "import geosave.geodata.viz.plot.raster\n"
+        "print(hv.Store.current_backend)\n"
+    )
+
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, check=True
+    )
+
+    assert result.stdout.strip() == "matplotlib"

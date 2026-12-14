@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import math
 import shutil
 from pathlib import Path
@@ -21,23 +20,28 @@ def data(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 
 def _run(
-    name: str, workdir: Path, data: Path | None = None
+    name: str, workdir: Path, data: Path | None = None, *, through: str | None = None
 ) -> list[nbformat.NotebookNode]:
-    """Execute one notebook in a fresh kernel.
+    """Execute a notebook or its opening section in a fresh kernel.
 
     Args:
         name: Notebook file in `examples/`.
         workdir: Directory containing the lesson's inputs and any project modules.
         data: Folder linked as `data/` for inputs and outputs shared across lessons.
+        through: Last cell ID to run when checking only the opening section.
 
     Returns:
         The notebook's executed code cells and outputs.
     """
     if data is not None:
         (workdir / "data").symlink_to(data, target_is_directory=True)
-    if name in {"02_sources.ipynb", "04_pipeline.ipynb"}:
+    if name in {"00_quickstart.ipynb", "02_sources.ipynb", "04_pipeline.ipynb"}:
         shutil.copy(EXAMPLES / "khdtk.geojson", workdir)
     notebook = nbformat.read(EXAMPLES / name, as_version=4)
+    if through is not None:
+        ids = [cell.id for cell in notebook.cells]
+        notebook.cells = notebook.cells[: ids.index(through) + 1]
+
     client = NotebookClient(
         notebook,
         timeout=1200,
@@ -67,24 +71,58 @@ def _scalars(run: Path) -> dict[str, int]:
 
 @pytest.mark.slow
 @pytest.mark.integration
-def test_basics_runs(tmp_path: Path, data: Path) -> None:
-    code = _run("00_basics.ipynb", tmp_path, data)
+def test_raster_map_runs(tmp_path: Path) -> None:
+    """Map the Davis crop with the live Sentinel-2 L2A product."""
+    import geosave as gs
 
+    code = _run("01_rasters.ipynb", tmp_path, through="write")
     assert all(cell.execution_count is not None for cell in code)
-    scalars = _scalars(tmp_path / "lightning_logs/00_basics/version_0")
-    for tag in ("train_loss_step", "val_loss", "val_miou", "val_accuracy"):
-        assert tag in scalars
-    # One validation point per epoch: a single epoch would plot as a dot.
-    assert scalars["val_miou"] > 1
+
+    with gs.open_raster(tmp_path / "output/ndvi.tif") as saved:
+        assert saved.ndvi.shape == (337, 267)
+        assert saved.ndvi.mean().compute().item() == pytest.approx(0.40, abs=0.01)
+
+
+@pytest.fixture(scope="session")
+def quickstart_lesson(
+    tmp_path_factory: pytest.TempPathFactory, data: Path
+) -> tuple[Path, list[nbformat.NotebookNode]]:
+    """Release the model used by the pipeline lesson and map the 2023 imagery."""
+    workdir = tmp_path_factory.mktemp("quickstart_lesson")
+    code = _run("00_quickstart.ipynb", workdir, data)
+    return workdir, code
 
 
 @pytest.mark.slow
 @pytest.mark.integration
-def test_model_runs(tmp_path: Path, data: Path) -> None:
-    code = _run("01_model.ipynb", tmp_path, data)
+def test_quickstart_runs(quickstart_lesson, data: Path) -> None:
+    """Train with the segmentation task and release the run as a pipeline."""
+    import geosave as gs
+
+    workdir, code = quickstart_lesson
 
     assert all(cell.execution_count is not None for cell in code)
-    assert "val_miou" in _scalars(tmp_path / "lightning_logs/01_model/version_0")
+    scalars = _scalars(workdir / "lightning_logs/00_quickstart/version_0")
+    assert scalars["val_iou_macro"] == 2
+    assert "test_iou_macro" in scalars
+
+    release = data / "landcover_pipeline"
+    assert (release / "config.json").is_file()
+    assert (release / "model/config.json").is_file()
+    assert (release / "model/model.safetensors").is_file()
+
+    maps = gs.open_vector(data / "khdtk_maps/2023/catalog.parquet")
+    with gs.open_raster(maps.iloc[0].stac.to_item().assets["class_id"].href) as product:
+        assert len(product.class_id.gs.flags.class_map) == 9
+        assert product.class_id.gs.nodata == 255
+
+
+@pytest.mark.slow
+@pytest.mark.integration
+def test_rasters_runs(tmp_path: Path, data: Path) -> None:
+    code = _run("01_rasters.ipynb", tmp_path, data)
+
+    assert all(cell.execution_count is not None for cell in code)
 
 
 @pytest.mark.slow
@@ -103,42 +141,39 @@ def test_sources_runs(tmp_path: Path) -> None:
         assert str(saved.time.values).startswith("2019-08-")
         assert np.nanstd(saved.NDVI.values) > 0
 
-
-@pytest.fixture(scope="session")
-def inputs_lesson(
-    tmp_path_factory: pytest.TempPathFactory, data: Path
-) -> tuple[Path, list[nbformat.NotebookNode]]:
-    """Run lesson 3 once to produce the release for lesson 4."""
-    workdir = tmp_path_factory.mktemp("landcover_lessons")
-    code = _run("03_inputs.ipynb", workdir, data)
-    return workdir, code
+        with gs.open_raster(tmp_path / "data/jakarta/monthly.zarr") as monthly:
+            assert monthly.gs.geobox == saved.gs.geobox
+            assert monthly.sizes["time"] == 1
+            assert {"B02", "B03", "B04", "B08", "VV", "VH", "NDVI"} == set(
+                monthly.data_vars
+            )
+            np.testing.assert_allclose(monthly.NDVI.values[0], saved.NDVI.values)
+            assert np.isfinite(monthly.VV.values).any()
 
 
 @pytest.mark.slow
 @pytest.mark.integration
-def test_inputs_runs(inputs_lesson, data: Path) -> None:
-    workdir, code = inputs_lesson
+def test_model_runs(tmp_path: Path, data: Path) -> None:
+    code = _run("03_model.ipynb", tmp_path, data)
+
     assert all(cell.execution_count is not None for cell in code)
-    assert "val_miou" in _scalars(workdir / "lightning_logs/03_inputs/version_0")
-    release = data / "landcover_release"
-    config = json.loads((release / "config.json").read_text())
-    assert list(config) == ["encoder", "decoder", "head"]
-    assert config["encoder"]["init_args"]["pretrained"] is False
-    assert (release / "model.safetensors").is_file()
-    assert (release / "labels.yaml").is_file()
+    scalars = _scalars(tmp_path / "lightning_logs/03_model/version_0")
+    for tag in ("train_iou_macro", "val_loss", "val_iou_macro", "val_accuracy_micro"):
+        assert scalars[tag] == 2
 
 
 @pytest.mark.slow
 @pytest.mark.integration
-def test_pipeline_runs(inputs_lesson, tmp_path: Path, data: Path) -> None:
-    """Run the released network through hand-written and built-in stages, then publish maps."""
+def test_pipeline_runs(quickstart_lesson, tmp_path: Path, data: Path) -> None:
+    """Follow the custom publisher's links to the classified maps."""
     import geosave as gs
 
     code = _run("04_pipeline.ipynb", tmp_path, data)
     assert all(cell.execution_count is not None for cell in code)
 
-    for season, pattern in (("2019", "*.tif"), ("2023", "class_id_*.tif")):
-        path = sorted((data / "khdtk_maps" / season).glob(pattern))[0]
-        product = gs.open_raster(path)
-        assert len(product.class_id.gs.flags.classes) == 9
-        assert product.class_id.gs.nodata == 255
+    forest = gs.open_vector(data / "khdtk_forest/2019/catalog.parquet")
+    first = forest.iloc[0].stac.to_item()
+    assert set(first.assets) == {"forest", "forest_probability"}
+
+    with gs.open_raster(first.assets["forest"].href) as product:
+        assert product.forest.gs.flags.class_map == {0: "other", 1: "forest"}

@@ -1,1 +1,1 @@
-"""Raster ingestors, one per source collection."""
+"""Resolve named raw observations from supplied data or products."""

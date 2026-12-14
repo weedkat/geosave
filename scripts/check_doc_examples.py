@@ -13,6 +13,7 @@ import re
 import shutil
 import tempfile
 import time
+from contextlib import chdir
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -27,8 +28,8 @@ FIGURES = {
 
 
 def find_pages() -> list[str]:
-    """Return every page with an executable fence, relative to `docs/`."""
-    pages = []
+    """Include the repository README and pages with executable examples."""
+    pages = ["../README.md"]
     for path in sorted(DOCS.rglob("*.md")):
         if "```python\n" in path.read_text():
             pages.append(str(path.relative_to(DOCS)))
@@ -56,23 +57,19 @@ def main() -> None:
     parser.add_argument("--figures", action="store_true", help="Refresh figures")
     args = parser.parse_args()
 
-    original = Path.cwd()
     with tempfile.TemporaryDirectory(prefix="geosave-docs-") as directory:
         os.environ.setdefault("MPLCONFIGDIR", str(Path(directory) / "matplotlib"))
-        for name in SAMPLES:
-            shutil.copy(DOCS / "assets" / name, directory)
-        os.chdir(directory)
+        for page in args.pages or find_pages():
+            with tempfile.TemporaryDirectory(dir=directory) as workdir, chdir(workdir):
+                for name in SAMPLES:
+                    shutil.copy(DOCS / "assets" / name, workdir)
 
-        try:
-            for page in args.pages or find_pages():
                 started = time.monotonic()
                 values = {"__name__": "__main__"}
                 exec(compile(read_example(page), page, "exec"), values)
                 if args.figures:
                     save_figures(page, values)
                 print(f"PASS {page} ({time.monotonic() - started:.1f}s)", flush=True)
-        finally:
-            os.chdir(original)
 
 
 if __name__ == "__main__":

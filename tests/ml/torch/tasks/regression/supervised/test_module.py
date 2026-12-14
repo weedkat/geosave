@@ -1,193 +1,141 @@
-from __future__ import annotations
+"""Train on finite target entries and release a named estimate for each channel."""
 
-from functools import partial
-
+import numpy as np
 import pytest
 import torch
-from lightning.pytorch import Trainer
+import xarray as xr
+from lightning.pytorch.cli import LightningCLI
+from odc.geo.geobox import GeoBox
 from torch import nn
-from torch.utils.data import DataLoader, Dataset
 
-import geosave.ml.torch.tasks.regression.supervised as supervised
-from tests.ml.torch.tasks.regression.supervised.test_datamodule import (
-    FLIP,
-    build_data,
+import geosave as gs
+from geosave.ml import Pipeline, PipelineData
+from geosave.ml.torch import ModelChain
+from geosave.ml.torch.tasks.regression.supervised import (
+    RegressionDataModule,
+    RegressionModule,
 )
-from tests.ml.torch.tasks.regression.supervised.test_datamodule import (
-    Chips as Values,
-)
+from geosave.ml.torch.typing import Image
+from tests.conftest import build_dataset
 
 
 class Scale(nn.Module):
-    """Predict the first band times a learnt factor."""
+    outputs = ("estimates",)
 
-    returns = ("logits",)
-
-    def __init__(self) -> None:
+    def __init__(self):
         super().__init__()
-        self.variables = ["biomass"]
         self.factor = nn.Parameter(torch.tensor(1.0))
 
-    def forward(self, image: torch.Tensor) -> torch.Tensor:
-        return image[:, :1] * self.factor
+    def forward(self, image: Image) -> torch.Tensor:
+        return image * self.factor
 
 
-class Unnamed(nn.Module):
-    """Predict without naming its variables."""
+def test_measurements_are_selected_independently_for_each_variable():
+    scale = Scale()
+    model = ModelChain(scale=scale)
+    module = RegressionModule(model, variables=["low", "high"])
+    image = torch.tensor([[[[1.0, 8.0]], [[2.0, 3.0]]]])
+    target = torch.tensor([[[[0.0, torch.nan]], [[torch.inf, 1.0]]]])
 
-    returns = ("logits",)
+    loss = module.training_step(({"image": image}, {}, target, torch.tensor([0])), 0)
 
-    def forward(self, image: torch.Tensor) -> torch.Tensor:
-        return image
-
-
-STAGES = {"model": {"class_path": f"{__name__}.Scale"}}
-
-
-def build_module(**changes) -> supervised.Module:
-    """Return a Module with every argument stated, as the YAML config states it."""
-    arguments = {
-        "model_chain": STAGES,
-        "criterion": nn.MSELoss(),
-        "optimizer": partial(torch.optim.AdamW, lr=1e-3),
-        "param_groups": None,
-        "lr_scheduler": None,
-        "lr_scheduler_config": None,
-        "metrics": ["mae", "rmse", "r2"],
-    }
-    arguments.update(changes)
-    return supervised.Module(**arguments)
-
-
-def _module() -> supervised.Module:
-    module = build_module()
-    module.configure_model()
-    return module
-
-
-def test_only_known_pixels_are_scored() -> None:
-    module = _module()
-    target = torch.tensor([[[[3.0, torch.nan], [1.0, 1.0]]]])
-    batch: supervised.Sample = {
-        "inputs": {"image": torch.ones(1, 2, 2, 2)},
-        "target": target,
-    }
-
-    loss = module.training_step(batch, 0)
-
-    # Errors 2, 0, 0 over the three known pixels.
-    assert loss.item() == pytest.approx(4 / 3)
-
-
-def test_unknown_targets_produce_zero_loss_and_no_metric_update() -> None:
-    module = _module()
-    batch = {
-        "inputs": {"image": torch.ones(1, 2, 2, 2)},
-        "target": torch.full((1, 1, 2, 2), torch.nan),
-    }
-
-    loss = module.training_step(batch, 0)
+    # Only 1 vs 0 and 3 vs 1 are measured.
+    assert loss.item() == pytest.approx(2.5)
+    assert module.train_metrics.compute()["train_mae"].item() == pytest.approx(1.5)
     loss.backward()
-
-    assert loss.item() == 0.0
-    assert module.model.get_submodule("model").factor.grad.item() == 0.0
-    assert module.train_metrics["train_mae"].update_count == 0
+    assert scale.factor.grad is not None
+    assert scale.factor.grad.item() == pytest.approx(7.0)
 
 
-def test_evaluation_scores_all_known_targets() -> None:
-    module = _module()
-    batch: supervised.Sample = {
-        "inputs": {"image": torch.ones(1, 2, 2, 2)},
-        "target": torch.tensor([[[[3.0, torch.nan], [5.0, 1.0]]]]),
-    }
-
-    predictions, target = module._evaluate(batch)
-
-    assert target.tolist() == [3.0, 5.0, 1.0]
-    assert predictions.tolist() == [1.0, 1.0, 1.0]
-
-
-class _Chips(Dataset):
-    def __len__(self) -> int:
-        return 4
-
-    def __getitem__(self, index: int):
-        image = torch.rand(2, 4, 4)
-        return {
-            "inputs": {"image": image},
-            "target": image[:1] * 2,
-        }
-
-
-def test_lightning_fits(tmp_path) -> None:
-    module = build_module(optimizer=partial(torch.optim.SGD, lr=0.5))
-    trainer = Trainer(
-        accelerator="cpu",
-        max_epochs=1,
-        limit_train_batches=1,
-        limit_val_batches=1,
-        num_sanity_val_steps=0,
-        logger=False,
-        enable_checkpointing=False,
-        enable_progress_bar=False,
-        enable_model_summary=False,
-        default_root_dir=tmp_path,
+def test_cli_fit_checkpoint_and_release_preserve_named_outputs(tmp_path):
+    grid = GeoBox.from_bbox((0, 0, 480, 320), crs="EPSG:32633", resolution=10)
+    red = np.linspace(0, 1, 32 * 48, dtype="float32").reshape(32, 48)
+    nir = 1 - red
+    image = build_dataset({"red": (("y", "x"), red), "nir": (("y", "x"), nir)}, grid)
+    # The target file stores the variables in the opposite order to the model.
+    target = build_dataset(
+        {"shoot_mass": (("y", "x"), nir * 3), "root_mass": (("y", "x"), red * 2)},
+        grid,
+    )
+    gs.io.write_cog(image, tmp_path / "image.tif")
+    gs.io.write_cog(target, tmp_path / "mass.tif")
+    table = tmp_path / "measurements.csv"
+    table.write_text(
+        "image,target,split\nimage.tif,mass.tif,train\nimage.tif,mass.tif,val\n"
     )
 
-    loader = DataLoader(_Chips(), batch_size=2)
-    trainer.fit(module, train_dataloaders=loader, val_dataloaders=loader)
-
-    assert {"train_loss", "train_mae", "val_loss", "val_rmse"} <= set(
-        trainer.callback_metrics
+    method = "geosave.ml.torch.tasks.regression.supervised"
+    variables = ["root_mass", "shoot_mass"]
+    cli = LightningCLI(
+        subclass_mode_model=True,
+        subclass_mode_data=True,
+        auto_configure_optimizers=False,
+        save_config_callback=None,
+        seed_everything_default=0,
+        run=False,
+        args={
+            "model": {
+                "class_path": f"{method}.RegressionModule",
+                "init_args": {
+                    "model": {
+                        "encoder": "small_cnn",
+                        "decoder": "unet",
+                        "in_channels": 2,
+                        "input_size": 32,
+                    },
+                    "variables": variables,
+                },
+            },
+            "data": {
+                "class_path": f"{method}.RegressionDataModule",
+                "init_args": {
+                    "table": str(table),
+                    "raster_columns": ["image"],
+                    "variables": variables,
+                    "units": ["kg", "kg"],
+                    "chipping": {"size": 32, "overlap": 8},
+                    "batch_size": 2,
+                },
+            },
+            "trainer": {
+                "accelerator": "cpu",
+                "max_epochs": 1,
+                "logger": False,
+                "enable_progress_bar": False,
+                "enable_model_summary": False,
+                "enable_checkpointing": False,
+                "default_root_dir": str(tmp_path),
+            },
+        },
     )
-    assert module.model.get_submodule("model").factor.item() > 1.0
+    cli.trainer.fit(cli.model, datamodule=cli.datamodule)
 
+    assert cli.trainer.global_step == 1
+    for name in ("train_loss", "val_loss", "val_mae", "val_rmse", "val_r2"):
+        assert torch.isfinite(cli.trainer.callback_metrics[name])
 
-class EndToEnd(nn.Module):
-    """An end-to-end regressor with its own layers."""
+    _, _, measurements, _ = cli.datamodule.train_dataset[0]
+    np.testing.assert_allclose(measurements[0], red[:, :32] * 2)
+    np.testing.assert_allclose(measurements[1], nir[:, :32] * 3)
 
-    returns = ("logits",)
+    checkpoint = tmp_path / "mass.ckpt"
+    cli.trainer.save_checkpoint(checkpoint)
+    table.rename(tmp_path / "archived.csv")
+    module = RegressionModule.load_from_checkpoint(checkpoint, weights_only=False)
+    data = RegressionDataModule.load_from_checkpoint(checkpoint, weights_only=False)
 
-    def __init__(self) -> None:
-        super().__init__()
-        self.variables = ["biomass"]
-        self.layer = nn.Conv2d(2, 1, 1)
+    pipeline = data.create_pipeline(module.model)
+    release = tmp_path / "release"
+    pipeline.save_pretrained(release)
+    reloaded = Pipeline.from_pretrained(release, local_files_only=True)
+    rasters = PipelineData({"image": image})
+    expected = pipeline(rasters, device="cpu").prediction
+    prediction = reloaded(rasters, device="cpu").prediction
 
-    def forward(self, image: torch.Tensor) -> torch.Tensor:
-        return self.layer(image)
-
-
-def test_lightning_fits_an_end_to_end_model(tmp_path) -> None:
-    module = build_module(model_chain={"model": {"class_path": f"{__name__}.EndToEnd"}})
-    trainer = Trainer(
-        accelerator="cpu",
-        fast_dev_run=True,
-        logger=False,
-        enable_checkpointing=False,
-        enable_progress_bar=False,
-        enable_model_summary=False,
-        default_root_dir=tmp_path,
-    )
-
-    trainer.fit(module, train_dataloaders=DataLoader(_Chips(), batch_size=2))
-
-    assert module.variables == ["biomass"]
-    assert "train_loss" in trainer.callback_metrics
-
-
-def test_trainer_consumes_model_ready_samples(tmp_path):
-    data = build_data(train=Values(), val=Values(), augmentations=FLIP, batch_size=2)
-    module = build_module()
-    trainer = Trainer(
-        accelerator="cpu",
-        fast_dev_run=True,
-        logger=False,
-        enable_checkpointing=False,
-        enable_progress_bar=False,
-        enable_model_summary=False,
-        default_root_dir=tmp_path,
-    )
-    trainer.fit(module, datamodule=data)
-    assert trainer.global_step == 1
-    assert torch.isfinite(trainer.callback_metrics["train_loss"])
-    assert set(Values()[0]) == {"inputs", "target"}
+    assert prediction is not None and expected is not None
+    xr.testing.assert_identical(prediction, expected)
+    assert list(prediction.data_vars) == variables
+    assert prediction.gs.geobox == grid
+    for name in variables:
+        assert prediction[name].dtype == np.float32
+        assert prediction[name].attrs["units"] == "kg"

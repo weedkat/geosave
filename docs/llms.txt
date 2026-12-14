@@ -1,0 +1,28 @@
+# GeoSave
+
+> Python geospatial ML library for xarray rasters, GeoPandas vectors, STAC and model pipelines. These links follow main. For a local checkout, use its own docs and source together.
+
+## Start here
+
+- [Walkthrough](https://raw.githubusercontent.com/weedkat/geosave/main/docs/walkthrough.md) — Trace the first map or a prediction from a public call to source and tests.
+- [Installation](https://raw.githubusercontent.com/weedkat/geosave/main/docs/get-started/install.md) — Choose the base package, ML extra or checkout.
+- [First map](https://raw.githubusercontent.com/weedkat/geosave/main/docs/get-started/quickstart.md) — Open the bundled Sentinel-2 image, calculate NDVI and reopen the saved GeoTIFF.
+- [Notebooks](https://raw.githubusercontent.com/weedkat/geosave/main/examples/README.md) — Prerequisites, downloads and outputs.
+- [Rendered API reference](https://weedkat.github.io/geosave/reference/) — Signatures and methods by object. The Markdown reference contains build directives.
+
+## Data
+
+- [Read and write](https://raw.githubusercontent.com/weedkat/geosave/main/docs/guides/read-write.md)
+- [Find imagery](https://raw.githubusercontent.com/weedkat/geosave/main/docs/guides/find-imagery.md)
+- [Prepare imagery](https://raw.githubusercontent.com/weedkat/geosave/main/docs/guides/prepare-imagery.md)
+- [Publish STAC](https://raw.githubusercontent.com/weedkat/geosave/main/docs/guides/catalogs.md)
+- [Explore and serve maps](https://raw.githubusercontent.com/weedkat/geosave/main/docs/guides/explore.md)
+
+## Models
+
+- [Train](https://raw.githubusercontent.com/weedkat/geosave/main/docs/guides/train.md) — Offline CPU sample, supervised segmentation, FixMatch and regression.
+- [Training data](https://raw.githubusercontent.com/weedkat/geosave/main/docs/guides/training-data.md)
+- [Compose models](https://raw.githubusercontent.com/weedkat/geosave/main/docs/guides/models.md)
+- [Customize training](https://raw.githubusercontent.com/weedkat/geosave/main/docs/guides/develop.md)
+- [Release](https://raw.githubusercontent.com/weedkat/geosave/main/docs/guides/release.md)
+- [Predict](https://raw.githubusercontent.com/weedkat/geosave/main/docs/guides/pipeline.md) — Supply named rasters or a region. Call the optional publisher separately.

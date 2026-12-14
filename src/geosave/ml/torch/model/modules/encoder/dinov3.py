@@ -1,11 +1,11 @@
+from typing import ClassVar, cast
+
 import timm
 import torch.nn as nn
-
-from typing import cast
 from timm.models.eva import Eva
 
-from geosave.ml.torch.model.chain.registry import MODULES
 from geosave.ml.torch.model.chain.published import Published
+from geosave.ml.torch.model.chain.registry import MODULES
 from geosave.ml.torch.typing import Embedding, FeatureMap, Image, PrefixTokens
 
 # Sample each model's block depth at even quarters.
@@ -38,8 +38,8 @@ class BaseDINOv3(nn.Module):
 
     def __init__(
         self,
-        model_name: str = "vit_base_patch16_dinov3.lvd1689m",
-        pretrained: bool = True,
+        weights: str = "vit_base_patch16_dinov3.lvd1689m",
+        pretrained: bool = False,
         in_channels: int = 3,
         input_size: int | tuple[int, int] = 224,
         drop_path_rate: float = 0.0,
@@ -52,7 +52,9 @@ class BaseDINOv3(nn.Module):
         """Build a timm DINOv3 backbone.
 
         Args:
-            model_name: timm model name. Must be a key of `MODEL_SPECS`.
+            weights: Pretrained weights by timm name, which also fix the
+                architecture, such as `vit_large_patch16_dinov3.sat493m`. Must be
+                a key of `MODEL_SPECS`.
             pretrained: load pretrained weights from timm hub.
             in_channels: input image channel count. It sizes and initialises
                 only the patch embedding; no pixel is changed. The checkpoint
@@ -71,16 +73,16 @@ class BaseDINOv3(nn.Module):
             dynamic_img_pad: pad input to nearest patch multiple when dynamic sizing.
 
         Raises:
-            ValueError: `model_name` is not in `MODEL_SPECS`.
+            ValueError: `weights` is not in `MODEL_SPECS`.
         """
         super().__init__()
-        if model_name not in MODEL_SPECS:
+        if weights not in MODEL_SPECS:
             raise ValueError(
-                f"{model_name!r} not in MODEL_SPECS; must be one of {list(MODEL_SPECS)}"
+                f"{weights!r} not in MODEL_SPECS; must be one of {list(MODEL_SPECS)}"
             )
 
         model = timm.create_model(
-            model_name,
+            weights,
             pretrained=pretrained,
             in_chans=in_channels,
             num_classes=0,
@@ -102,15 +104,16 @@ class BaseDINOv3(nn.Module):
 class DINOv3(BaseDINOv3):
     """A DINOv3 encoder returning a feature pyramid from intermediate blocks, with their prefix tokens."""
 
-    returns = ("pyramid", "prefix_tokens")
+    inputs: ClassVar[tuple[str, ...]] = ("image",)
+    outputs: ClassVar[tuple[str, ...]] = ("pyramid", "prefix_tokens")
 
     pyramid_channels: Published[list[int]]
     pyramid_strides: Published[list[int]]
 
     def __init__(
         self,
-        model_name: str = "vit_base_patch16_dinov3.lvd1689m",
-        pretrained: bool = True,
+        weights: str = "vit_base_patch16_dinov3.lvd1689m",
+        pretrained: bool = False,
         in_channels: int = 3,
         input_size: int | tuple[int, int] = 224,
         out_indices: list[int] | None = None,
@@ -124,7 +127,7 @@ class DINOv3(BaseDINOv3):
         """Build a timm DINOv3 backbone and choose its pyramid levels.
 
         Args:
-            model_name: As for `BaseDINOv3`.
+            weights: As for `BaseDINOv3`.
             pretrained: As for `BaseDINOv3`.
             in_channels: As for `BaseDINOv3`.
             input_size: As for `BaseDINOv3`.
@@ -138,10 +141,10 @@ class DINOv3(BaseDINOv3):
             dynamic_img_pad: As for `BaseDINOv3`.
 
         Raises:
-            ValueError: `model_name` is not in `MODEL_SPECS`.
+            ValueError: `weights` is not in `MODEL_SPECS`.
         """
         super().__init__(
-            model_name=model_name,
+            weights=weights,
             pretrained=pretrained,
             in_channels=in_channels,
             input_size=input_size,
@@ -153,7 +156,7 @@ class DINOv3(BaseDINOv3):
             dynamic_img_pad=dynamic_img_pad,
         )
         self.out_indices: list[int] = out_indices or list(
-            MODEL_SPECS[model_name]["out_indices"]
+            MODEL_SPECS[weights]["out_indices"]
         )
 
         feature_info: list = self.model.feature_info
@@ -163,6 +166,10 @@ class DINOv3(BaseDINOv3):
         self.pyramid_strides = [  # [16, 16, 16, 16]
             int(feature_info[i]["reduction"]) for i in self.out_indices
         ]
+
+        # Blocks after the last level and the final norm get no gradient, which
+        # DistributedDataParallel refuses.
+        self.model.prune_intermediate_layers(self.out_indices, prune_norm=True)
 
     def forward(self, image: Image) -> tuple[list[FeatureMap], list[PrefixTokens]]:
         """Extract multi-scale intermediate features from the ViT.
@@ -193,14 +200,15 @@ class DINOv3Embedding(BaseDINOv3):
     and pooled with the model's `global_pool`.
     """
 
-    returns = ("embedding",)
+    inputs: ClassVar[tuple[str, ...]] = ("image",)
+    outputs: ClassVar[tuple[str, ...]] = ("embedding",)
 
     embedding_channels: Published[int]
 
     def __init__(
         self,
-        model_name: str = "vit_base_patch16_dinov3.lvd1689m",
-        pretrained: bool = True,
+        weights: str = "vit_base_patch16_dinov3.lvd1689m",
+        pretrained: bool = False,
         in_channels: int = 3,
         input_size: int | tuple[int, int] = 224,
         drop_path_rate: float = 0.0,
@@ -213,10 +221,10 @@ class DINOv3Embedding(BaseDINOv3):
         """Build a timm DINOv3 backbone; arguments as for `BaseDINOv3`.
 
         Raises:
-            ValueError: `model_name` is not in `MODEL_SPECS`.
+            ValueError: `weights` is not in `MODEL_SPECS`.
         """
         super().__init__(
-            model_name=model_name,
+            weights=weights,
             pretrained=pretrained,
             in_channels=in_channels,
             input_size=input_size,

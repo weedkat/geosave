@@ -1,13 +1,19 @@
-# Quickstart
+# First map
 
-Open a satellite image, compute a vegetation index, look at it on a map and
-save it. Runs offline with the base install.
+Use a Sentinel-2 image to see which fields near Davis, California show the
+strongest vegetation signal. You’ll save a map as **`output/ndvi.tif`**
+and reopen it to check that it lines up with the original image.
 
 [Download sample-scene.tif](../assets/sample-scene.tif){ .md-button .md-button--primary }
+[Open Raster basics on GitHub](https://github.com/weedkat/geosave/blob/main/examples/01_rasters.ipynb){ .md-button }
 
-Save it where you run Python. It is a 752 KiB Sentinel-2 crop near Davis,
-California, from June 27, 2025, with four bands on a 10 m grid
-([source](https://github.com/weedkat/geosave/blob/main/docs/assets/README.md)).
+Use the [base install](install.md) and run the blocks below in order in
+the folder containing the download. The 752 KiB [sample](../assets/README.md#sentinel-2-sample)
+was acquired on June 27, 2025. After downloading it you can work offline.
+
+In a checkout, the sample is already in `docs/assets/`. The
+[notebook](../examples.md) uses the Sentinel-2 L2A product to load the same
+area and date from Earth Search and needs internet access.
 
 ## Open
 
@@ -15,77 +21,107 @@ California, from June 27, 2025, with four bands on a 10 m grid
 import geosave as gs
 
 scene = gs.open_raster("sample-scene.tif")
-scene
+
+print(scene.gs.variable_names)
+print(scene.gs.crs_name, scene.gs.resolution)
 ```
 
 ```text
-<xarray.Dataset> Size: 725kB
-Dimensions:         (y: 337, x: 267)
-Coordinates:
-  * y               (y) float64 3kB 4.268e+06 4.268e+06 ... 4.264e+06 4.264e+06
-  * x               (x) float64 2kB 6.028e+05 6.028e+05 ... 6.055e+05 6.055e+05
-    spatial_ref     int32 4B 32610
-    start_datetime  datetime64[ns] 8B 2025-06-27T19:04:15.804000
-    end_datetime    datetime64[ns] 8B 2025-06-27T19:04:15.804000
-Data variables:
-    red             (y, x) uint16 180kB dask.array<chunksize=(337, 267), meta=np.ndarray>
-    green           (y, x) uint16 180kB dask.array<chunksize=(337, 267), meta=np.ndarray>
-    blue            (y, x) uint16 180kB dask.array<chunksize=(337, 267), meta=np.ndarray>
-    nir             (y, x) uint16 180kB dask.array<chunksize=(337, 267), meta=np.ndarray>
-Attributes:
-    stac_common_properties:  {"platform":"sentinel-2c","constellation":"senti...
-    stac_extensions:         ["https://stac-extensions.github.io/view/v1.0.0/...
-    AREA_OR_POINT:           Area
+('red', 'green', 'blue', 'nir')
+EPSG:32610 Resolution(x=10, y=-10)
 ```
 
-`scene` is an ordinary xarray Dataset, one variable per band, with lazy pixels.
-`.gs` holds GeoSave's methods:
+`scene` is an xarray **Dataset**. Each band is a variable. Selecting
+`scene["red"]` gives one **DataArray**. Importing GeoSave adds the
+[`.gs` methods](../reference/accessors.md) to both objects.
 
-```python
-scene.gs.crs_name, scene.gs.resolution
-```
-
-```text
-('EPSG:32610', Resolution(x=10, y=-10))
-```
+The coordinate reference system (CRS) places the image on Earth. Each
+pixel spans 10 metres. The negative y step means rows run from north to south.
+So far GeoSave has only needed the [grid](../concepts/grids.md) and band metadata.
 
 ## Compute and plot
 
+The normalized difference vegetation index (NDVI) compares near-infrared
+light with red light. For each pixel it calculates
+`(nir - red) / (nir + red)`. Choose the variable names you just printed.
+
 ```python
 ndvi = gs.features.ndvi(scene, nir="nir", red="red").rename("ndvi")
+
+print(ndvi.dims, ndvi.shape)
+print(round(ndvi.mean().compute().item(), 3))
+```
+
+```text
+('y', 'x') (337, 267)
+0.404
+```
+
+[`gs.features.ndvi`](../reference/features.md#geosave.geodata.raster.features.ndvi)
+decodes the bands’ scale, offset and missing values. Its result is one
+[lazy](../concepts/lazy.md) band. Here `.compute()` reads the pixels
+needed for the mean. The name `ndvi` will identify the band in the saved file.
+
+```python
 ndvi_plot = ndvi.gs.plot(cmap="YlGn", clim=(-0.2, 0.9), xlabel="")
 ndvi_plot
 ```
 
-![Vegetation index of the sample scene](../assets/first-raster-ndvi.png)
+![Fields with high NDVI appear dark green in the sample scene](../assets/first-raster-ndvi.png)
 
-`ndvi` decodes the bands' scale and nodata before dividing, and stays on the
-scene's grid.
-
-## Explore on a map
-
-```python title="Needs a notebook or a browser"
-explorer = scene.gs.explore(rgb=("red", "green", "blue")) * ndvi.gs.explore()
-explorer            # shows the map in a notebook
-explorer.serve()    # or opens it in a browser tab
-```
+Look for the dark green fields. Compare them with the
+[natural-colour image](../index.md).
+`clim` sets the colour scale for display. `xlabel=""` skips the online
+place lookup. A notebook displays the figure as the last expression in a
+cell. A Python script can go straight to the file below.
 
 ## Save and reopen
 
-```python
-from pathlib import Path
+[`gs.io.write_cog`](../reference/io.md#geosave.geodata.io.write_cog)
+takes a Dataset, so turn the named band into a one-variable Dataset.
+Running this example again replaces the example output.
 
-Path("output").mkdir(exist_ok=True)
+```python
 path = gs.io.write_cog(ndvi.to_dataset(), "output/ndvi.tif", overwrite=True)
 saved = gs.open_raster(path)
-saved.gs.geobox == scene.gs.geobox
+
+assert saved.gs.geobox == scene.gs.geobox
+assert saved["ndvi"].equals(ndvi)
+print(saved.gs.variable_names)
 ```
 
 ```text
-True
+('ndvi',)
 ```
 
-The Cloud Optimized GeoTIFF keeps the grid and opens in any GIS.
+The first check compares the CRS, pixel placement and shape. The second
+reads the saved band and compares its coordinates and values with the
+original NDVI. You can now open the Cloud Optimized GeoTIFF (COG) in a GIS.
 
-**Next:** [find imagery for your own area](../guides/find-imagery.md), or see
-[all guides](../guides/index.md).
+## Explore on a map
+
+For an interactive comparison, put both layers on one map. The optional
+basemap needs internet access.
+
+```python title="Optional notebook cell"
+explorer = scene.gs.explore(rgb=("red", "green", "blue")) * ndvi.gs.explore()
+explorer
+```
+
+In a script, call `explorer.serve()` after creating the layers to open the
+map in a browser. [Compare the two rasters](../guides/explore.md#compare-two-rasters)
+with the swipe control.
+
+## Use your own image
+
+- **File not found** — Check `Path.cwd()` after `from pathlib import Path`,
+  or give [`gs.open_raster`](../reference/geosave.md#geosave.open_raster) the full path.
+- **`KeyError` for a band** — Read `scene.gs.variable_names`. For Sentinel-2
+  files named by band code, use `nir="B08", red="B04"`. An RGB image alone
+  lacks near-infrared measurements.
+- **Unexpected values** — Check the [packing and nodata metadata](../concepts/metadata.md#declaring-and-decoding-values)
+  before applying any manual scaling.
+
+Next, [crop and align imagery](../guides/prepare-imagery.md),
+[publish the sample and its NDVI](../guides/catalogs.md) or
+[train a segmentation model on an image and labels](../guides/train.md#train-on-the-sample-pair).

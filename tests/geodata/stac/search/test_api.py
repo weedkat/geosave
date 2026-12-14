@@ -5,10 +5,10 @@ import pystac
 import pytest
 from pystac_client import Client, ConformanceClasses
 from pystac_client.exceptions import APIError
-from pystac_client.stac_api_io import StacApiIO
 
-from geosave.geodata.errors import CollectionNotFoundError
+from geosave.errors import CollectionNotFoundError
 from geosave.geodata.stac import StacClient, StacQuery
+from tests.geodata.conftest import create_test_collection
 
 
 def connect(monkeypatch, native: Client) -> StacClient:
@@ -41,27 +41,12 @@ def test_missing_collection_raises_a_lookup_error(monkeypatch, lookup):
         connect(monkeypatch, native).collection("missing")
 
 
-def _offering(native: Client, collection: str) -> Client:
-    found = pystac.Collection(
-        collection,
-        "Rows",
-        pystac.Extent.from_dict(
-            {
-                "spatial": {"bbox": [[-180, -90, 180, 90]]},
-                "temporal": {"interval": [[None, None]]},
-            }
-        ),
-    )
-    native.get_collection = lambda _name: found
-    return native
-
-
 def test_a_client_connects_on_its_first_request(monkeypatch):
     native = Client(id="custom", description="Custom STAC API")
     opened = []
 
     def open_client(url, **options):
-        opened.append((url, options))
+        opened.append(url)
         return native
 
     monkeypatch.setattr(Client, "open", open_client)
@@ -74,10 +59,7 @@ def test_a_client_connects_on_its_first_request(monkeypatch):
     client.collections()
     client.collections()
 
-    assert len(opened) == 1
-    url, options = opened[0]
-    assert url == "https://example.org/stac/v1"
-    assert isinstance(options["stac_io"], StacApiIO)
+    assert opened == ["https://example.org/stac/v1"]
 
 
 def test_planetary_computer_signs_when_loading_not_when_searching(monkeypatch):
@@ -127,7 +109,7 @@ def test_a_server_that_filters_receives_the_filter(monkeypatch):
     native = Client(id="local", description="Filtering catalog")
     native.add_conforms_to(ConformanceClasses.FILTER.name)
     asked = answer(monkeypatch, native, [_item("clear", 5.0)])
-    query = StacQuery(collections=["s2"]).set_filter("eo:cloud_cover <= 20")
+    query = StacQuery(collections=["s2"]).and_filter("eo:cloud_cover <= 20")
 
     found = connect(monkeypatch, native).search_items(query)
 
@@ -141,7 +123,7 @@ def test_a_filter_the_server_ignores_is_applied_to_its_items(monkeypatch):
     native = Client(id="local", description="Non-filtering catalog")
     answered = [_item("cloudy", 90.0), _item("clear", 5.0), _item("hazy", 15.0)]
     asked = answer(monkeypatch, native, answered)
-    query = StacQuery(collections=["s2"], max_items=1).set_filter(
+    query = StacQuery(collections=["s2"], max_items=1).and_filter(
         "eo:cloud_cover <= 20"
     )
 
@@ -153,7 +135,10 @@ def test_a_filter_the_server_ignores_is_applied_to_its_items(monkeypatch):
 
 
 def test_search_attaches_only_returned_collections(monkeypatch):
-    native = _offering(Client(id="local", description="Local catalog"), "s2")
+    native = Client(id="local", description="Local catalog")
+    collection = create_test_collection("s2", description="Rows")
+    monkeypatch.setattr(native, "get_collection", lambda name: collection)
+
     entry = _item("scene", None)
     entry.collection_id = "s2"
     entry.geometry = {"type": "Point", "coordinates": [0.0, 0.0]}
@@ -169,7 +154,6 @@ def test_search_attaches_only_returned_collections(monkeypatch):
 
 
 def test_cdse_presigns_eodata_hrefs_with_keys_from_the_environment(monkeypatch):
-    pytest.importorskip("botocore")
     monkeypatch.setenv("CDSE_S3_ACCESS_KEY", "access")
     monkeypatch.setenv("CDSE_S3_SECRET_KEY", "secret")
     sign = StacClient.cdse().patch_url

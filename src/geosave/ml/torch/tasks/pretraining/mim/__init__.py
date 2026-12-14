@@ -1,7 +1,8 @@
-"""Masked image modelling: reconstruct masked patches of the input pixels."""
+"""Pretrain an encoder by reconstructing hidden patches of unlabelled imagery."""
 
-from .datamodule import DataModule
-from .dataset import Sample, SampleDataset
-from .module import Module
+from geosave.ml.torch.tasks.regression.supervised.module import EncoderDecoderConfig
 
-__all__ = ["DataModule", "Module", "Sample", "SampleDataset"]
+from .datamodule import MIMDataModule
+from .module import MIMModule
+
+__all__ = ["EncoderDecoderConfig", "MIMDataModule", "MIMModule"]

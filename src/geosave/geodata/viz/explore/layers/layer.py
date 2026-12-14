@@ -24,11 +24,12 @@ class Layer(param.Parameterized):
     legend_params = ()
     summary_params = ("name", "visible")
 
+    # The name the layer list and legends show; renamed from the sidebar.
+    name = param.String(default=None, constant=False, label="Name")
     visible = param.Boolean(True)
     alpha = param.Number(0.8, bounds=(0.0, 1.0), label="Opacity")
 
-    # Layer list heading and Material icon of this kind of layer.
-    heading: str
+    # Material icon of this kind of layer, in the layer list.
     icon: str
 
     # The map's extent of this layer, in Web Mercator metres.
@@ -59,10 +60,6 @@ class Layer(param.Parameterized):
 
         `view` is the map's grid in Web Mercator; None draws the whole layer.
         """
-        raise NotImplementedError
-
-    def identify(self, x: float, y: float, tolerance: float) -> dict[str, str]:
-        """Return this layer's values at a map click, in Web Mercator metres."""
         raise NotImplementedError
 
     def get_info(self) -> dict[str, Any]:

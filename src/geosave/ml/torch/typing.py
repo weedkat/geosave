@@ -1,46 +1,47 @@
-"""The contract of a module in a `ModelChain`, and the tensor types modules pass.
+"""The tensor types modules in a `ModelChain` pass, and the contract of such a module.
 
-Every value in a chain has a name. A module reads its forward parameters
-from values of those names and writes its returned values under the names in
-its `returns`; a `ModuleSpec` may rename both. The chain checks each read
-against the type hint of the value it receives when it is built, so annotate
-a custom module's forward with these types to connect it to the library's
-modules.
+A chain module is an `nn.Module` whose `forward` annotates every parameter
+and its return: a `tuple[...]` return hint for several values, any other
+hint for one. Every value in a chain has a name. A registered module class
+declares them: `inputs`, one name per forward parameter, and `outputs`, one
+per returned value. A `ModuleSpec` or a configuration entry overwrites them,
+such as one encoder per sensor reading `s1` instead of `image`. The chain
+checks each read against the type hint of the value it receives when it is
+built, so annotate a custom module's forward with these types to connect it
+to the library's modules.
+
+Library modules name the values of these types alike, so any encoder
+connects to any decoder reading what it writes:
+
+    image          Image or ImageSeries
+    pyramid        list[FeatureMap]
+    prefix_tokens  list[PrefixTokens]
+    embedding      Embedding
+    feature_map    FeatureMap
+    logits         class scores before normalization
+    estimates      regression values, one channel per variable
+    raw_outputs    per-pixel values in a task-independent dense head
+    centroid, year, day_of_year, week, hour
+                   context: `Centroid[torch.Tensor]`, ... from
+                   `geosave.geodata.raster.context.typing`; the type selects its reader
+
+Constructors put shared arguments before module-specific options. Encoders use
+`weights`, `pretrained`, `checkpoint_path`, `in_channels`, `input_size`,
+`out_indices` and `drop_path_rate`. Classification and segmentation heads use
+`num_classes`. Regression heads take `variables`, one name per estimate.
 
 Examples:
     >>> from geosave.ml.torch.typing import FeatureMap
     >>> class Decoder(nn.Module):
-    ...     returns = ("feature_map",)
+    ...     inputs = ("pyramid",)
+    ...     outputs = ("feature_map",)
     ...     def forward(self, pyramid: list[FeatureMap]) -> FeatureMap: ...
+    >>> MODULES.register("my_decoder")(Decoder)
 """
 
-from typing import Annotated, Any, ClassVar, Protocol
+from typing import Annotated
 
 import torch
-
-
-class ChainModule(Protocol):
-    """A module a `ModelChain` runs.
-
-    Its forward's parameters, all required, are the names it reads. `returns`
-    names what forward returns: one name per member of a `tuple[...]` return
-    hint, or one name for any other hint.
-
-    Attributes:
-        returns: The names of the values forward returns, in order.
-
-    Examples:
-        >>> class Unet(nn.Module):
-        ...     returns = ("feature_map",)
-        ...     def forward(self, pyramid: list[FeatureMap]) -> FeatureMap: ...
-    """
-
-    returns: ClassVar[tuple[str, ...]]
-
-    def forward(self, *args: Any, **kwargs: Any) -> Any:
-        """Return the values `returns` names."""
-        ...
-
 
 Image = Annotated[torch.Tensor, "image (batch, band, y, x)"]
 """Prepared pixels a model reads, one band per channel."""
@@ -56,18 +57,3 @@ Embedding = Annotated[torch.Tensor, "embedding (batch, channel)"]
 
 PrefixTokens = Annotated[torch.Tensor | None, "prefix tokens (batch, token, channel)"]
 """A ViT level's class and register tokens; None for an encoder without them."""
-
-Centroid = Annotated[torch.Tensor, "centroid (batch, coordinate)"]
-"""Latitude and longitude of each grid's centre, in degrees, as the `centroid` context reader returns them."""
-
-Year = Annotated[torch.Tensor, "year (batch, time)"]
-"""Year of each frame, as the `year` context reader returns it."""
-
-DayOfYear = Annotated[torch.Tensor, "day of year (batch, time)"]
-"""Day of year of each frame, from 1, as the `day_of_year` context reader returns it."""
-
-Week = Annotated[torch.Tensor, "ISO week (batch, time)"]
-"""ISO week of each frame, as the `week` context reader returns it."""
-
-Hour = Annotated[torch.Tensor, "hour (batch, time)"]
-"""Hour of each frame, as the `hour` context reader returns it."""

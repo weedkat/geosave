@@ -15,12 +15,12 @@ from pystac_client.exceptions import APIError
 from pystac_client.stac_api_io import StacApiIO
 from urllib3.util import Retry
 
-from geosave.geodata.errors import CollectionNotFoundError
+from geosave.errors import CollectionNotFoundError
 
 from .query import SearchParams, StacQuery
 
 if TYPE_CHECKING:
-    from geosave.geodata.typing import GeoDataFrame
+    from geosave.typing import GeoDataFrame
 
 CDSE_URL = "https://stac.dataspace.copernicus.eu/v1/"
 CDSE_S3_URL = "https://eodata.dataspace.copernicus.eu"
@@ -63,9 +63,9 @@ class StacClient:
     def cdse(cls) -> StacClient:
         """Connect to the Copernicus Data Space Ecosystem catalog.
 
-        Searching needs no account. Reading pixels signs each `s3://eodata`
-        href with the S3 keys in `CDSE_S3_ACCESS_KEY` and
-        `CDSE_S3_SECRET_KEY`, and needs the `cloud` extra.
+        Searching needs no account. To read pixels, set `CDSE_S3_ACCESS_KEY`
+        and `CDSE_S3_SECRET_KEY` and pass `patch_url=client.patch_url` to the
+        loader. The base package signs each `s3://eodata` href for HTTPS access.
 
         Returns:
             Client for the CDSE STAC API.
@@ -108,7 +108,7 @@ class StacClient:
             >>> client.search(StacQuery(collections=["forest"]))["id"].tolist()
             ['forest_20250601', 'forest_20250611']
         """
-        from geosave.geodata.stac.catalog.items import create_catalog
+        from geosave.geodata.stac.catalog.table import create_catalog
 
         items = self.search_items(query)
         collection_ids = dict.fromkeys(

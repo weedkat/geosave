@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from geosave.geodata.viz.explore.explorer import Explorer
-from geosave.geodata.viz.explore.layers import RasterLayer
+from geosave.geodata.viz.explore.layers.raster import RasterLayer
 
 
 def test_header_export_is_generated_on_click_with_current_legends(scene):
@@ -18,7 +18,8 @@ def test_header_export_is_generated_on_click_with_current_legends(scene):
     tasks = []
     try:
         with Callback(posttask=lambda key, *args: tasks.append(key)):
-            page = viewer.__panel__()
+            # A notebook page sits in the frame that resizes it.
+            page = viewer.__panel__().object
             download = next(
                 widget
                 for widget in page.header
@@ -37,7 +38,7 @@ def test_header_export_is_generated_on_click_with_current_legends(scene):
         download.transfer()
         content = unescape(base64.b64decode(download.data.split(",", 1)[1]).decode())
         assert "Land &lt;cover&gt;" in content
-        assert "<b>B04</b>" in content
+        assert "<b>B04 " in content
         assert "<span>water</span>" not in content
     finally:
         viewer.close()

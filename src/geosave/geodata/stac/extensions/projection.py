@@ -5,10 +5,8 @@ from __future__ import annotations
 from typing import Required, TypedDict
 
 import pystac
-from affine import Affine
-from odc.geo import CRS
 from odc.geo.geobox import GeoBox
-from pystac.extensions.projection import AssetProjectionExtension, ProjectionExtension
+from pystac.extensions.projection import ProjectionExtension
 
 
 ProjectionFields = TypedDict(
@@ -45,45 +43,18 @@ def build_fields(grid: GeoBox | None) -> ProjectionFields:
             "the raster carries no locatable grid, which a STAC asset states; "
             "keep it in an ordinary reference table instead"
         )
+
     epsg = grid.crs.epsg
     stated: ProjectionFields = {
         "proj:shape": list(grid.shape),
         "proj:transform": list(grid.transform)[:6],
     }
+
     if epsg is None:
         stated["proj:wkt2"] = grid.crs.to_wkt()
     else:
         stated["proj:code"] = f"EPSG:{epsg}"
     return stated
-
-
-def read_crs(asset: pystac.Asset) -> CRS | None:
-    """Read an asset's stated or inherited CRS without requiring a pixel grid."""
-    stated = AssetProjectionExtension(asset)
-    code = stated.code if stated.code is not None else stated.wkt2
-    return None if code is None else CRS(code)
-
-
-def read_geobox(asset: pystac.Asset) -> GeoBox | None:
-    """Read the grid an asset's Projection fields state.
-
-    Args:
-        asset: Asset of an Item.
-
-    Returns:
-        The grid, or None where the asset states no shape or transform.
-
-    Examples:
-        >>> read_geobox(item.assets["image"]).shape
-        Shape2d(x=64, y=64)
-    """
-    # Read without the schema check, as catalogs often omit declaring it.
-    stated = AssetProjectionExtension(asset)
-    if stated.shape is None or stated.transform is None:
-        return None
-    crs = read_crs(asset)
-    height, width = stated.shape
-    return GeoBox((height, width), Affine(*stated.transform[:6]), crs)
 
 
 def write_asset(asset: pystac.Asset, grid: GeoBox) -> None:

@@ -1,1 +1,1 @@
-"""Chip classification: one class per chip."""
+"""Image classification with one class per spatial sample."""

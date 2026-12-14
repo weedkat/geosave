@@ -4,16 +4,16 @@ from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from . import stamps as stamps
-    from geosave.geodata.stac.catalog.collections import concat_catalogs
-    from geosave.geodata.stac.catalog.items import create_catalog
-    from .load import (
+    from ..products.stac import stamps as stamps
+    from ..products.stac.load import (
         StacLoadOptions,
-        group_bands_by_grid,
+        group_native_bands,
         load_dataset,
-        load_native_datasets,
+        load_native,
     )
-    from .publish import StacItem, publish_item
+    from . import raster as raster
+    from .catalog.table import concat_catalogs, create_catalog
+    from .item import StacItem
     from .search.api import StacClient
     from .search.query import StacQuery
     from .search.table import StacTable
@@ -22,20 +22,21 @@ _LAZY = {
     "StacClient": ".search.api",
     "StacQuery": ".search.query",
     "StacTable": ".search.table",
-    "create_catalog": ".catalog.items",
-    "concat_catalogs": ".catalog.collections",
-    "StacLoadOptions": ".load",
-    "load_dataset": ".load",
-    "group_bands_by_grid": ".load",
-    "load_native_datasets": ".load",
-    "StacItem": ".publish",
-    "publish_item": ".publish",
+    "create_catalog": ".catalog.table",
+    "concat_catalogs": ".catalog.table",
+    "StacLoadOptions": "..products.stac.load",
+    "load_dataset": "..products.stac.load",
+    "group_native_bands": "..products.stac.load",
+    "load_native": "..products.stac.load",
+    "StacItem": ".item",
 }
 
 
 def __getattr__(name: str) -> Any:
+    if name == "raster":
+        return import_module(".raster", __name__)
     if name == "stamps":
-        return import_module(".stamps", __name__)
+        return import_module("..products.stac.stamps", __name__)
     if name in _LAZY:
         return getattr(import_module(_LAZY[name], __name__), name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
@@ -54,8 +55,8 @@ __all__ = [
     "concat_catalogs",
     "StacLoadOptions",
     "load_dataset",
-    "group_bands_by_grid",
-    "load_native_datasets",
+    "group_native_bands",
+    "load_native",
     "StacItem",
-    "publish_item",
+    "raster",
 ]

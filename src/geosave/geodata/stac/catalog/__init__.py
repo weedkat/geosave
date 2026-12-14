@@ -1,9 +1,7 @@
-"""STAC Items as a stac-geoparquet table: its layout, Collections and Items.
+"""STAC Items represented by a GeoDataFrame with one Item per row.
 
-layout.py       columns, footer key, Arrow form
-hrefs.py        absolute asset hrefs
-collections.py  footer Collections; concat_catalogs
-items.py        create_catalog, build_item
-
-The accessors that use this layout (`rows.stac`, `row.stac`) and the rules
-they require live in `core.vector`."""
+table.py        creation and concatenation of catalogs
+items.py        conversion between native Items and catalog records
+layout.py       columns, asset references, footer key and Arrow schema
+collections.py  Collection definitions and conflict checks
+"""

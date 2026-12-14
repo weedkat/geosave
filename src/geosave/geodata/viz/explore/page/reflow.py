@@ -8,7 +8,7 @@ class Reflow(pn.custom.JSComponent):
 
     object = pn.viewable.Child()
 
-    # Panel 1.10/Bokeh 3.10 can update child bounding boxes without laying out
+    # Panel 1.11/Bokeh 3.10 can update child bounding boxes without laying out
     # their canvases when the Page root itself has not changed size.
     _esm = """
     export function render({model, view}) {

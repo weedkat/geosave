@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+from typing import ClassVar
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from geosave.ml.torch.model.chain.registry import MODULES
 from geosave.ml.torch.model.chain.published import Published
+from geosave.ml.torch.model.chain.registry import MODULES
 from geosave.ml.torch.typing import FeatureMap
 
 
@@ -177,7 +179,8 @@ class Unet(nn.Module):
             projects channels while preserving the encoder levels' grids.
     """
 
-    returns = ("feature_map",)
+    inputs: ClassVar[tuple[str, ...]] = ("pyramid",)
+    outputs: ClassVar[tuple[str, ...]] = ("feature_map",)
 
     feature_channels: Published[int]
 

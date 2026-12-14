@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-
 import re
+from collections.abc import Mapping
 from typing import TypedDict, cast
 
 import pystac
-from pystac.extensions.classification import Classification, ClassificationExtension
+from pystac.extensions.classification import (
+    AssetClassificationExtension,
+    Classification,
+    ClassificationExtension,
+)
 from pystac.extensions.raster import RasterBand
 
-import geosave.geodata.attrs as attrs
+import geosave.geodata.raster.attrs as attrs
+from geosave.geodata.stac.extensions.raster import read_band
 
 # What the schema lets a class be named.
 _CLASS_NAME = re.compile(r"[0-9A-Za-z_-]+")
@@ -34,12 +38,18 @@ def build_classes(flags: attrs.CFFlags | None) -> list[Classification] | None:
         >>> [c.name for c in build_classes(label.label.gs.flags)]
         ['background', 'forest']
     """
-    if flags is None or flags.classes is None or flags.flag_masks is not None:
+    if flags is None:
         return None
+
+    class_map = flags.class_map
+    if class_map is None:
+        return None
+
     hints = {}
     if flags.color_hints is not None:
-        hints = dict(zip(flags.classes, flags.color_hints, strict=True))
-    return _classes(flags.classes, hints)
+        hints = dict(zip(class_map, flags.color_hints, strict=True))
+
+    return _classes(class_map, hints)
 
 
 class ClassificationAttrs(TypedDict, total=False):
@@ -50,29 +60,34 @@ class ClassificationAttrs(TypedDict, total=False):
     color_hints: str
 
 
-def read_attrs(band: RasterBand) -> ClassificationAttrs:
+def read_attrs(asset: pystac.Asset, index: int) -> ClassificationAttrs:
     """Translate a Raster band's classification into CF flags and colour attrs."""
+    band = read_band(asset, index)
     classes = ClassificationExtension.ext(band).classes
+    if classes is None:
+        classes = AssetClassificationExtension(asset).classes
     if not classes:
         return {}
-    colors = {
+
+    class_map = {entry.value: entry.name for entry in classes}
+    color_map = {
         entry.value: entry.color_hint
         for entry in classes
         if entry.color_hint is not None
     }
-    # CFFlags spells `classes` into CF flag values and names, and `colors` into hints.
+
     flags = attrs.CFFlags.model_validate(
-        {"classes": {entry.value: entry.name for entry in classes}, "colors": colors}
+        {"class_map": class_map, "color_map": color_map}
     )
     return cast("ClassificationAttrs", flags.to_attrs())
 
 
 def _classes(
-    named: Mapping[int, str], hints: Mapping[int, str]
+    class_map: Mapping[int, str], hints: Mapping[int, str]
 ) -> list[Classification]:
     """Spell classes and their colour hints as Classification classes."""
     classes = []
-    for value, name in named.items():
+    for value, name in class_map.items():
         if not _CLASS_NAME.fullmatch(name):
             raise ValueError(
                 f"class name {name!r} for value {value} carries a character STAC "

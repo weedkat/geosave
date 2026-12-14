@@ -3,16 +3,20 @@
 Library modules register into `MODULES` where they are defined;
 `ModuleConfig.find_class` looks a configuration's `name` up here. A
 module's name in the chain is free; the registered `name` alone selects the
-class.
+class. A registered class declares the chain names of the values its forward
+reads, `inputs`, and returns, `outputs`, so a configuration names them only to
+overwrite them.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
 import pkgutil
+from collections.abc import Callable, Iterator, Mapping
 from importlib import import_module
 
 from torch import nn
+
+from .spec import resolve_names
 
 
 class Registry(Mapping[str, type[nn.Module]]):
@@ -30,7 +34,10 @@ class Registry(Mapping[str, type[nn.Module]]):
     Examples:
         >>> registry = Registry()
         >>> @registry.register("tiny")
-        ... class Tiny(nn.Module): ...
+        ... class Tiny(nn.Module):
+        ...     inputs = ("image",)
+        ...     outputs = ("feature_map",)
+        ...     def forward(self, image: Image) -> FeatureMap: ...
         >>> registry["TINY"]
         <class 'Tiny'>
     """
@@ -100,10 +107,20 @@ class Registry(Mapping[str, type[nn.Module]]):
             Decorator that registers and returns the class unchanged.
 
         Raises:
-            TypeError: Another class holds the name.
+            TypeError: Another class holds the name, or the class does not
+                declare one name per forward parameter in `inputs` and one
+                per returned value in `outputs`.
         """
 
         def decorator(cls: C) -> C:
+            for attribute in ("inputs", "outputs"):
+                if getattr(cls, attribute, None) is None:
+                    raise TypeError(
+                        f"{cls.__name__} declares no {attribute}; a registered "
+                        "module names the values its forward reads and returns"
+                    )
+            resolve_names(cls, None, None)
+
             key = name.casefold()
             known = self._classes.get(key)
 

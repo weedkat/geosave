@@ -4,8 +4,8 @@ import holoviews as hv
 import matplotlib
 import pytest
 
-from geosave.geodata.core.region import GeoRegion
-from geosave.geodata.utils.geocode import Place
+from geosave.geodata.region.geocode import Place
+from geosave.geodata.region.region import GeoRegion
 
 matplotlib.use("agg")
 hv.extension("matplotlib")

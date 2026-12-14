@@ -1,93 +1,22 @@
-"""Several saved rasters read as one."""
+"""Public readers select a format, subset the data and preserve raster metadata."""
 
 from __future__ import annotations
 
-
 import numpy as np
-import pyarrow.parquet as pq
 import pytest
 import xarray as xr
-
-from geosave.geodata.io.openers import open_vector
-from geosave.geodata.io.raster import geotiff
-from geosave.geodata.io.openers import open_raster
-from tests.geodata.conftest import build_raster
-
-from geosave.geodata import io
-from geosave.geodata.io.openers import open_raster_tree
-
 import zarr
-from geosave.geodata.io.raster import netcdf
-from geosave.geodata.io.raster import zarr as zarr_io
-from geosave.geodata import attrs
+from upath import UPath
+
+from geosave import io, open_raster, open_raster_tree, open_vector
+from geosave.geodata.raster import attrs
+from geosave.geodata.raster.io import geotiff, netcdf
+from geosave.geodata.raster.io import zarr as zarr_io
+from tests.geodata.conftest import build_raster
 
 
 def _flat():
     return build_raster(times=1).squeeze("time", drop=False)
-
-
-@pytest.mark.parametrize("suffix", [".geojson", ".gpkg", ".parquet"])
-def test_a_plain_vector_reads_back_with_its_own_columns(tmp_path, suffix):
-    import geopandas as gpd
-    from shapely.geometry import Point
-
-    from geosave.geodata.io.openers import open_vector
-
-    plots = gpd.GeoDataFrame(
-        {"class": [1, 2]}, geometry=[Point(0, 0), Point(1, 1)], crs="EPSG:4326"
-    )
-    path = tmp_path / f"plots{suffix}"
-    writer = {
-        ".geojson": plots.gs.to_geojson,
-        ".gpkg": plots.gs.to_geopackage,
-        ".parquet": plots.gs.to_geoparquet,
-    }[suffix]
-
-    read = open_vector(writer(path))
-
-    assert sorted(read.columns) == ["class", "geometry"]
-
-
-def test_a_signed_url_opens_by_the_suffix_of_its_path(monkeypatch) -> None:
-    from geosave.geodata.io import openers
-
-    opened = []
-    monkeypatch.setitem(
-        openers.RASTER_OPENERS, ".tif", lambda source, **options: opened.append(source)
-    )
-    url = "https://host/scene/B02.tif?st=2026-10-11&sig=CXPh%3D"
-
-    open_raster(url)
-
-    assert opened == [url]
-
-
-@pytest.mark.parametrize("georeferenced", [True])
-def test_asset_reference_is_not_automatically_stac(tmp_path, georeferenced):
-    import geopandas as gpd
-    from shapely.geometry import box
-
-    frame = gpd.GeoDataFrame(
-        {
-            "id": ["tile"],
-            "assets": [{"image": {"href": str(tmp_path / "image.nc")}}],
-            "row_off": [0],
-            "col_off": [0],
-            "height": [1],
-            "width": [1],
-        },
-        geometry=[box(0, 0, 1, 1) if georeferenced else None],
-        crs="EPSG:4326" if georeferenced else None,
-    )
-    path = tmp_path / "reference.parquet"
-    frame.gs.to_geoparquet(path)
-    assert b"stac-geoparquet" not in pq.read_schema(path).metadata
-    # A plain table's columns are stored as given, hrefs included.
-    stored = pq.read_table(path).column("assets")[0].as_py()
-    assert stored["image"]["href"] == str(tmp_path / "image.nc")
-    restored = open_vector(path)
-    assert restored.crs == frame.crs
-    assert restored.iloc[0].assets["image"]["href"] == str(tmp_path / "image.nc")
 
 
 @pytest.mark.parametrize("suffix", [".zarr", ".nc"])
@@ -95,8 +24,8 @@ def test_asset_reference_is_not_automatically_stac(tmp_path, georeferenced):
 def test_dataset_and_tree_openers_preserve_the_requested_shape_without_computing_pixels(
     tmp_path, suffix, grouped
 ):
-    import dask
     import dask.array as da
+    import dask.config
 
     source = build_raster(times=2)
     written = xr.DataTree.from_dict({"/scene": source}) if grouped else source
@@ -144,7 +73,7 @@ def test_dataset_and_tree_openers_preserve_the_requested_shape_without_computing
 def test_format_openers_read_one_group_or_the_whole_tree(
     tmp_path, bucket, suffix, open_dataset, open_tree, remote
 ):
-    from tests.geodata.io.raster.test_round_trip import (
+    from tests.geodata.raster.io.test_round_trip import (
         assert_same_raster,
         build_described_raster,
     )
@@ -177,10 +106,7 @@ def test_tree_opening_requires_a_hierarchical_format():
 
 
 @pytest.mark.parametrize("suffix", [".geojson", ".gpkg", ".parquet"])
-@pytest.mark.parametrize("columns", [["class"]])
-def test_vector_column_selection_retains_geometry_and_filters_bbox(
-    tmp_path, suffix, columns
-):
+def test_vector_column_selection_retains_geometry_and_filters_bbox(tmp_path, suffix):
     import geopandas as gpd
     from shapely.geometry import Point
 
@@ -196,67 +122,41 @@ def test_vector_column_selection_retains_geometry_and_filters_bbox(
     }[suffix]
     kwargs = {"write_covering_bbox": True} if suffix == ".parquet" else {}
     saved = writer(tmp_path / f"features{suffix}", **kwargs)
-    result = open_vector(saved, columns=columns, bbox=(-1, -1, 1, 1))
-    assert list(result.columns) == [*columns, "geometry"]
+    result = open_vector(saved, columns=["class"], bbox=(-1, -1, 1, 1))
+
+    assert result["class"].tolist() == [1]
+    assert "other" not in result
     assert result.geometry.tolist() == [Point(0, 0)]
     assert result.crs == features.crs
 
 
-@pytest.mark.parametrize("suffix", [".parquet", ".tif"])
-def test_remote_filesystem_options_work_for_real_reads(tmp_path, bucket, suffix):
+def test_remote_vector_reads_accept_storage_options(tmp_path, bucket):
     import geopandas as gpd
     from shapely.geometry import Point
-    from upath import UPath
 
-    destination = UPath(f"{bucket}/remote{suffix}", skip_instance_cache=True)
-    if suffix == ".tif":
-        source = _flat()
-        local = geotiff.write_cog(source, tmp_path / "scene.tif")
-    else:
-        source = gpd.GeoDataFrame({"class": [2]}, geometry=[Point(1, 3)], crs=4326)
-        writer = {
-            ".geojson": source.gs.to_geojson,
-            ".gpkg": source.gs.to_geopackage,
-            ".parquet": source.gs.to_geoparquet,
-        }[suffix]
-        local = writer(tmp_path / f"scene{suffix}")
-    destination.write_bytes(local.read_bytes())
-    if suffix == ".tif":
-        with open_raster(destination) as restored:
-            np.testing.assert_array_equal(restored.red.compute(), source.red)
-    else:
-        restored = open_vector(
-            str(destination), storage_options={"skip_instance_cache": True}
-        )
-        assert restored.geometry.tolist() == source.geometry.tolist()
-        assert restored["class"].tolist() == [2]
-
-
-def test_gdal_reads_by_itself_only_where_it_reaches_a_file():
-    from geosave.geodata.io.raster.geotiff import read_gdal_address
-    from geosave.geodata.io.storage import create_upath
-
-    # GDAL reaches s3 itself, unless the UPath carries options GDAL never sees.
-    assert read_gdal_address(create_upath("s3://bucket/scene.tif")) == (
-        "s3://bucket/scene.tif"
-    )
-    assert (
-        read_gdal_address(create_upath("s3://bucket/scene.tif", {"anon": True})) is None
-    )
-    assert read_gdal_address(create_upath("memory://bucket/scene.tif")) is None
-
-
-def test_a_raster_on_a_filesystem_gdal_lacks_reads_back(bucket, tmp_path):
-    from geosave.geodata.io import storage
-
-    local = geotiff.write_cog(_flat(), tmp_path / "scene.tif")
-    remote = storage.create_upath(f"{bucket}/scene.tif")
+    plots = gpd.GeoDataFrame({"class": [2]}, geometry=[Point(1, 3)], crs=4326)
+    local = plots.gs.to_geoparquet(tmp_path / "plots.parquet")
+    remote = UPath(f"{bucket}/plots.parquet")
     remote.write_bytes(local.read_bytes())
 
-    with open_raster(remote) as restored:
-        assert restored.red.chunks is not None
-        np.testing.assert_array_equal(restored.red.compute(), _flat().red)
+    restored = open_vector(str(remote), storage_options={"skip_instance_cache": True})
+
+    assert restored.geometry.tolist() == plots.geometry.tolist()
+    assert restored["class"].tolist() == [2]
+
+
+def test_remote_raster_opens_lazily_with_query_parameters(tmp_path, bucket):
     from rasterio.errors import RasterioIOError
+
+    source = _flat()
+    local = tmp_path / "scene.tif"
+    geotiff.write_cog(source, local)
+    url = f"{bucket}/scene.tif?st=2026-10-11&sig=CXPh%3D"
+    UPath(url).write_bytes(local.read_bytes())
+
+    with open_raster(url) as restored:
+        assert restored.red.chunks is not None
+        np.testing.assert_array_equal(restored.red.compute(), source.red)
 
     with pytest.raises(RasterioIOError):
         open_raster(f"{bucket}/missing.tif")
@@ -324,4 +224,39 @@ def test_both_representations_round_trip_per_variable_packing(
         np.testing.assert_array_equal(restored.red, source.red)
 
     if suffix == "zarr":
-        assert zarr.open_group(path)["red"].fill_value == 65535
+        stored = zarr.open_group(path)["red"]
+        assert isinstance(stored, zarr.Array)
+        assert stored.fill_value == 65535
+
+
+def test_a_csv_and_a_parquet_table_open_as_the_same_dataframe(tmp_path):
+    import pandas as pd
+
+    import geosave as gs
+
+    rows = pd.DataFrame({"image": ["a.tif", "b.tif"], "split": ["train", "val"]})
+    rows.to_csv(tmp_path / "tiles.csv", index=False)
+    rows.to_parquet(tmp_path / "tiles.parquet")
+
+    pd.testing.assert_frame_equal(gs.open_table(tmp_path / "tiles.csv"), rows)
+    pd.testing.assert_frame_equal(gs.open_table(tmp_path / "tiles.parquet"), rows)
+
+
+@pytest.mark.parametrize(("suffix", "driver"), [(".png", "PNG"), (".jpg", "JPEG")])
+def test_a_picture_opens_on_a_pixel_grid_without_a_crs(tmp_path, suffix, driver):
+    import rasterio
+    from rasterio.errors import NotGeoreferencedWarning
+
+    path = tmp_path / f"picture{suffix}"
+    with rasterio.open(
+        path, "w", driver=driver, width=5, height=4, count=3, dtype="uint8"
+    ) as picture:
+        picture.write(np.zeros((3, 4, 5), dtype="uint8"))
+
+    with pytest.warns(NotGeoreferencedWarning):
+        image = open_raster(path)
+
+    assert image.gs.crs is None
+    assert image.gs.geobox is not None
+    assert image.gs.geobox.shape == (4, 5)
+    assert len(image.data_vars) == 3

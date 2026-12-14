@@ -1,13 +1,6 @@
-"""FixMatch segmentation: weak views label strong views of unlabeled chips."""
+"""Train segmentation on labelled rasters and aligned views of unlabelled imagery."""
 
-from .datamodule import DataModule, TrainingBatch
-from .dataset import UnlabeledDataset
-from .module import Module, pseudo_label_loss
+from .datamodule import SemSegDataModule
+from .module import SemSegModule
 
-__all__ = [
-    "DataModule",
-    "Module",
-    "TrainingBatch",
-    "UnlabeledDataset",
-    "pseudo_label_loss",
-]
+__all__ = ["SemSegDataModule", "SemSegModule"]

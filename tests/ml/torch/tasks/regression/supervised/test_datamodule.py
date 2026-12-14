@@ -1,85 +1,74 @@
-from __future__ import annotations
+"""Regression augmentation respects measured values and missing pixels."""
 
 from types import SimpleNamespace
 
+import pytest
 import torch
-from torch.utils.data import Dataset
 
-import geosave.ml.torch.tasks.regression.supervised as supervised
-
-
-FLIP = [{"name": "RandomHorizontalFlip", "init_args": {"p": 1.0}}]
+import geosave as gs
+from geosave.ml.torch.tasks.regression.supervised import RegressionDataModule
 
 
-def _batch() -> dict:
-    image = torch.arange(2 * 2 * 8 * 8, dtype=torch.float32).reshape(2, 2, 8, 8)
-    return {"inputs": {"image": image}}
-
-
-class Chips(Dataset[supervised.Sample]):
-    """Source yielding this method's Sample contract."""
-
-    def __len__(self) -> int:
-        return 6
-
-    def __getitem__(self, index: int) -> supervised.Sample:
-        return {
-            "inputs": {"image": torch.full((2, 8, 8), float(index))},
-            "target": torch.full((1, 8, 8), float(index)),
-        }
-
-
-def build_data(**changes: object) -> supervised.DataModule:
-    """Return a DataModule with every argument stated, as the YAML config states it."""
-    arguments = {
-        "train": Chips(),
-        "val": Chips(),
-        "test": None,
-        "layers": ["image"],
-        "augmentations": [],
-        "batch_size": 8,
-        "num_workers": 0,
-    }
-    arguments.update(changes)
-    return supervised.DataModule(**arguments)
-
-
-def _training(tmp_path, **options: object) -> supervised.DataModule:
-    """Build only the batch pipelines of a module that is fitting."""
-    data = build_data(**options)
+def build_data(augmentations=None):
+    data = RegressionDataModule(
+        "measurements.csv",
+        raster_columns=["image"],
+        variables=["low", "high"],
+        units=["m", "m"],
+        chipping=gs.Chipping(4),
+        batch_size=1,
+        augmentations=augmentations,
+    )
     data.trainer = SimpleNamespace(training=True)  # type: ignore[assignment]
     return data
 
 
-def _values() -> torch.Tensor:
-    values = torch.arange(2 * 8 * 8, dtype=torch.float32).reshape(2, 1, 8, 8)
-    values[0, 0, 0, 0] = torch.nan
-    return values
+def test_model_and_target_variable_order_must_agree_before_setup():
+    data = build_data()
+    module = SimpleNamespace(variables=["high", "low"])
+    data.trainer = SimpleNamespace(lightning_module=module)  # type: ignore[assignment]
+
+    with pytest.raises(ValueError, match="same order"):
+        data.setup("fit")
 
 
-def test_target_values_move_with_the_pixels(tmp_path) -> None:
-    data = _training(tmp_path, augmentations=FLIP)
-    image = _batch()["inputs"]["image"]
+def test_augmentation_moves_measurements_and_missing_pixels_with_inputs():
+    data = build_data([{"name": "RandomHorizontalFlip", "init_args": {"p": 1.0}}])
+    image = torch.arange(16.0).reshape(1, 1, 4, 4)
+    target = torch.cat((image - 1, image + 2), dim=1)
+    target[0, 0, 2, 1] = torch.nan
+    context = {"centroid": torch.tensor([[2.0, 100.0]])}
+    batch = ({"image": image}, context, target, torch.tensor([3]))
 
-    batch = data.on_after_batch_transfer({**_batch(), "target": _values()}, 0)
+    pixels, moved_context, measurements, _ = data.on_after_batch_transfer(batch, 0)
 
-    torch.testing.assert_close(batch["inputs"]["image"], image.flip(-1))
-    torch.testing.assert_close(batch["target"], _values().flip(-1), equal_nan=True)
+    torch.testing.assert_close(pixels["image"], image.flip(-1))
+    torch.testing.assert_close(measurements, target.flip(-1), equal_nan=True)
+    assert moved_context is context
 
 
-def test_values_an_augmentation_invents_are_unknown_not_zero(tmp_path) -> None:
-    shift = [
-        {
-            "name": "RandomAffine",
-            "init_args": {"degrees": 0.0, "translate": [0.5, 0.5], "p": 1.0},
-        }
-    ]
-    data = _training(tmp_path, augmentations=shift)
+def test_rotation_preserves_measured_zeros_and_leaves_new_corners_missing():
+    data = build_data(
+        [{"name": "RandomRotation", "init_args": {"degrees": (45, 45), "p": 1.0}}]
+    )
+    image = torch.ones(1, 1, 4, 4)
+    target = torch.zeros(1, 2, 4, 4)
+    batch = ({"image": image}, {}, target, torch.tensor([0]))
 
-    batch = data.on_after_batch_transfer(
-        {**_batch(), "target": torch.ones(2, 1, 8, 8)}, 0
+    _, _, measurements, _ = data.on_after_batch_transfer(batch, 0)
+
+    assert measurements[:, :, 0, 0].isnan().all()
+    assert (measurements[:, :, 1:3, 1:3] == 0).all()
+
+
+def test_a_training_batch_without_any_measurement_is_a_data_error():
+    data = build_data()
+    batch = (
+        {"image": torch.zeros(1, 1, 4, 4)},
+        {},
+        torch.full((1, 2, 4, 4), torch.nan),
+        torch.tensor([3]),
     )
 
-    target = batch["target"]
-    assert target.isnan().any()
-    assert set(target[target.isfinite()].unique().tolist()) == {1.0}
+    with pytest.raises(ValueError, match="no finite target"):
+        data.on_after_batch_transfer(batch, 0)

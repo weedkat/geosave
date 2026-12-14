@@ -49,16 +49,25 @@ def to_web_mercator(extent: Geometry) -> BoundingBox:
             f"the data lies beyond {MERCATOR_LATITUDE:.2f}° latitude, "
             "which a web map cannot show"
         )
-    # A point's or a line's extent has no area, and intersecting it empties it.
-    if shown.area > 0:
-        shown = shown & box(
-            -180, -MERCATOR_LATITUDE, 180, MERCATOR_LATITUDE, "EPSG:4326"
-        )
+
+    # Intersecting a zero-width or zero-height footprint can erase it.
+    if shown.area == 0:
+        return BoundingBox(
+            bounds.left,
+            max(bounds.bottom, -MERCATOR_LATITUDE),
+            bounds.right,
+            min(bounds.top, MERCATOR_LATITUDE),
+            crs=bounds.crs,
+        ).to_crs("EPSG:3857")
+
+    shown = shown & box(-180, -MERCATOR_LATITUDE, 180, MERCATOR_LATITUDE, "EPSG:4326")
     if shown.geom_type != "MultiPolygon":
         return shown.to_crs("EPSG:3857").boundingbox
+
     parts = [part.to_crs("EPSG:3857").boundingbox for part in shown.geoms]
     if all(part.left >= 0 for part in parts) or all(part.left < 0 for part in parts):
         return bbox_union(parts)
+
     # An extent split at the antimeridian continues east of it: tiles wrap,
     # and reprojecting back to the data's CRS wraps x to the same ground.
     world_width = 2 * WEB_MERCATOR_EDGE
@@ -73,6 +82,7 @@ def to_web_mercator(extent: Geometry) -> BoundingBox:
                 crs=part.crs,
             )
         continued.append(part)
+
     return bbox_union(continued)
 
 

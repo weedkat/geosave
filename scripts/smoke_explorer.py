@@ -23,7 +23,7 @@ from shapely.geometry import Point, box
 
 import geosave  # noqa: F401
 from geosave.geodata.viz.explore.explorer import Explorer
-from geosave.geodata.viz.explore.layers import RasterLayer
+from geosave.geodata.viz.explore.layers.raster import RasterLayer
 
 
 def create_explorer() -> Explorer:
@@ -56,11 +56,12 @@ def create_explorer() -> Explorer:
     ).gs.write_rgb("red", "green", "blue")
     # File creation is explicit fixture work, outside display measurements.
     raster = raster.assign_coords(time=np.datetime64("2024-01-01"))
-    item = stac.StacItem.from_region(raster.gs.region, id="COG")
-    published = stac.publish_item(
-        item, assets={"image": raster}, root=Path(directory.name)
+    items = (
+        raster.gs.to_array()
+        .rename("image")
+        .gs.publish_items(Path(directory.name), id_template="COG")
     )
-    catalog = stac.create_catalog([published])
+    catalog = stac.create_catalog(items)
     catalog["quality"] = 90
     fields = gpd.GeoDataFrame(
         {"crop": ["rice", "palm"], "area": [2.0, 5.0]},
@@ -68,15 +69,15 @@ def create_explorer() -> Explorer:
         crs=3857,
     )
     viewer = Explorer(
-        catalog,
-        fields,
-        RasterLayer(raster, name="Lazy xarray"),
+        catalogs={"Imagery": catalog},
+        tables={"Fields": fields},
+        layers=[RasterLayer(raster, name="Lazy xarray")],
         basemap="None",
         height=430,
     )
     cover = (((x // 128) + (y // 128)) % 3).astype("uint8")
     labels = xr.DataArray(cover, dims=("y", "x"), coords=xr_coords(grid), name="cover")
-    labels = labels.gs.write_legend(
+    labels = labels.gs.write_flags(
         {0: "Water", 1: "Trees", 2: "Crops"},
         {0: "#419bdf", 1: "#397d49", 2: "#e49635"},
     )

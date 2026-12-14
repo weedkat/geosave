@@ -1,137 +1,147 @@
-"""Batch labeled chips beside weak and strong views of unlabeled chips."""
+"""Pair labelled segmentation chips with two views of unlabelled chips."""
 
-from typing import Any, TypedDict
+from typing import Any
 
 from torch.utils.data import DataLoader
 
+import geosave as gs
+from geosave.geodata.raster.sampling.typing import Chipping, Sampling
+from geosave.geodata.utils.storage import create_upath
+from geosave.ml.pipeline.ingestion.ingestor import Ingestor
+from geosave.ml.pipeline.prediction.torch.dataset import ChipDataset
+from geosave.ml.pipeline.preprocessing.steps.base import Step
+from geosave.ml.pipeline.publishing.base import Publisher
+from geosave.ml.torch.tasks.dataset import open_raster_inputs
+from geosave.ml.torch.tasks.segmentation.supervised.datamodule import (
+    SemSegDataModule as SupervisedSemSegDataModule,
+)
 from geosave.ml.torch.transforms.augmenter import ImageAugmenter
-from geosave.ml.torch.transforms.views import Views, augment_views
-
-from geosave.ml.torch.tasks.segmentation.supervised import (
-    datamodule as supervised,
-)
-from geosave.ml.torch.tasks.segmentation.supervised.dataset import (
-    Sample,
-    SampleDataset,
-    TileDataset,
-)
-from .dataset import UnlabeledDataset
+from geosave.ml.torch.transforms.views import augment_views
 
 
-class TrainingBatch(TypedDict):
-    """One training step's batch, as the FixMatch DataModule finishes it.
+class SemSegDataModule(SupervisedSemSegDataModule):
+    """Read a supervised table and a second table of training imagery.
 
-    Attributes:
-        labeled: Collated, augmented segmentation `Sample` with int64
-            `(batch, y, x)` targets.
-        unlabeled: Weak and strong views on matching pixel geometry.
-    """
-
-    labeled: Sample
-    unlabeled: Views
-
-
-class DataModule(supervised.DataModule):
-    """Feed weak-to-strong semi-supervised segmentation.
-
-    An unlabeled chip gives a weak view and a strong view perturbed further;
-    strong augmentations must keep geometry, so weak-view pseudo-labels fit.
-    Validation and test batches are those of supervised segmentation.
+    Each fit step pairs a supervised batch with weak and strong views of
+    the same unlabelled chips. Both views keep the original chip context.
+    Validation, testing and release use the supervised data path.
 
     Args:
-        train: Labeled training dataset.
-        val: Validation dataset. None leaves the validation split unavailable.
-        test: Test dataset. None leaves the test split unavailable.
-        unlabeled: Unlabeled training dataset.
-        layers: Names of the pixel tensors augmented together, such as `["image"]`.
-        augmentations: Kornia augmentations run on labeled batches with their
-            target and on unlabeled pixel inputs.
-        strong_augmentations: Kornia photometric augmentations drawn anew for
-            the strong view, such as ``RandomGaussianNoise``.
-        cutmix: Probability a labeled sample gets a box of its batch neighbour.
-        ignore_index: Label of pixels an augmentation invented.
-        batch_size: Samples per batch, labeled and unlabeled alike.
-        eval_batch_size: Validation and test samples per batch.
-        num_workers: DataLoader worker processes per loader.
-
-    Examples:
-        # LightningCLI YAML:
-        data:
-          class_path: geosave.ml.torch.tasks.segmentation.fixmatch.DataModule
-          init_args:
-            unlabeled: {class_path: my_project.Scenes}
-            strong_augmentations:
-              - {name: RandomGaussianNoise, init_args: {std: 0.1, p: 0.8}}
-            ...  # the supervised DataModule's arguments
+        table: Labelled table with the supervised train, val and test splits.
+        unlabeled_table: CSV or Parquet table with the same raster columns.
+            Every row is for training. Paths are relative to this table.
+        raster_columns: Names of the input rasters in both tables.
+        strong_augmentations: Photometric augmentations applied to the weak
+            view to make the strong view.
+        target_column: Labelled target path column.
+        split_column: Labelled split column.
+        remap: Labelled target codes mapped to class IDs or nodata.
+        nodata: Target value without a class.
+        class_map: Name of each class by ID.
+        preprocessing_steps: Shared preparation of both tables and the release.
+        chipping: Chip size, overlap, padding and merge window.
+        sampling: Temporal sampling of each row.
+        batch_size: Chip count per loader.
+        num_workers: Worker count per loader.
+        color_map: Hex colours by class ID for prediction.
+        thresholds: Class confidence thresholds for prediction.
+        invalid_mask: Optional boolean invalidity raster for prediction.
+        augmentations: Augmentations for labelled chips and weak views.
+        ingestor: Fetches missing rasters by name during regional prediction.
+        publisher: Optional writer for the release's predictions.
     """
 
     def __init__(
         self,
+        table: str,
         *,
-        train: SampleDataset,
-        val: TileDataset | None,
-        test: TileDataset | None,
-        unlabeled: UnlabeledDataset,
-        layers: list[str],
-        augmentations: list[dict[str, Any]],
+        unlabeled_table: str,
+        raster_columns: list[str],
         strong_augmentations: list[dict[str, Any]],
-        cutmix: float,
-        ignore_index: int,
+        target_column: str = "target",
+        split_column: str = "split",
+        remap: dict[int, int] | None = None,
+        nodata: int,
+        class_map: dict[int, str],
+        preprocessing_steps: list[Step] | None = None,
+        chipping: Chipping,
+        sampling: Sampling | None = None,
         batch_size: int,
-        eval_batch_size: int,
-        num_workers: int,
+        num_workers: int = 0,
+        color_map: dict[int, str] | None = None,
+        thresholds: dict[int, float] | None = None,
+        invalid_mask: str | None = None,
+        augmentations: list[dict[str, Any]] | None = None,
+        ingestor: Ingestor | None = None,
+        publisher: Publisher | None = None,
     ) -> None:
         super().__init__(
-            train=train,
-            val=val,
-            test=test,
-            layers=layers,
-            augmentations=augmentations,
-            cutmix=cutmix,
-            ignore_index=ignore_index,
+            table,
+            raster_columns=raster_columns,
+            target_column=target_column,
+            split_column=split_column,
+            remap=remap,
+            nodata=nodata,
+            class_map=class_map,
+            preprocessing_steps=preprocessing_steps,
+            chipping=chipping,
+            sampling=sampling,
             batch_size=batch_size,
-            eval_batch_size=eval_batch_size,
             num_workers=num_workers,
+            color_map=color_map,
+            thresholds=thresholds,
+            invalid_mask=invalid_mask,
+            augmentations=augmentations,
+            ingestor=ingestor,
+            publisher=publisher,
         )
-        self.unlabeled_dataset = unlabeled
+        self.unlabeled_table = unlabeled_table
         self.strong_augmenter = ImageAugmenter(strong_augmentations, photometric=True)
 
-    def train_dataloader(self) -> dict[str, DataLoader[Any]]:
-        """Return shuffled labeled and unlabeled batches, read side by side.
+    def setup(self, stage: str) -> None:
+        """Open the labelled splits and, only for fit, the unlabelled imagery."""
+        super().setup(stage)
+        if stage != "fit":
+            return
 
-        Returns:
-            DataLoaders keyed by `labeled` and `unlabeled`. Lightning combines
-            their collated samples under those keys for the training hook.
-        """
-        return {
-            "labeled": super().train_dataloader(),
-            "unlabeled": self.build_loader(
-                self.unlabeled_dataset, batch_size=self.batch_size, shuffle=True
-            ),
-        }
+        rows = gs.open_table(self.unlabeled_table)
+        folder = create_upath(self.unlabeled_table).parent
+        pixel_inputs = self.train_dataset.pixel_inputs
 
-    def on_after_batch_transfer(self, batch: Any, dataloader_idx: int) -> Any:
-        """Finish a batch on its device.
+        samples = []
+        for row in rows.to_dict("records"):
+            paths = {name: str(folder / row[name]) for name in self.raster_columns}
+            inputs = open_raster_inputs(
+                paths, pixel_inputs, self.ingestor, self.preprocessor
+            )
+            samples.extend(self.predictor.sample(inputs))
 
-        Args:
-            batch: Labeled and unlabeled batches side by side while fitting,
-                otherwise evaluation tiles.
-            dataloader_idx: Lightning loader number.
+        if not samples:
+            raise ValueError(f"no unlabelled samples in {self.unlabeled_table!r}")
 
-        Returns:
-            A `TrainingBatch` while fitting; evaluation batches as supervised
-            segmentation finishes them.
-        """
-        # Lightning combines the two training loaders as a dict; evaluation tiles are a tuple.
-        if not isinstance(batch, dict):
-            return super().on_after_batch_transfer(batch, dataloader_idx)
-
-        labeled = super().on_after_batch_transfer(batch["labeled"], dataloader_idx)
-        unlabeled = augment_views(
-            batch["unlabeled"],
-            self.layers,
-            self.augmenter,
-            self.strong_augmenter,
+        chipper = self.predictor.create_chipper(samples)
+        self.unlabeled_dataset = ChipDataset(
+            chipper, pixel_inputs, self.train_dataset.context_inputs
         )
 
+    def train_dataloader(self) -> dict[str, DataLoader]:
+        """Pair shuffled loaders. Lightning cycles the shorter one during training."""
+        labeled = super().train_dataloader()
+        unlabeled = DataLoader(
+            self.unlabeled_dataset,
+            batch_size=self.batch_size,
+            shuffle=True,
+            num_workers=self.num_workers,
+            multiprocessing_context="forkserver" if self.num_workers else None,
+            persistent_workers=bool(self.num_workers),
+        )
         return {"labeled": labeled, "unlabeled": unlabeled}
+
+    def on_after_batch_transfer(self, batch, dataloader_idx):
+        if self.trainer is None or not self.trainer.training:
+            return batch
+
+        labeled = super().on_after_batch_transfer(batch["labeled"], dataloader_idx)
+        pixels, context, _ = batch["unlabeled"]
+        views = augment_views(pixels, context, self.augmenter, self.strong_augmenter)
+        return {"labeled": labeled, "unlabeled": views}

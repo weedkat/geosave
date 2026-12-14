@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import ClassVar
+
 import torch
 import torch.nn as nn
 from huggingface_hub import hf_hub_download
@@ -27,11 +29,12 @@ class GraniteGeospatialBiomass(nn.Module):
         RuntimeError: If checkpoint keys don't match the built model.
     """
 
-    returns = ("biomass",)
+    inputs: ClassVar[tuple[str, ...]] = ("image",)
+    outputs: ClassVar[tuple[str, ...]] = ("estimates",)
 
     def __init__(
         self,
-        pretrained: bool = True,
+        pretrained: bool = False,
         map_location: str | torch.device = "cpu",
     ) -> None:
         super().__init__()

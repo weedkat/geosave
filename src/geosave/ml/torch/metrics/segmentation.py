@@ -22,13 +22,15 @@ class SegmentationMetrics(TaskMetrics):
 
     Args:
         num_classes: Number of output classes.
-        ignore_index: Target class ID excluded from every metric.
+        ignore_index: Target class ID excluded from every metric; None scores every pixel.
         labels: Class names in class-ID order, naming per-class results.
             None names them by class ID.
         metrics: Names among `iou_macro`, `iou_per_class`, `accuracy_micro`
             (pixel accuracy), `accuracy_macro`, `f1_macro` (Dice), `f1_per_class`,
-            `precision_macro` and `recall_macro`. None or an empty list selects
-            `defaults`.
+            `precision_macro` and `recall_macro`. A per-class metric logs one
+            result per class, keyed `iou_<label>` or `f1_<label>`. None or an
+            empty list selects `iou_macro`, `iou_per_class`, `accuracy_micro`
+            and `f1_macro`.
 
     Raises:
         ValueError: A metric name is unknown.
@@ -47,7 +49,7 @@ class SegmentationMetrics(TaskMetrics):
     def __init__(
         self,
         num_classes: int,
-        ignore_index: int,
+        ignore_index: int | None = None,
         labels: Sequence[str] | None = None,
         metrics: Sequence[str] | None = None,
     ) -> None:

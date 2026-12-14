@@ -6,7 +6,7 @@ import pytest
 import torch
 from torch import nn
 
-from geosave.ml.torch.model.chain.catalog import list_models
+from geosave.ml.torch.model.chain.catalog import list_modules
 from geosave.ml.torch.model.chain.published import Published
 from geosave.ml.torch.model.chain.registry import Registry
 
@@ -16,7 +16,8 @@ Decoded = Annotated[torch.Tensor, "decoded"]
 
 
 class Encoder(nn.Module):
-    returns = ("features", "tokens")
+    inputs = ("image",)
+    outputs = ("features", "tokens")
 
     feature_channels: Published[int]
 
@@ -29,7 +30,8 @@ class Encoder(nn.Module):
 
 
 class Decoder(nn.Module):
-    returns = ("decoded",)
+    inputs = ("features", "tokens")
+    outputs = ("decoded",)
 
     def __init__(self, feature_channels: int, depth: int) -> None:
         super().__init__()
@@ -39,7 +41,8 @@ class Decoder(nn.Module):
 
 
 class Head(nn.Module):
-    returns = ("logits",)
+    inputs = ("decoded",)
+    outputs = ("logits",)
 
     def __init__(self, feature_channels: int) -> None:
         super().__init__()
@@ -58,77 +61,64 @@ def registry(monkeypatch: pytest.MonkeyPatch) -> Registry:
     return registry
 
 
-def test_list_models_shows_each_models_forward_publishing_and_needs(
+def test_list_modules_shows_signatures_and_constructor_requirements(
     registry: Registry,
 ) -> None:
-    table = list_models()
+    modules = list_modules().loc["custom"]
 
-    # Classes registered outside the library's module packages are custom.
-    assert list(table.index) == [
-        ("custom", "tiny"),
-        ("custom", "decode"),
-        ("custom", "logits"),
-    ]
-    assert list(table.columns) == ["class", "forward", "publishes", "requires"]
-
-    models = table.loc["custom"]
-    assert models.loc["tiny", "class"] == "Encoder"
-    assert models.loc["tiny", "forward"] == "forward(image) -> features, tokens"
-    assert models.loc["tiny", "publishes"] == "feature_channels"
+    assert modules.loc["tiny", "class"] == "Encoder"
+    assert modules.loc["tiny", "inputs"] == "image"
+    assert modules.loc["tiny", "outputs"] == "features, tokens"
+    assert "Tensor" in modules.loc["tiny", "forward"]
+    assert modules.loc["tiny", "publishes"] == "feature_channels"
     # feature_channels comes from the encoder; depth only the caller can give.
-    assert models.loc["decode", "requires"] == "depth"
-    assert models.loc["logits", "forward"] == "forward(decoded) -> logits"
-    assert models.loc["logits", "requires"] == ""
+    assert modules.loc["decode", "requires"] == "depth"
+    assert modules.loc["logits", "requires"] == ""
 
 
-def test_list_models_groups_library_models_by_family_in_chain_order() -> None:
-    table = list_models()
+def test_module_discovery_finds_compatible_library_stages() -> None:
+    modules = list_modules()
+    connections = list_modules("unet")
 
-    families = list(table.index.get_level_values("family").unique())
-    assert families == ["encoder", "decoder", "head", "monolith"]
-    assert list(table.loc["decoder"].index) == ["dpt", "unet"]
-    assert table.loc[("head", "segmentation"), "class"] == "SegmentationHead"
-
-
-def test_list_models_of_one_model_shows_what_runs_before_and_after_it(
-    registry: Registry,
-) -> None:
-    connections = list_models("decode")
-
-    assert connections.to_dict(orient="index") == {
-        ("before", "tiny"): {"values": "features, tokens"},
-        ("after", "logits"): {"values": "decoded"},
-    }
+    assert modules.loc[("decoder", "unet"), "inputs"] == "pyramid"
+    assert connections.loc[("before", "small_cnn"), "values"] == "pyramid"
+    assert connections.loc[("after", "segmentation"), "values"] == "feature_map"
 
 
-def test_a_model_connecting_to_nothing_lists_no_rows(registry: Registry) -> None:
+def test_a_module_connecting_to_nothing_lists_no_rows(registry: Registry) -> None:
     class Alone(nn.Module):
-        returns = ("logits",)
+        inputs = ("pixels",)
+        outputs = ("total",)
 
         def forward(self, pixels: torch.Tensor) -> torch.Tensor:
             return pixels.sum()
 
     registry.register("alone")(Alone)
 
-    assert list_models("alone").empty
-    assert (
-        list_models().loc[("custom", "alone"), "forward"] == "forward(pixels) -> logits"
-    )
+    assert list_modules("alone").empty
 
 
-def test_a_model_missing_a_value_another_model_returns_cannot_run_before(
-    registry: Registry,
-) -> None:
+def test_connections_require_all_inputs_under_their_chain_names(registry: Registry):
     class FeaturesOnly(nn.Module):
-        returns = ("features",)
+        inputs = ("image",)
+        outputs = ("features",)
 
         def forward(self, image: torch.Tensor) -> Features:
             return image
 
-    registry.register("features_only")(FeaturesOnly)
+    class Renamed(nn.Module):
+        inputs = ("image",)
+        outputs = ("hidden", "tokens")
 
-    # The decoder also reads tokens, which only the tiny encoder returns.
-    assert list(list_models("decode").index) == [
-        ("before", "tiny"),
-        ("after", "logits"),
-    ]
+        def forward(self, image: torch.Tensor) -> tuple[Features, Tokens]:
+            return image, image
+
+    registry.register("features_only")(FeaturesOnly)
+    registry.register("renamed")(Renamed)
+
+    connections = list_modules("decode")
+
+    assert connections.loc[("before", "tiny"), "values"] == "features, tokens"
+    assert connections.loc[("after", "logits"), "values"] == "decoded"
+    assert ("before", "features_only") not in connections.index
+    assert ("before", "renamed") not in connections.index

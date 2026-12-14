@@ -24,31 +24,10 @@ _DATETIME_PATTERN = re.compile(
     r"(?:-?(?P<day>\d{2})"
     r"(?:[T ](?P<hour>\d{2})"
     r"(?::?(?P<minute>\d{2})"
-    r"(?::?(?P<second>\d{2})(?P<fraction>\.\d{1,9})?)?"
+    r"(?::?(?P<second>\d{2})(?P<fraction>\.\d{1,6})?)?"
     r")?(?P<timezone>Z|[+-]\d{2}:?\d{2})?"
     r")?)?)?$"
 )
-
-
-def naive_utc(value: dt) -> dt:
-    """Drop the timezone off a datetime, shifting to UTC when it had one.
-
-    Args:
-        value: Aware or naive datetime.
-
-    Returns:
-        The same instant with no tzinfo, comparable against a `time` coord's
-        own labels, which numpy holds without a timezone.
-
-    Examples:
-        >>> naive_utc(dt(2025, 6, 1, 12, 0, tzinfo=timezone(timedelta(hours=2))))
-        datetime.datetime(2025, 6, 1, 10, 0)
-    """
-    return (
-        value.astimezone(timezone.utc).replace(tzinfo=None)
-        if value.tzinfo is not None
-        else value
-    )
 
 
 def _parse_timezone(raw: str | None) -> timezone | None:
@@ -70,7 +49,10 @@ def _parse_daterange(value: str) -> DateRange:
     """
     match = _DATETIME_PATTERN.fullmatch(value)
     if match is None:
-        raise ValueError(f"Unsupported datetime value: {value!r}")
+        raise ValueError(
+            f"Unsupported datetime {value!r}. Use an ISO or compact timestamp "
+            "with at most six fractional digits."
+        )
 
     year = int(match.group("year"))
     month = int(match.group("month") or 1)
@@ -79,7 +61,7 @@ def _parse_daterange(value: str) -> DateRange:
     minute = int(match.group("minute") or 0)
     second = int(match.group("second") or 0)
     fraction = match.group("fraction")
-    microsecond = int(fraction[1:7].ljust(6, "0")) if fraction else 0
+    microsecond = int(fraction[1:].ljust(6, "0")) if fraction else 0
     start = dt(
         year,
         month,
@@ -94,12 +76,11 @@ def _parse_daterange(value: str) -> DateRange:
     if match.group("month") is None:
         end = start.replace(year=year + 1)
     elif match.group("day") is None:
-        next_month = (
+        end = (
             start.replace(year=year + 1, month=1)
             if month == 12
             else start.replace(month=month + 1)
         )
-        end = next_month
     elif match.group("hour") is None:
         end = start + timedelta(days=1)
     elif match.group("minute") is None:
@@ -130,7 +111,9 @@ def parse_daterange(value: RegionDatetime) -> DateRange:
         First and last covered instant, the last at microsecond precision.
 
     Raises:
-        ValueError: A string operand doesn't match the pattern.
+        TypeError: The input is unsupported or mixes timezone-aware and
+            timezone-naive endpoints.
+        ValueError: A date is invalid or the end precedes the start.
 
     Examples:
         >>> parse_daterange("2019-05-07")
@@ -140,17 +123,29 @@ def parse_daterange(value: RegionDatetime) -> DateRange:
         (datetime.datetime(2019, 5, 1, 0, 0),
          datetime.datetime(2019, 6, 30, 23, 59, 59, 999999))
     """
+    if isinstance(value, str):
+        if "/" not in value:
+            return _parse_daterange(value)
+
+        left, right = value.split("/", 1)
+        value = (left, right)
+
     match value:
         case (dt(), dt()):
-            return value
-        case (str(), str()):
-            left, right = value
-            return _parse_daterange(left)[0], _parse_daterange(right)[1]
-        case str() if "/" in value:
-            left, right = value.split("/", 1)
-            return _parse_daterange(left)[0], _parse_daterange(right)[1]
-        case str():
-            return _parse_daterange(value)
+            start, end = value
+        case (str() as left, str() as right):
+            start = _parse_daterange(left)[0]
+            end = _parse_daterange(right)[1]
+        case _:
+            raise TypeError(
+                "A timespan needs a date string, a start/end interval, "
+                "a pair of date strings or a pair of datetimes."
+            )
+
+    if not start <= end:
+        raise ValueError("A timespan must start at or before its end.")
+
+    return start, end
 
 
 def freq_offset(freq: Freq) -> str:

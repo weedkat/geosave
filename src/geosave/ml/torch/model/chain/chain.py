@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import inspect
 import json
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -12,17 +11,24 @@ from huggingface_hub import ModelHubMixin, hf_hub_download
 from safetensors.torch import load_model, save_model
 from torch import nn
 
+from geosave.geodata.raster.context.readers import CONTEXT_READERS
+from geosave.geodata.raster.context.typing import ContextReader
+from geosave.typing import NamedRasters
+
 from .config import ModuleConfig
 from .signature import (
     format_hint,
     read_forward_inputs,
     read_return_hint,
-    read_returns,
+    read_return_hints,
 )
-from .spec import ModuleSpec, resolve_names
+from .spec import ModuleSpec, read_declared_names, resolve_names
 
-# The names a module reads and writes, given or None for its own; by module name.
-type Names = Mapping[str, Sequence[str] | None]
+# The names modules read, given or None for their class's; by module name.
+type InputNames = Mapping[str, Sequence[str] | None]
+
+# The names modules write, given or None for their class's; by module name.
+type OutputNames = Mapping[str, Sequence[str] | None]
 
 
 class ModelChain(
@@ -35,9 +41,9 @@ class ModelChain(
     """Run modules in the order written, each reading named values earlier ones wrote.
 
     Every value has one name in the chain. A module reads its forward
-    parameters from values of the names its spec gives, or of its
-    parameter names, and writes its returned values under the names its
-    spec gives, or its `returns`. A value comes from a chain input or from
+    parameters from values of the names its class declares in `inputs`, and
+    writes its returned values under the names it declares in `outputs`; a
+    `ModuleSpec` overwrites either. A value comes from a chain input or from
     the one earlier module that writes it; names therefore describe a
     graph: two encoders reading `s1` and `s2` are parallel branches, and a
     fusion module reading both joins them. Names and type hints are read
@@ -49,7 +55,8 @@ class ModelChain(
     the chain's.
 
     Args:
-        **modules: Specs by module name, in calling order.
+        **modules: Modules, or specs overwriting their names, by module
+            name, in calling order.
 
     Raises:
         TypeError: The modules do not connect; see `check_chain`.
@@ -60,74 +67,111 @@ class ModelChain(
 
     Examples:
         >>> chain = ModelChain(
-        ...     s1_encoder=ModuleSpec(Prithvi(...), inputs=("s1",), outputs=("s1_pyramid",)),
-        ...     s2_encoder=ModuleSpec(Prithvi(...), inputs=("s2",), outputs=("s2_pyramid",)),
+        ...     s1_encoder=ModuleSpec(
+        ...         Prithvi(...), inputs=("s1",), outputs=("s1_pyramid", "s1_tokens")
+        ...     ),
+        ...     s2_encoder=ModuleSpec(
+        ...         Prithvi(...), inputs=("s2",), outputs=("s2_pyramid", "s2_tokens")
+        ...     ),
         ...     fusion=ModuleSpec(Concat(), inputs=("s1_pyramid", "s2_pyramid")),
-        ...     decoder=ModuleSpec(UNet(...)),
-        ...     head=ModuleSpec(SegmentationHead(num_classes=9)),
+        ...     decoder=Unet(...),
+        ...     head=SegmentationHead(num_classes=9, ...),
         ... )
-        >>> [parameter.name for parameter in chain.inputs]
+        >>> list(chain.inputs)
         ['s1', 's2']
         >>> chain(s1=s1, s2=s2).shape
         torch.Size([2, 9, 224, 224])
     """
 
-    def __init__(self, **modules: ModuleSpec) -> None:
+    def __init__(self, **modules: nn.Module | ModuleSpec) -> None:
         super().__init__()
+
+        specs: dict[str, ModuleSpec] = {}
+        for name, module in modules.items():
+            if isinstance(module, ModuleSpec):
+                specs[name] = module
+            elif isinstance(module, nn.Module):
+                specs[name] = ModuleSpec(module)
+            else:
+                raise TypeError(
+                    f"{name!r} is a {type(module).__name__}; place a built "
+                    "module in the chain, or a ModuleSpec overwriting its names"
+                )
 
         classes = {}
         inputs = {}
         outputs = {}
-        for name, spec in modules.items():
-            if not isinstance(spec, ModuleSpec):
-                raise TypeError(
-                    f"{name!r} is not a ModuleSpec; place a built module in the "
-                    "chain as ModuleSpec(module, inputs=..., outputs=...)"
-                )
+        for name, spec in specs.items():
             classes[name] = type(spec.module)
             inputs[name] = spec.inputs
             outputs[name] = spec.outputs
         self._inputs = check_chain(classes, inputs, outputs)
 
         # Names are read once, so forward runs without inspecting and traces under torch.compile.
-        self._parameter_names: dict[str, tuple[str, ...]] = {}
+        self._forward_arg_names: dict[str, tuple[str, ...]] = {}
         self._input_names: dict[str, tuple[str, ...]] = {}
         self._output_names: dict[str, tuple[str, ...]] = {}
         self._returns_tuple: dict[str, bool] = {}
-        for name, spec in modules.items():
+        for name, spec in specs.items():
             cls = type(spec.module)
-            parameters = []
+            arg_names = []
             for parameter in read_forward_inputs(cls):
-                parameters.append(parameter.name)
+                arg_names.append(parameter.name)
+
             read, written = resolve_names(cls, spec.inputs, spec.outputs)
-            self._parameter_names[name] = tuple(parameters)
+            self._forward_arg_names[name] = tuple(arg_names)
             self._input_names[name] = read
             self._output_names[name] = written
             self._returns_tuple[name] = get_origin(read_return_hint(cls)) is tuple
             self.add_module(name, spec.module)
 
+        # A context type selects a reader. Other inputs supply pixels.
+        pixel_inputs = []
+        context_inputs = {}
+        for name, hint in self._inputs.items():
+            reader = CONTEXT_READERS.get(get_origin(hint))
+            if reader is None:
+                pixel_inputs.append(name)
+            else:
+                context_inputs[name] = reader
+
+        self._pixel_inputs = tuple(pixel_inputs)
+        self._context_inputs: dict[str, ContextReader[NamedRasters]] = context_inputs
+
         self._configs: dict[str, ModuleConfig] | None = None
 
     @classmethod
-    def from_config(cls, config: Mapping[str, Mapping[str, Any]]) -> Self:
+    def from_config(
+        cls,
+        config: Mapping[str, Mapping[str, Any]],
+        *,
+        num_classes: int | None = None,
+        input_size: int | tuple[int, int] | None = None,
+    ) -> Self:
         """Build a chain from a configuration parsed from JSON or YAML.
 
         Each entry selects a class by registered `name` or `class_path`, with
-        its `init_args`, and may name the values it reads and writes with
-        `inputs` and `outputs`. The connections are checked from the selected
-        classes before any module is built, so a misconfigured chain fails
-        before downloading weights.
+        its `init_args`, and may overwrite the names its class declares for
+        the values it reads, `inputs`, and writes, `outputs`. `list_modules`
+        shows each registered class's names. The connections are checked
+        from the selected classes before any module is built, so a
+        misconfigured chain fails before downloading weights.
 
         Args:
             config: Module names mapped, in calling order, to their entries.
                 Upstream modules supply omitted published arguments.
+            num_classes: Standard argument of heads, the logit band count. It
+                fills every entry whose class takes it and whose configuration
+                and upstream modules leave it out; None fills nothing.
+            input_size: Standard argument, the chip side in pixels, filled alike.
 
         Returns:
-            The configured chain with its construction recipe.
+            The configured chain with its configuration.
 
         Raises:
             ValueError: An entry is invalid.
-            TypeError: An argument does not fit, or the modules do not connect.
+            TypeError: An argument does not fit, a class without declared
+                `outputs` names none, or the modules do not connect.
 
         Examples:
             >>> ModelChain.from_config({
@@ -135,7 +179,20 @@ class ModelChain(
             ...     "decoder": {"name": "unet"},
             ...     "head": {"name": "segmentation", "init_args": {"num_classes": 2}},
             ... })
+            >>> ModelChain.from_config(
+            ...     {"encoder": {"name": "dinov3"}, "decoder": {"name": "unet"}, "head": {"name": "segmentation"}},
+            ...     num_classes=2,
+            ...     input_size=224,
+            ... )
         """
+        standard_args = {}
+        for name, value in [
+            ("num_classes", num_classes),
+            ("input_size", input_size),
+        ]:
+            if value is not None:
+                standard_args[name] = value
+
         configs: dict[str, ModuleConfig] = {}
         classes: dict[str, type[nn.Module]] = {}
         inputs: dict[str, tuple[str, ...] | None] = {}
@@ -145,10 +202,11 @@ class ModelChain(
             construction = dict(entry)
             given_inputs = construction.pop("inputs", None)
             given_outputs = construction.pop("outputs", None)
-            inputs[name] = None if given_inputs is None else tuple(given_inputs)
-            outputs[name] = None if given_outputs is None else tuple(given_outputs)
             configs[name] = ModuleConfig.model_validate(construction)
             classes[name] = configs[name].find_class()
+
+            inputs[name] = None if given_inputs is None else tuple(given_inputs)
+            outputs[name] = None if given_outputs is None else tuple(given_outputs)
 
         check_chain(classes, inputs, outputs)
         producers = find_producers(classes, inputs, outputs)
@@ -156,13 +214,14 @@ class ModelChain(
         built: dict[str, nn.Module] = {}
         for name, module_config in configs.items():
             upstream = []
-            for distance in list_upstream(name, producers):
+            for upstream_names in list_upstream(name, producers):
                 modules = {}
-                for upstream_name in distance:
+                for upstream_name in upstream_names:
                     modules[upstream_name] = built[upstream_name]
                 upstream.append(modules)
+
             try:
-                configs[name] = module_config.complete(upstream)
+                configs[name] = module_config.complete(upstream, standard_args)
                 built[name] = configs[name].build()
             except Exception as error:
                 error.add_note(f"While building module {name!r}")
@@ -170,7 +229,7 @@ class ModelChain(
 
         specs = {}
         for name, module in built.items():
-            specs[name] = ModuleSpec(module, inputs[name], outputs[name])
+            specs[name] = ModuleSpec(module, outputs=outputs[name], inputs=inputs[name])
         chain = cls(**specs)
         chain._configs = configs
         return chain
@@ -181,28 +240,30 @@ class ModelChain(
 
         Returns:
             Module names mapped to their selector and every constructor
-            argument, in calling order, with `pretrained` off; and `inputs`
-            and `outputs` where they differ from the class's own names.
+            argument, in calling order, with `pretrained` off; and their
+            `inputs` and `outputs` where they differ from their class's.
 
         Raises:
             ValueError: The chain was built directly from module specs.
         """
         if self._configs is None:
             raise ValueError(
-                "A chain built directly from module specs has no construction "
-                "recipe. Use ModelChain.from_config to build a chain for export."
+                "A chain built directly from module specs has no configuration. "
+                "Use ModelChain.from_config to build a chain for export."
             )
 
         config = {}
         for name, module_config in self._configs.items():
             entry = module_config.release()
-            own_inputs, own_outputs = resolve_names(
-                module_config.find_class(), None, None
+            declared_inputs, declared_outputs = read_declared_names(
+                type(getattr(self, name))
             )
-            if self._input_names[name] != own_inputs:
+
+            if self._input_names[name] != declared_inputs:
                 entry["inputs"] = list(self._input_names[name])
-            if self._output_names[name] != own_outputs:
+            if self._output_names[name] != declared_outputs:
                 entry["outputs"] = list(self._output_names[name])
+
             config[name] = entry
         return config
 
@@ -242,9 +303,38 @@ class ModelChain(
         return chain
 
     @property
-    def inputs(self) -> tuple[inspect.Parameter, ...]:
-        """Return the chain's inputs, each named with the type hint its readers declare."""
+    def inputs(self) -> dict[str, Any]:
+        """Return the chain's input names, in calling order, mapped to the type hint their readers declare.
+
+        Examples:
+            >>> chain.inputs
+            {'image': Annotated[Tensor, 'image (batch, band, y, x)'], 'centroid': ...}
+        """
         return self._inputs
+
+    @property
+    def pixel_inputs(self) -> tuple[str, ...]:
+        """Return the names of the rasters that supply pixels to the model.
+
+        Examples:
+            >>> chain.pixel_inputs
+            ('image',)
+        """
+        return self._pixel_inputs
+
+    @property
+    def context_inputs(self) -> dict[str, ContextReader[NamedRasters]]:
+        """Map model input names to functions that derive context from a chip.
+
+        A module's type hints select which inputs to derive. For example,
+        `PrithviTL` uses the chip's centroid and each frame's year and day
+        of year alongside the image pixels.
+
+        Examples:
+            >>> tuple(chain.context_inputs)  # A chain with PrithviTL
+            ('centroid', 'year', 'day_of_year')
+        """
+        return self._context_inputs
 
     def forward(self, *args: object, **inputs: object) -> object:
         """Run each module on the named values it reads, recording the values it writes.
@@ -260,19 +350,19 @@ class ModelChain(
             TypeError: A chain input is missing.
         """
         values: dict[str, Any] = dict(inputs)
-        for parameter, value in zip(self._inputs, args):
-            values[parameter.name] = value
-        for parameter in self._inputs:
-            if parameter.name not in values:
-                raise TypeError(f"the chain needs its input {parameter.name!r}")
+        for input_name, value in zip(self._inputs, args):
+            values[input_name] = value
+        for input_name in self._inputs:
+            if input_name not in values:
+                raise TypeError(f"the chain needs its input {input_name!r}")
 
         result: Any = None
         for name, module in self.named_children():
             arguments = {}
-            for parameter, value_name in zip(
-                self._parameter_names[name], self._input_names[name]
+            for arg_name, value_name in zip(
+                self._forward_arg_names[name], self._input_names[name]
             ):
-                arguments[parameter] = values[value_name]
+                arguments[arg_name] = values[value_name]
 
             result = module(**arguments)
             returned = result if self._returns_tuple[name] else (result,)
@@ -284,19 +374,17 @@ class ModelChain(
     def __repr__(self) -> str:
         """Summarize the chain's inputs, data flow and PyTorch module tree."""
         inputs = []
-        for parameter in self._inputs:
-            inputs.append(f"{parameter.name}: {format_hint(parameter.annotation)}")
+        for input_name, hint in self._inputs.items():
+            inputs.append(f"{input_name}: {format_hint(hint)}")
         lines = [f"inputs: {', '.join(inputs)}", "", "data flow:"]
 
         for name, module in self.named_children():
             arguments = []
-            for parameter, value_name in zip(
-                self._parameter_names[name], self._input_names[name]
+            for arg_name, value_name in zip(
+                self._forward_arg_names[name], self._input_names[name]
             ):
                 arguments.append(
-                    parameter
-                    if parameter == value_name
-                    else f"{parameter}={value_name}"
+                    arg_name if arg_name == value_name else f"{arg_name}={value_name}"
                 )
             written = ", ".join(self._output_names[name])
             lines.append(
@@ -323,11 +411,11 @@ class ModelChain(
         lines = []
         writers = {}
         hints = {}
-        for parameter in self._inputs:
-            label = f"{parameter.name}: {format_hint(parameter.annotation)}"
-            lines.append(f'input_{parameter.name}(["{label}"])')
-            writers[parameter.name] = f"input_{parameter.name}"
-            hints[parameter.name] = parameter.annotation
+        for input_name, hint in self._inputs.items():
+            label = f"{input_name}: {format_hint(hint)}"
+            lines.append(f'input_{input_name}(["{label}"])')
+            writers[input_name] = f"input_{input_name}"
+            hints[input_name] = hint
 
         last_name = None
         for name, module in self.named_children():
@@ -336,8 +424,8 @@ class ModelChain(
                 label = f"{value_name}: {format_hint(hints[value_name])}"
                 lines.append(f'{writers[value_name]} -->|"{label}"| {name}')
 
-            returned = read_returns(type(module))
-            for value_name, hint in zip(self._output_names[name], returned.values()):
+            returned = read_return_hints(type(module))
+            for value_name, hint in zip(self._output_names[name], returned):
                 writers[value_name] = name
                 hints[value_name] = hint
             last_name = name
@@ -352,8 +440,8 @@ class ModelChain(
 
 
 def check_chain(
-    classes: Mapping[str, type[nn.Module]], inputs: Names, outputs: Names
-) -> tuple[inspect.Parameter, ...]:
+    classes: Mapping[str, type[nn.Module]], inputs: InputNames, outputs: OutputNames
+) -> dict[str, Any]:
     """Check that the modules connect by name and type hint, before any is built.
 
     A module reads each value from a chain input or from the one earlier
@@ -366,11 +454,11 @@ def check_chain(
         inputs: Module names mapped to the names their forward parameters
             read, or None for the parameter names.
         outputs: Module names mapped to the names their returned values are
-            written under, or None for their `returns`.
+            written under, one per value.
 
     Returns:
-        The chain's inputs, in the order they are first read, each with the
-        type hint its readers declare.
+        The chain's input names, in the order they are first read, mapped to
+        the type hint their readers declare.
 
     Raises:
         TypeError: The names do not fit a module's signature; a module reads
@@ -395,7 +483,9 @@ def check_chain(
         read, written = resolve_names(cls, inputs[name], outputs[name])
         for parameter, value_name in zip(read_forward_inputs(cls), read):
             if value_name in hints:
-                if hints[value_name] != parameter.annotation:
+                # An unannotated parameter or return (`Any`) connects to any value.
+                unannotated = Any in (hints[value_name], parameter.annotation)
+                if not unannotated and hints[value_name] != parameter.annotation:
                     raise TypeError(
                         f"{name!r} reads {value_name} as "
                         f"{format_hint(parameter.annotation)}; it holds "
@@ -422,7 +512,7 @@ def check_chain(
             chain_inputs[value_name] = parameter.annotation
             hints[value_name] = parameter.annotation
 
-        for value_name, hint in zip(written, read_returns(cls).values()):
+        for value_name, hint in zip(written, read_return_hints(cls)):
             if value_name in chain_inputs:
                 raise TypeError(
                     f"{name!r} writes {value_name}, which is a chain input; give "
@@ -431,18 +521,11 @@ def check_chain(
             hints[value_name] = hint
         is_first = False
 
-    parameters = []
-    for value_name, hint in chain_inputs.items():
-        parameters.append(
-            inspect.Parameter(
-                value_name, inspect.Parameter.KEYWORD_ONLY, annotation=hint
-            )
-        )
-    return tuple(parameters)
+    return chain_inputs
 
 
 def find_producers(
-    classes: Mapping[str, type[nn.Module]], inputs: Names, outputs: Names
+    classes: Mapping[str, type[nn.Module]], inputs: InputNames, outputs: OutputNames
 ) -> dict[str, tuple[str, ...]]:
     """Return, for each module, the earlier modules writing the values it reads.
 
@@ -472,20 +555,25 @@ def list_upstream(name: str, producers: Mapping[str, Sequence[str]]) -> list[lis
         One list of module names per distance, nearest first; each module
         appears once, at its nearest distance.
     """
-    distances = []
+    names_by_distance = []
     seen = {name}
     current = list(producers[name])
+
     while current:
-        distance = []
+        upstream_names = []
         for upstream_name in current:
             if upstream_name not in seen:
                 seen.add(upstream_name)
-                distance.append(upstream_name)
-        if not distance:
+                upstream_names.append(upstream_name)
+
+        if not upstream_names:
             break
-        distances.append(distance)
+
+        names_by_distance.append(upstream_names)
+
         following = []
-        for upstream_name in distance:
+        for upstream_name in upstream_names:
             following.extend(producers[upstream_name])
         current = following
-    return distances
+
+    return names_by_distance

@@ -1,216 +1,239 @@
-"""Supervised regression: score finite target values pixel by pixel."""
+"""Supervised regression on finite measurements, evaluated on the original grid."""
 
-from typing import Any, cast
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
-from torchmetrics import MetricCollection
 from lightning import LightningModule
 from lightning.pytorch.cli import LRSchedulerCallable, OptimizerCallable
 from lightning.pytorch.utilities.types import OptimizerLRScheduler
 from torch import nn
 
-from geosave.ml.torch import ModelChain
+from geosave.ml.torch.metrics.base import has_updates
 from geosave.ml.torch.metrics.regression import RegressionMetrics
-from geosave.ml.torch.optim.configure import configure_optimizers
+from geosave.ml.torch.model.chain.chain import ModelChain
+from geosave.ml.torch.optim.param_groups import group_parameters
 
-from .dataset import Sample
+if TYPE_CHECKING:
+    from .datamodule import RegressionDataModule
 
 
-class Module(LightningModule):
-    """Train and evaluate a pixelwise regression model chain on chip batches.
-
-    Every split scores pixels with known target values.
+@dataclass
+class EncoderDecoderConfig:
+    """Build a model chain with an encoder, decoder and regression head.
 
     Args:
-        model_chain: Ordered stage construction specifications. The last
-            stage names its predicted `variables`, one channel each.
-        criterion: Loss module, applied to known pixels.
-        optimizer: Optimizer class and arguments, built over the parameter groups.
-        param_groups: Optimizer options per chain stage, such as an
-            encoder's `lr`. None puts every parameter in one group.
-        lr_scheduler: Scheduler class and arguments. None disables scheduling.
-        lr_scheduler_config: Lightning's scheduler options, such as `interval`.
-        metrics: Names among ``mae``, ``rmse`` and ``r2``.
-
-    Examples:
-        # LightningCLI YAML:
-        model:
-          class_path: geosave.ml.torch.tasks.regression.supervised.Module
-          init_args:
-            model_chain:
-              encoder: {name: dinov3, init_args: {in_channels: 4}}
-              decoder: {name: dpt}
-              head: {name: regression, init_args: {variables: [biomass]}}
-            criterion: {class_path: torch.nn.MSELoss}
-            optimizer: {class_path: torch.optim.AdamW, init_args: {lr: 0.001}}
-            param_groups: null
-            lr_scheduler: null
-            lr_scheduler_config: null
-            metrics: [mae, rmse, r2]
+        encoder: Registered encoder name.
+        decoder: Registered decoder name.
+        pretrained: Load the encoder's upstream weights.
+        in_channels: Input band count.
+        input_size: Chip side in pixels, when the encoder takes it.
+        encoder_weights: Encoder weight identifier.
+        encoder_args: Additional encoder arguments.
+        decoder_args: Additional decoder arguments.
     """
 
-    model: ModelChain
-    variables: list[str]
+    encoder: str
+    decoder: str
+    pretrained: bool = False
+    in_channels: int | None = None
+    input_size: int | None = None
+    encoder_weights: str | None = None
+    encoder_args: dict[str, Any] = field(default_factory=dict)
+    decoder_args: dict[str, Any] = field(default_factory=dict)
+
+    def build(self, variables: list[str]) -> ModelChain:
+        """Build the model with one output channel per named variable."""
+        encoder_args = dict(self.encoder_args)
+        if self.encoder_weights is not None:
+            encoder_args["weights"] = self.encoder_weights
+        if self.pretrained:
+            encoder_args["pretrained"] = True
+        if self.in_channels is not None:
+            encoder_args["in_channels"] = self.in_channels
+
+        config = {
+            "encoder": {"name": self.encoder, "init_args": encoder_args},
+            "decoder": {"name": self.decoder, "init_args": dict(self.decoder_args)},
+            "head": {"name": "regression", "init_args": {"variables": variables}},
+        }
+        return ModelChain.from_config(config, input_size=self.input_size)
+
+
+class RegressionModule(LightningModule):
+    """Train on continuous target values and evaluate merged source estimates.
+
+    The model returns a floating tensor shaped `(batch, variable, y, x)`.
+    The loss and metrics pool all finite target entries. A pixel may have a
+    measurement for one variable and a missing value for another.
+
+    Args:
+        model: Encoder and decoder settings or a built model chain.
+        variables: Target names in model output order, matching the DataModule.
+        criterion: Loss class applied to the finite measurements and their estimates.
+        optimizer: Optimizer class and arguments.
+        param_groups: Per-parameter optimizer settings selected by glob.
+        lr_scheduler: Optional learning rate scheduler class and arguments.
+        metrics: Names among `mae`, `rmse` and `r2`. None selects all three.
+
+    Examples:
+        >>> config = EncoderDecoderConfig("small_cnn", "unet", in_channels=4, input_size=32)
+        >>> module = RegressionModule(config, variables=["height"])
+        >>> trainer.fit(module, datamodule=data)
+    """
 
     def __init__(
         self,
+        model: EncoderDecoderConfig | ModelChain,
+        variables: list[str],
         *,
-        model_chain: dict[str, dict[str, Any]],
-        criterion: nn.Module,
-        optimizer: OptimizerCallable,
-        param_groups: dict[str, dict[str, Any]] | None,
-        lr_scheduler: LRSchedulerCallable | None,
-        lr_scheduler_config: dict[str, Any] | None,
-        metrics: list[str],
+        criterion: Callable[..., nn.Module] = nn.MSELoss,
+        optimizer: OptimizerCallable = torch.optim.AdamW,
+        param_groups: list[dict[str, Any]] | None = None,
+        lr_scheduler: LRSchedulerCallable | None = None,
+        metrics: list[str] | None = None,
     ) -> None:
         super().__init__()
-
         self.save_hyperparameters()
-        self.model_chain = model_chain
 
+        if isinstance(model, EncoderDecoderConfig):
+            model = model.build(variables)
+
+        self.model = model
+        self.variables = variables
+        self.criterion = criterion()
         self.optimizer = optimizer
         self.param_groups = param_groups
         self.lr_scheduler = lr_scheduler
-        self.lr_scheduler_config = lr_scheduler_config
-        self.metrics_config = metrics
-        self.criterion = criterion
 
-    def configure_model(self) -> None:
-        """Construct the model, then the metrics."""
-        if hasattr(self, "model"):
-            return
+        task_metrics = RegressionMetrics(metrics)
+        self.train_metrics = task_metrics.clone(prefix="train_")
+        self.val_metrics = task_metrics.clone(prefix="val_")
+        self.test_metrics = task_metrics.clone(prefix="test_")
 
-        self.model = ModelChain.from_config(self.model_chain)
-        last = list(self.model_chain)[-1]
-        # The head states it; nn.Module types its attributes as Tensor | Module.
-        self.variables = cast(list[str], self.model.get_submodule(last).variables)
+    def forward(self, **inputs: torch.Tensor) -> torch.Tensor:
+        """Return one estimate per variable and pixel on the input chip grid."""
+        estimates = self.model(**inputs)
+        if not isinstance(estimates, torch.Tensor) or not estimates.is_floating_point():
+            raise TypeError("regression requires one floating tensor of estimates")
 
-        # Lightning runs setup before configure_model, so metrics are built here.
-        metrics = RegressionMetrics(self.metrics_config)
-        self.train_metrics = metrics.clone(prefix="train_")
-        self.val_metrics = metrics.clone(prefix="val_")
-        self.test_metrics = metrics.clone(prefix="test_")
+        pixels = inputs[self.model.pixel_inputs[0]]
+        expected = (pixels.shape[0], len(self.variables), *pixels.shape[-2:])
+        if estimates.shape != expected:
+            raise ValueError(
+                f"expected estimates shaped {expected}, got {tuple(estimates.shape)}"
+            )
+        return estimates
 
-    def configure_optimizers(self) -> OptimizerLRScheduler:
-        """Build optimization for the configured chain's trainable parameters.
+    def training_step(self, batch, batch_idx):
+        pixels, context, target, _ = batch
 
-        Returns:
-            The optimizer alone when scheduling is disabled, otherwise a
-            Lightning dictionary with `optimizer` and `lr_scheduler` entries.
-        """
-        return configure_optimizers(
-            self.model,
-            self.optimizer,
-            self.param_groups,
-            self.lr_scheduler,
-            self.lr_scheduler_config,
-        )
+        estimates = self(**pixels, **context)
+        known = target.isfinite()
+        paired_estimates = estimates[known]
+        measurements = target[known]
+        loss = self.criterion(paired_estimates, measurements)
 
-    def forward(self, **model_inputs: Any) -> torch.Tensor:
-        """Return ``(B, variable, y, x)`` values for prepared model inputs.
+        self.train_metrics.update(paired_estimates, measurements)
+        self.log("train_loss", loss, prog_bar=True)
 
-        Args:
-            **model_inputs: Named, batched tensors and context required by the
-                configured chain. Pixel preparation is the caller's job.
-
-        Returns:
-            `(batch, variable, y, x)` predictions in the head's variable order.
-        """
-        return self.model(**model_inputs)
-
-    def training_step(self, batch: Sample, batch_idx: int) -> torch.Tensor:
-        """Score known target values and log regression training metrics.
-
-        Args:
-            batch: Prepared `Sample` with named inputs, floating targets
-                `(batch, variable, y, x)`. Non-finite targets are excluded.
-            batch_idx: Lightning's batch position; unused by this task.
-
-        Returns:
-            Criterion loss on the finite target entries, used by Lightning
-            for backpropagation.
-        """
-        batch_size = len(batch["target"])
-        predictions, target = self._evaluate(batch)
-        loss = self._loss(predictions, target)
-
-        self.log(
-            "train_loss",
-            loss,
-            on_step=True,
-            on_epoch=True,
-            prog_bar=True,
-            batch_size=batch_size,
-        )
-        if target.numel():
-            self.train_metrics.update(predictions.detach(), target)
-        self._log_metrics(
-            self.train_metrics,
-            target.new_tensor(target.numel(), dtype=torch.long),
-            batch_size=batch_size,
-        )
         return loss
 
-    def validation_step(self, batch: Sample, batch_idx: int) -> None:
-        """Log validation loss and metrics over finite target values.
+    def on_train_epoch_end(self):
+        self.log_dict(self.train_metrics.compute())
+        self.train_metrics.reset()
 
-        Args:
-            batch: Prepared `Sample` with named inputs, floating targets
-                `(batch, variable, y, x)`.
-            batch_idx: Lightning's batch position; unused by this task.
-        """
-        predictions, target = self._evaluate(batch)
-        self.log(
-            "val_loss",
-            self._loss(predictions, target),
-            on_step=False,
-            on_epoch=True,
-            prog_bar=True,
-            batch_size=len(batch["target"]),
-        )
-        if target.numel():
-            self.val_metrics.update(predictions, target)
-        self._log_metrics(
-            self.val_metrics,
-            target.new_tensor(target.numel(), dtype=torch.long),
-            batch_size=len(batch["target"]),
+    def on_validation_epoch_start(self):
+        if self.trainer.world_size > 1:
+            raise ValueError("Whole-source validation requires one process.")
+
+        self.val_metrics.reset()
+        data = cast("RegressionDataModule", getattr(self.trainer, "datamodule"))
+        self.val_dataset = data.val_dataset
+        self.val_merger = data.predictor.create_merger(
+            self.val_dataset.chipper, store=None
         )
 
-    def test_step(self, batch: Sample, batch_idx: int) -> None:
-        """Log test metrics over finite target values.
+    def validation_step(self, batch, batch_idx):
+        pixels, context, _, indices = batch
+        batch_estimates = self(**pixels, **context).float().cpu().numpy()
 
-        Args:
-            batch: Prepared `Sample` with named inputs, floating targets
-                `(batch, variable, y, x)`.
-            batch_idx: Lightning's batch position; unused by this task.
-        """
-        predictions, target = self._evaluate(batch)
-        if target.numel():
-            self.test_metrics.update(predictions, target)
-        self._log_metrics(
-            self.test_metrics,
-            target.new_tensor(target.numel(), dtype=torch.long),
-            batch_size=len(batch["target"]),
+        for index, chip_estimates in zip(
+            indices.tolist(), batch_estimates, strict=True
+        ):
+            source_index = self.val_merger.add(index, chip_estimates)
+            if source_index is None:
+                continue
+
+            source_estimates = torch.from_numpy(self.val_merger.merge(source_index))
+            target = self.val_dataset.read_target(source_index)
+            known = target.isfinite()
+            if not known.any():
+                continue
+
+            estimates = source_estimates[known].to(self.device)
+            measurements = target[known].to(self.device)
+            self.val_metrics.update(estimates, measurements)
+
+            if not self.trainer.sanity_checking:
+                loss = self.criterion(estimates, measurements)
+                self.log("val_loss", loss, batch_size=1)
+
+    def on_validation_epoch_end(self):
+        if not self.trainer.sanity_checking:
+            self.val_merger.check_complete()
+            if not has_updates(self.val_metrics):
+                raise ValueError("validation has no finite target values")
+            self.log_dict(self.val_metrics.compute())
+
+        del self.val_merger, self.val_dataset
+
+    def on_test_epoch_start(self):
+        if self.trainer.world_size > 1:
+            raise ValueError("Whole-source testing requires one process.")
+
+        self.test_metrics.reset()
+        data = cast("RegressionDataModule", getattr(self.trainer, "datamodule"))
+        self.test_dataset = data.test_dataset
+        self.test_merger = data.predictor.create_merger(
+            self.test_dataset.chipper, store=None
         )
 
-    def _evaluate(self, batch: Sample) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return predicted and true values at known target entries."""
-        predictions = self(**batch["inputs"])
-        target = batch["target"]
-        scored = torch.isfinite(target)
-        return predictions[scored], target[scored]
+    def test_step(self, batch, batch_idx):
+        pixels, context, _, indices = batch
+        batch_estimates = self(**pixels, **context).float().cpu().numpy()
 
-    def _loss(self, predictions: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-        """Score selected target entries; an empty selection gives zero gradient."""
-        if not target.numel():
-            return predictions.sum() * 0
-        return self.criterion(predictions, target)
+        for index, chip_estimates in zip(
+            indices.tolist(), batch_estimates, strict=True
+        ):
+            source_index = self.test_merger.add(index, chip_estimates)
+            if source_index is None:
+                continue
 
-    def _log_metrics(
-        self, metrics: MetricCollection, count: torch.Tensor, *, batch_size: int
-    ) -> None:
-        """Log on every rank when any rank has target entries to score."""
-        if self._trainer is not None:
-            count = self.trainer.strategy.reduce(count, reduce_op="sum")
-        if count:
-            self.log_dict(metrics, on_step=False, on_epoch=True, batch_size=batch_size)
+            source_estimates = torch.from_numpy(self.test_merger.merge(source_index))
+            target = self.test_dataset.read_target(source_index)
+            known = target.isfinite()
+            if not known.any():
+                continue
+
+            estimates = source_estimates[known].to(self.device)
+            measurements = target[known].to(self.device)
+            self.test_metrics.update(estimates, measurements)
+
+    def on_test_epoch_end(self):
+        self.test_merger.check_complete()
+        if not has_updates(self.test_metrics):
+            raise ValueError("test split has no finite target values")
+
+        self.log_dict(self.test_metrics.compute())
+        del self.test_merger, self.test_dataset
+
+    def configure_optimizers(self) -> OptimizerLRScheduler:
+        params = group_parameters(self.model, self.param_groups)
+        optimizer = self.optimizer(params)
+
+        if self.lr_scheduler is None:
+            return optimizer
+
+        return {"optimizer": optimizer, "lr_scheduler": self.lr_scheduler(optimizer)}

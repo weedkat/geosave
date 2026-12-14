@@ -1,6 +1,6 @@
 [project]
 site_name = "GeoSave"
-site_description = "Find imagery, explore maps, prepare datasets, and train geospatial models in familiar Python."
+site_description = "Train and release geospatial models, predict over a region, publish STAC data and share interactive maps."
 site_author = "Fatah Muria"
 docs_dir = "docs"
 site_dir = "site"
@@ -13,20 +13,28 @@ nav = [
     { "Home" = "index.md" },
     { "Get started" = [
         { "Installation" = "get-started/install.md" },
-        { "Quickstart" = "get-started/quickstart.md" },
+        { "First map" = "get-started/quickstart.md" },
     ] },
     { "Guides" = [
         "guides/index.md",
-        { "Find imagery" = "guides/find-imagery.md" },
-        { "Read and write" = "guides/read-write.md" },
-        { "Explore" = "guides/explore.md" },
-        { "Prepare imagery" = "guides/prepare-imagery.md" },
-        { "Catalogs" = "guides/catalogs.md" },
-        { "Training data" = "guides/training-data.md" },
-        { "Models" = "guides/models.md" },
-        { "Train" = "guides/train.md" },
-        { "Pipeline" = "guides/pipeline.md" },
-        { "Release" = "guides/release.md" },
+        { "Geospatial data" = [
+            { "Read and write" = "guides/read-write.md" },
+            { "Find imagery" = "guides/find-imagery.md" },
+            { "Prepare imagery" = "guides/prepare-imagery.md" },
+        ] },
+        { "Use a trained pipeline" = "guides/pipeline.md" },
+        { "Train and develop" = [
+            { "Train" = "guides/train.md" },
+            { "Training data" = "guides/training-data.md" },
+            { "Preprocess model inputs" = "guides/preprocessing.md" },
+            { "Models" = "guides/models.md" },
+            { "Develop a model or method" = "guides/develop.md" },
+            { "Release a pipeline" = "guides/release.md" },
+        ] },
+        { "Publish and share" = [
+            { "Publish data as STAC" = "guides/catalogs.md" },
+            { "Explore and serve maps" = "guides/explore.md" },
+        ] },
     ] },
     { "Concepts" = [
         { "Data model" = "concepts/data-model.md" },
@@ -40,6 +48,7 @@ nav = [
         { "Accessors" = "reference/accessors.md" },
         { "gs.io" = "reference/io.md" },
         { "gs.stac" = "reference/stac.md" },
+        { "gs.products" = "reference/products.md" },
         { "gs.features" = "reference/features.md" },
         { "gs.attrs" = "reference/attrs.md" },
         { "geosave.errors" = "reference/errors.md" },
@@ -51,7 +60,10 @@ nav = [
         { "CLI" = "reference/cli.md" },
     ] },
     { "Examples" = "examples.md" },
-    { "Contributing" = "contributing.md" },
+    { "Contributing" = [
+        { "Code walkthrough" = "walkthrough.md" },
+        { "Development and checks" = "contributing.md" },
+    ] },
 ]
 
 [project.theme]

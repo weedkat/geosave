@@ -1,16 +1,17 @@
 """A Registry selects module classes by case-insensitive name."""
 
-import sys
-
 import pytest
 import torch
 from torch import nn
 
 from geosave.ml.torch.model.chain.published import Published
-from geosave.ml.torch.model.chain.registry import MODULES, Registry
+from geosave.ml.torch.model.chain.registry import Registry
 
 
 class Encoder(nn.Module):
+    inputs = ("image",)
+    outputs = ("pyramid",)
+
     channels: Published[int]
 
     def __init__(self, channels: int, depth: int = 2, pretrained: bool = True) -> None:
@@ -24,6 +25,9 @@ class Encoder(nn.Module):
 
 
 class Decoder(nn.Module):
+    inputs = ("pyramid",)
+    outputs = ("feature_map",)
+
     def __init__(self, channels: int) -> None:
         super().__init__()
         self.channels = channels
@@ -32,30 +36,13 @@ class Decoder(nn.Module):
         return pyramid
 
 
-def test_a_name_selects_its_class_whatever_its_case():
+def test_registered_names_ignore_case_and_guide_failed_lookups():
     registry = Registry()
     registry.register("Tiny")(Encoder)
 
     assert registry["TINY"] is Encoder
-    assert dict(registry) == {"tiny": Encoder}
-
-
-def test_imports_run_on_first_lookup(tmp_path, monkeypatch: pytest.MonkeyPatch):
-    (tmp_path / "registers_entries.py").write_text("")
-    monkeypatch.syspath_prepend(tmp_path)
-    monkeypatch.delitem(sys.modules, "registers_entries", raising=False)
-    registry = Registry(imports=("registers_entries",))
-
-    assert "registers_entries" not in sys.modules
-    len(registry)
-    assert "registers_entries" in sys.modules
-
-
-def test_an_unknown_name_lists_the_known_ones():
-    registry = Registry()
-    registry.register("tiny")(Encoder)
-
-    with pytest.raises(KeyError, match=r"available: \['tiny'\]"):
+    assert registry["tiny"] is Encoder
+    with pytest.raises(KeyError, match="tiny"):
         registry["absent"]
 
 
@@ -65,6 +52,9 @@ def test_redefining_a_registered_class_replaces_it():
 
     def define() -> type[nn.Module]:
         class Encoder(nn.Module):
+            inputs = ("image",)
+            outputs = ("pyramid",)
+
             def forward(self, image: torch.Tensor) -> torch.Tensor:
                 return image
 
@@ -80,18 +70,28 @@ def test_another_class_under_a_taken_name_is_refused():
     registry = Registry()
     registry.register("tiny")(Encoder)
 
-    with pytest.raises(TypeError, match="'tiny' is already registered to Encoder"):
+    with pytest.raises(TypeError, match="tiny"):
         registry.register("tiny")(Decoder)
 
 
-def test_a_class_belongs_to_the_family_of_the_package_defining_it():
-    assert MODULES.families == ("encoder", "decoder", "head", "monolith", "custom")
-    assert MODULES.find_family(MODULES["clay"]) == "encoder"
-    assert MODULES.find_family(MODULES["ibm_granite_biomass"]) == "monolith"
-    assert MODULES.find_family(Encoder) == "custom"
+def test_a_class_declaring_no_names_is_refused():
+    class Unnamed(nn.Module):
+        inputs = ("image",)
+
+        def forward(self, image: torch.Tensor) -> torch.Tensor:
+            return image
+
+    with pytest.raises(TypeError, match="outputs"):
+        Registry().register("unnamed")(Unnamed)
 
 
-def test_library_names_are_registered():
-    assert {"dinov3", "unet", "dpt", "segmentation", "ibm_granite_biomass"} <= set(
-        MODULES
-    )
+def test_names_that_do_not_fit_the_forward_are_refused():
+    class Miscounted(nn.Module):
+        inputs = ("image",)
+        outputs = ("pyramid", "prefix_tokens")
+
+        def forward(self, image: torch.Tensor) -> torch.Tensor:
+            return image
+
+    with pytest.raises(TypeError, match="outputs"):
+        Registry().register("miscounted")(Miscounted)

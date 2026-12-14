@@ -1,5 +1,9 @@
 """How the explorer page looks: Material theme, stylesheets and component styles."""
 
+# One family and three sizes: 13 px for values, 12 px for labels and
+# headings, 11 px for secondary text.
+FONT_FAMILY = "Inter, 'Segoe UI', Roboto, system-ui, sans-serif"
+
 # Panel's classic HTML pane otherwise prefers the notebook editor's colors over
 # the enclosing Material UI Page. These are Panel's supported design overrides.
 MATERIAL_STYLESHEET = """
@@ -10,14 +14,27 @@ MATERIAL_STYLESHEET = """
   --design-surface-text-color: var(--mui-palette-text-primary);
   --design-primary-color: var(--mui-palette-primary-main);
   --design-primary-text-color: var(--mui-palette-primary-contrastText);
+  font-family: FONT_FAMILY;
+  font-size: 12px;
+  line-height: 1.5;
 }
-"""
+""".replace("FONT_FAMILY", FONT_FAMILY)
 
 EXPLORER_THEME = {
     "typography": {
-        "fontFamily": "Inter, system-ui, sans-serif",
-        "fontSize": 12,
-        "button": {"textTransform": "none"},
+        "fontFamily": FONT_FAMILY,
+        "fontSize": 13,
+        "body1": {"fontSize": 13},
+        "body2": {"fontSize": 12},
+        "caption": {"fontSize": 11},
+        "subtitle2": {"fontSize": 12, "fontWeight": 600},
+        "overline": {
+            "fontSize": 11,
+            "fontWeight": 600,
+            "letterSpacing": "0.06em",
+            "lineHeight": 2,
+        },
+        "button": {"fontSize": 12, "fontWeight": 500, "textTransform": "none"},
     },
     "shape": {"borderRadius": 5},
     "components": {
@@ -38,12 +55,7 @@ EXPLORER_THEME = {
                 "thumb": {"width": 12, "height": 12},
             }
         },
-        "MuiCardHeader": {
-            "styleOverrides": {
-                "root": {"padding": "8px 12px"},
-                "title": {"fontSize": 13, "fontWeight": 600},
-            }
-        },
+        "MuiCardHeader": {"styleOverrides": {"root": {"padding": "8px 12px"}}},
         "MuiCardContent": {
             "styleOverrides": {
                 "root": {"padding": 12, "&:last-child": {"paddingBottom": 12}}
@@ -72,11 +84,10 @@ MENU_STYLE = {
         "display": "-webkit-box",
         "WebkitLineClamp": 2,
         "WebkitBoxOrient": "vertical",
-        "fontSize": 12,
-        "fontWeight": 550,
-        "lineHeight": 1.4,
+        "typography": "body2",
+        "fontWeight": 600,
     },
-    ".MuiListItemText-secondary": {"fontSize": 11},
+    ".MuiListItemText-secondary": {"typography": "caption"},
     ".MuiListItemIcon-root": {"minWidth": 26},
     ".MuiListItemButton-root": {"padding": "4px 8px"},
     ".MuiIconButton-root": {"color": "text.secondary", "padding": "4px"},

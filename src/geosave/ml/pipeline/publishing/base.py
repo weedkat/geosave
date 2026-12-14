@@ -1,27 +1,29 @@
-"""Contract for writing a prediction in one product format."""
+"""Contract for writing a prediction in one product format and cataloguing it."""
 
 from abc import ABC, abstractmethod
 
-from upath import UPath
+from geosave.ml.pipeline.typing import PipelineData
+from geosave.typing import URLPath
 
-from geosave.geodata.io.storage import Location
 
+class Publisher(ABC):
+    """Write the prediction in one product format, catalogued as STAC Items.
 
-class Publisher[Prediction](ABC):
-    """A writer of a prediction in one product format.
-
-    `Prediction` is the representation it writes and must be the one the
-    pipeline's predictor makes: `PredictedRaster` or `PredictedGeometries`.
+    ```text
+    in    prediction Dataset or GeoDataFrame and a destination folder or URL prefix
+    out   metadata["catalog"]: the written Items, one row each, read through `.stac`
+    ```
     """
 
     @abstractmethod
-    def __call__(self, prediction: Prediction, destination: Location) -> list[UPath]:
-        """Write a prediction under a destination.
+    def __call__(self, data: PipelineData, *, destination: URLPath) -> PipelineData:
+        """Write the prediction under `destination`.
 
         Args:
-            prediction: The predictor's prediction.
+            data: The prediction and its run metadata.
             destination: Folder or URL prefix the files are written under.
 
         Returns:
-            The written files.
+            The data with `metadata["catalog"]`: the written Items, one row
+            per Item, read through `.stac`.
         """

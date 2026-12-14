@@ -1,15 +1,9 @@
-"""Coordinate validation and projected CRS selection."""
-
-from odc.geo import SomeCRS
-from odc.geo.crs import CRS as OdcCRS
-from odc.geo.geom import BoundingBox, Geometry
+"""WGS84 coordinate and bounding box validation."""
 
 MIN_LATITUDE = -90.0
 MAX_LATITUDE = 90.0
 MIN_LONGITUDE = -180.0
 MAX_LONGITUDE = 180.0
-UPS_NORTH_EPSG = 5041
-UPS_SOUTH_EPSG = 5042
 
 
 def validate_wgs84_bbox(bbox: tuple[float, float, float, float] | None) -> None:
@@ -61,43 +55,3 @@ def validate_wgs84_coordinate(
         )
     span = MAX_LONGITUDE - MIN_LONGITUDE
     return latitude, ((longitude - MIN_LONGITUDE) % span) + MIN_LONGITUDE
-
-
-def select_grid_crs(
-    footprint: Geometry | BoundingBox,
-    to_crs: SomeCRS | None = None,
-) -> OdcCRS:
-    """Select the CRS a footprint's pixel grid is built in.
-
-    Judging the whole footprint rather than a point keeps an extent that
-    straddles the 84-degree UTM limit in the UTM zone covering most of it.
-
-    Args:
-        footprint: Geometry or bounding box carrying its own CRS.
-        to_crs: Explicit target. None keeps a projected footprint CRS, and
-            sends a geographic one to its local UTM zone, or to UPS at a pole.
-
-    Returns:
-        CRS to build the geobox in.
-
-    Raises:
-        ValueError: The footprint carries no CRS.
-
-    Examples:
-        >>> select_grid_crs(plots.gs.footprint)
-        CRS('EPSG:32749')
-    """
-    if to_crs is not None:
-        return OdcCRS(to_crs)
-    if footprint.crs is None:
-        raise ValueError("footprint carries no CRS, so its bounds place no grid")
-    if not footprint.crs.geographic:
-        return footprint.crs
-
-    bounds = footprint if isinstance(footprint, BoundingBox) else footprint.boundingbox
-    try:
-        return OdcCRS.utm(bounds)
-    except ValueError:
-        latitude = (bounds.bottom + bounds.top) / 2
-        pole = UPS_NORTH_EPSG if latitude >= 0 else UPS_SOUTH_EPSG
-        return OdcCRS(f"EPSG:{pole}")

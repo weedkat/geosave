@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING, cast
 
 import geopandas as gpd
@@ -13,6 +14,8 @@ if TYPE_CHECKING:
 ITEM_COLUMNS = ("id", "links", "assets", "stac_extensions")
 # Key of the Collections, in `rows.attrs` and in the Parquet file metadata.
 FOOTER_KEY = "stac-geoparquet"
+# Both a URI with its own scheme and a rooted file path stand on their own.
+ABSOLUTE_HREF = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*:|/)")
 
 
 def read_assets(rows: gpd.GeoDataFrame) -> pa.StructArray | None:

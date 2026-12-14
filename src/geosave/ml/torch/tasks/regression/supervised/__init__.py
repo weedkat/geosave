@@ -1,7 +1,13 @@
-"""Supervised pixelwise regression: physical values per pixel, such as biomass."""
+"""Supervised regression on named, continuous raster measurements."""
 
-from .datamodule import DataModule
-from .dataset import InputSample, Sample, SampleDataset
-from .module import Module
+from .datamodule import RegressionDataModule
+from .dataset import RegressionDataset, open_target
+from .module import EncoderDecoderConfig, RegressionModule
 
-__all__ = ["DataModule", "InputSample", "Module", "Sample", "SampleDataset"]
+__all__ = [
+    "EncoderDecoderConfig",
+    "RegressionDataModule",
+    "RegressionDataset",
+    "RegressionModule",
+    "open_target",
+]

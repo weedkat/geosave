@@ -1,121 +1,187 @@
-"""Batch classification samples and augment their pixels while training."""
+"""Read labelled images and release the classifier with its input preparation."""
 
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from lightning import LightningDataModule
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader
 
-from geosave.ml.torch.transforms.augmenter import DataKey, ImageAugmenter
+import geosave as gs
+from geosave.geodata.raster.sampling.typing import Sampling
+from geosave.geodata.utils.storage import create_upath
+from geosave.ml.pipeline.ingestion.ingestor import Ingestor
+from geosave.ml.pipeline.pipeline import Pipeline
+from geosave.ml.pipeline.prediction.torch.classification import ClassificationPredictor
+from geosave.ml.pipeline.preprocessing.preprocessor import Preprocessor
+from geosave.ml.pipeline.preprocessing.steps.base import Step
+from geosave.ml.pipeline.publishing.base import Publisher
+from geosave.ml.torch.model.chain.chain import ModelChain
+from geosave.ml.torch.transforms.augmenter import ImageAugmenter
 
-from .dataset import Sample, SampleDataset
+from .dataset import ClassificationDataset
+
+if TYPE_CHECKING:
+    from .module import ClassificationModule
 
 
-class DataModule(LightningDataModule):
-    """Feed supervised classification from datasets returning a `Sample`.
+class ClassificationDataModule(LightningDataModule):
+    """Pair whole images with integer class IDs and build the released pipeline.
 
-    The Dataset supplies prepared inputs. The DataModule augments training
-    batches on the device.
+    Each row holds one temporal sample. Prepare images at the intended model
+    size before batching. Spatial augmentation applies to training imagery
+    only. The class ID describes the full sample.
 
     Args:
-        train: Training dataset.
-        val: Validation dataset.
-        test: Test dataset. None leaves the test split unavailable.
-        layers: Names of the pixel tensors in `sample["inputs"]` that share
-            training augmentations, such as `["image"]`.
-        augmentations: Kornia augmentations by ``name`` and ``init_args``, run
-            on the pixel inputs while training.
-        batch_size: Samples per batch.
-        num_workers: DataLoader worker processes.
-
-    Examples:
-        # LightningCLI YAML:
-        data:
-          class_path: geosave.ml.torch.tasks.classification.supervised.DataModule
-          init_args:
-            train: {class_path: my_project.LandCover, init_args: {split: train}}
-            val: {class_path: my_project.LandCover, init_args: {split: val}}
+        table: CSV or Parquet table. Image paths are relative to the table.
+        raster_columns: Names of the input raster columns.
+        target_column: Column containing an integer class ID for each row.
+        split_column: Column containing train, val or test.
+        class_map: Consecutive IDs from zero mapped to class names.
+        preprocessing_steps: Input preparation shared with the release.
+        sampling: Temporal sampling of each row and released input.
+        batch_size: Whole samples per batch.
+        num_workers: DataLoader worker count. Zero loads in the main process.
+        augmentations: Training augmentations shared across image inputs.
+        ingestor: Fetches missing rasters by name during regional prediction.
+        publisher: Optional writer for whole-sample classification results.
     """
 
     def __init__(
         self,
+        table: str,
         *,
-        train: SampleDataset,
-        val: SampleDataset,
-        test: SampleDataset | None,
-        layers: list[str],
-        augmentations: list[dict[str, Any]],
+        raster_columns: list[str],
+        target_column: str = "target",
+        split_column: str = "split",
+        class_map: dict[int, str],
+        preprocessing_steps: list[Step] | None = None,
+        sampling: Sampling | None = None,
         batch_size: int,
-        num_workers: int,
+        num_workers: int = 0,
+        augmentations: list[dict[str, Any]] | None = None,
+        ingestor: Ingestor | None = None,
+        publisher: Publisher | None = None,
     ) -> None:
         super().__init__()
-        self.layers = layers
-        self.train_dataset = train
-        self.val_dataset = val
-        self.test_dataset = test
+        self.save_hyperparameters()
+
+        self.table = table
+        self.raster_columns = raster_columns
+        self.target_column = target_column
+        self.split_column = split_column
         self.batch_size = batch_size
         self.num_workers = num_workers
-        self.augmenter = ImageAugmenter(augmentations)
+        self.augmenter = ImageAugmenter(augmentations) if augmentations else None
 
-    def _loader(self, dataset: SampleDataset, *, shuffle: bool) -> DataLoader[Sample]:
-        # A forked worker inherits open rasters and reader threads it cannot use.
+        self.ingestor = ingestor
+        self.preprocessor = Preprocessor(preprocessing_steps or [])
+        self.predictor = ClassificationPredictor(class_map, sampling)
+        self.publisher = publisher
+
+    def create_pipeline(self, model: ModelChain) -> Pipeline:
+        """Build a classifier release without opening any training files."""
+        return Pipeline(
+            model,
+            self.predictor,
+            preprocessor=self.preprocessor,
+            ingestor=self.ingestor,
+            publisher=self.publisher,
+        )
+
+    def setup(self, stage: str) -> None:
+        """Open train and val for fit, or the requested evaluation split."""
+        module = cast("ClassificationModule", getattr(self.trainer, "lightning_module"))
+        if module.num_classes != len(self.predictor.class_map):
+            raise ValueError(
+                f"module num_classes={module.num_classes} differs from "
+                f"the {len(self.predictor.class_map)} classes in class_map"
+            )
+
+        rows = gs.open_table(self.table)
+        splits = rows[self.split_column]
+        unknown = set(splits) - {"train", "val", "test"}
+        if unknown:
+            raise ValueError(f"unknown splits {sorted(unknown)} in {self.table!r}")
+
+        folder = create_upath(self.table).parent
+        for column in self.raster_columns:
+            rows[column] = [str(folder / path) for path in rows[column]]
+
+        model = module.model
+        if stage == "fit":
+            train = rows.loc[splits == "train"]
+            if train.empty:
+                raise ValueError(f"no rows for split 'train' in {self.table!r}")
+
+            self.train_dataset = ClassificationDataset(
+                train[self.raster_columns].to_dict("records"),
+                train[self.target_column].tolist(),
+                preprocessor=self.preprocessor,
+                predictor=self.predictor,
+                pixel_inputs=model.pixel_inputs,
+                context_inputs=model.context_inputs,
+                ingestor=self.ingestor,
+            )
+
+        if stage in ("fit", "validate"):
+            val = rows.loc[splits == "val"]
+            if stage == "validate" and val.empty:
+                raise ValueError(f"no rows for split 'val' in {self.table!r}")
+
+            self.val_dataset = ClassificationDataset(
+                val[self.raster_columns].to_dict("records"),
+                val[self.target_column].tolist(),
+                preprocessor=self.preprocessor,
+                predictor=self.predictor,
+                pixel_inputs=model.pixel_inputs,
+                context_inputs=model.context_inputs,
+                ingestor=self.ingestor,
+            )
+
+        if stage == "test":
+            test = rows.loc[splits == "test"]
+            if test.empty:
+                raise ValueError(f"no rows for split 'test' in {self.table!r}")
+
+            self.test_dataset = ClassificationDataset(
+                test[self.raster_columns].to_dict("records"),
+                test[self.target_column].tolist(),
+                preprocessor=self.preprocessor,
+                predictor=self.predictor,
+                pixel_inputs=model.pixel_inputs,
+                context_inputs=model.context_inputs,
+                ingestor=self.ingestor,
+            )
+
+    def train_dataloader(self) -> DataLoader:
         return DataLoader(
-            cast(Dataset[Sample], dataset),
+            self.train_dataset,
             batch_size=self.batch_size,
-            shuffle=shuffle,
+            shuffle=True,
             num_workers=self.num_workers,
             multiprocessing_context="forkserver" if self.num_workers else None,
             persistent_workers=bool(self.num_workers),
         )
 
-    def train_dataloader(self) -> Any:
-        """Return shuffled training batches.
+    def val_dataloader(self) -> DataLoader:
+        return DataLoader(
+            self.val_dataset,
+            batch_size=self.batch_size,
+            num_workers=self.num_workers,
+            multiprocessing_context="forkserver" if self.num_workers else None,
+        )
 
-        Returns:
-            DataLoader collating `Sample` dictionaries with a leading batch
-            axis; class targets become `(batch,)`.
-        """
-        return self._loader(self.train_dataset, shuffle=True)
+    def test_dataloader(self) -> DataLoader:
+        return DataLoader(
+            self.test_dataset,
+            batch_size=self.batch_size,
+            num_workers=self.num_workers,
+            multiprocessing_context="forkserver" if self.num_workers else None,
+        )
 
-    def val_dataloader(self) -> DataLoader[Sample]:
-        """Return validation batches in chip order.
+    def on_after_batch_transfer(self, batch, dataloader_idx):
+        if self.augmenter is None or self.trainer is None or not self.trainer.training:
+            return batch
 
-        Returns:
-            DataLoader collating `Sample` dictionaries without shuffling.
-        """
-        return self._loader(self.val_dataset, shuffle=False)
-
-    def test_dataloader(self) -> DataLoader[Sample]:
-        """Return test batches in chip order.
-
-        Returns:
-            DataLoader collating test `Sample` dictionaries without shuffling.
-
-        Raises:
-            ValueError: No test dataset was given.
-        """
-        if self.test_dataset is None:
-            raise ValueError("no test dataset; pass test= to the datamodule")
-        return self._loader(self.test_dataset, shuffle=False)
-
-    def on_after_batch_transfer(self, batch: Sample, dataloader_idx: int) -> Sample:
-        """Augment training batches and pass through prepared evaluation samples.
-
-        Args:
-            batch: Collated model-ready samples.
-            dataloader_idx: Lightning loader number.
-
-        Returns:
-            Prepared samples with context inputs preserved. Input availability
-            remains the Dataset/model contract; values are not repaired.
-        """
-        inputs = dict(batch["inputs"])
-        names = self.layers
-        target = batch["target"]
-        if self.trainer is not None and self.trainer.training:
-            keys: list[DataKey] = ["input" for _ in names]
-            keys.append("class")
-            *images, target = self.augmenter(
-                *(inputs[name] for name in names), target, data_keys=keys
-            )
-            inputs.update(zip(names, images, strict=True))
-        return {"inputs": inputs, "target": target}
+        pixels, context, target = batch
+        images = self.augmenter(*pixels.values(), data_keys=["input" for _ in pixels])
+        return dict(zip(pixels, images, strict=True)), context, target

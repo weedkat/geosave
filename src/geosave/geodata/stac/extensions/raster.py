@@ -3,23 +3,22 @@
 from __future__ import annotations
 
 from math import isfinite
-from typing import TypedDict, cast
-
+from typing import TypedDict
 
 import pystac
-import numpy as np
 import xarray as xr
 from pystac.extensions.raster import (
+    AssetRasterExtension,
     DataType,
     NoDataStrings,
     RasterBand,
     RasterExtension,
 )
 
-import geosave.geodata.attrs as attrs
+from geosave.geodata.raster.transform.packing import storage_dtype, storage_packing
 
 
-def read_json_number(value: float) -> float:
+def to_json_float(value: float) -> float:
     """Spell a float as the shortest number that reads back as its own dtype.
 
     A float32 scale of `1e-4` is `9.999999747378752e-05` as a Python float;
@@ -42,28 +41,43 @@ def build_band(variable: xr.DataArray) -> RasterBand:
         >>> build_band(scene.red).scale
         0.0001
     """
-    stored = {**variable.attrs, **variable.encoding}
-    packing = attrs.CFPacking.from_attrs(stored)
-    fill = None
-    if packing is not None:
-        fill = packing.fill_value
-        if fill is None and isinstance(packing.missing_value, (int, float)):
-            fill = packing.missing_value
-
+    packing = storage_packing(variable)
+    fill = None if packing is None else packing.nodata
     if isinstance(fill, float) and not isfinite(fill):
         fill = NoDataStrings(str(fill))
-    dtype = np.dtype(variable.encoding.get("dtype", variable.dtype)).name
+
+    dtype = storage_dtype(variable).name
 
     # Packing as stored, in its own dtype, spelled as short as it reads back.
+    stored = {} if packing is None else packing.to_attrs()
     scale = stored.get("scale_factor")
     offset = stored.get("add_offset")
+
     return RasterBand.create(
         nodata=fill,
         data_type=DataType(dtype) if dtype in list(DataType) else DataType.OTHER,
-        scale=None if scale is None else read_json_number(scale),
-        offset=None if offset is None else read_json_number(offset),
+        scale=None if scale is None else to_json_float(scale),
+        offset=None if offset is None else to_json_float(offset),
         unit=variable.attrs.get("units"),
     )
+
+
+def read_band(asset: pystac.Asset, index: int) -> RasterBand:
+    """Read the band's declarations, leaving absent scale and offset unset."""
+    bands = AssetRasterExtension(asset).bands or []
+    common = asset.extra_fields.get("bands", [])
+    fields = {
+        key.removeprefix("raster:"): value
+        for key, value in asset.extra_fields.items()
+        if key.startswith("raster:") or key == "unit"
+    }
+    if index < len(bands):
+        fields.update(bands[index].properties)
+    if index < len(common):
+        for key, value in common[index].items():
+            fields[key.removeprefix("raster:")] = value
+
+    return RasterBand(fields)
 
 
 class RasterAttrs(TypedDict, total=False):
@@ -74,18 +88,14 @@ class RasterAttrs(TypedDict, total=False):
     units: str
 
 
-def read_attrs(band: RasterBand) -> RasterAttrs:
-    """Translate a band's packing and units into CF attrs.
-
-    Stored dtype and nodata belong to the file reader and are not copied.
-    """
+def read_attrs(asset: pystac.Asset, index: int) -> RasterAttrs:
+    """Keep declared values, including explicit zeros, distinct from missing fields."""
+    band = read_band(asset, index)
     fields: RasterAttrs = {}
-    if band.scale is not None or band.offset is not None:
-        packing = attrs.CFPacking(
-            scale_factor=1.0 if band.scale is None else band.scale,
-            add_offset=0.0 if band.offset is None else band.offset,
-        )
-        fields = cast("RasterAttrs", packing.to_attrs())
+    if band.scale is not None:
+        fields["scale_factor"] = band.scale
+    if band.offset is not None:
+        fields["add_offset"] = band.offset
     if band.unit is not None:
         fields["units"] = band.unit
     return fields

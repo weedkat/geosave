@@ -15,7 +15,7 @@ class RegressionMetrics(TaskMetrics):
 
     Args:
         metrics: Names among `mae`, `rmse` and `r2`. None or an empty list
-            selects `defaults`.
+            selects all three.
 
     Raises:
         ValueError: A metric name is unknown.

@@ -1,40 +1,29 @@
-"""The values pipeline stages hand each other.
+"""The rasters, prediction and metadata exchanged by pipeline stages."""
 
-Each stage's `__call__` is its contract: it reads the previous stage's values
-under these type hints and returns the next one's. A custom stage subclasses
-the stage's base class and keeps its signature.
+from dataclasses import dataclass, field
+from typing import Any
 
-Examples:
-    >>> from geosave.ml.pipeline.typing import PredictedRaster, RasterTree
-    >>> class Landslides(Predictor[PredictedRaster]): ...
-"""
-
-from typing import TYPE_CHECKING, Annotated
-
+import geopandas as gpd
 import xarray as xr
 
+from geosave.typing import NamedRasters
 
-if TYPE_CHECKING:
-    import geopandas as gpd
 
-RasterTree = Annotated[
-    xr.DataTree, "one-level raster tree (one leaf per collection, each (time,) y, x)"
-]
-"""A root without rasters and one raster leaf per collection, named by its ingestor."""
+@dataclass(frozen=True)
+class PipelineData:
+    """Carry named inputs through preprocessing and the prediction to publication.
 
-TemporalSamples = Annotated[
-    tuple[xr.DataTree, ...],
-    "model inputs (one prepared one-level raster tree per temporal sample)",
-]
-"""The prepared trees, still lazy; their leaf names name the model's inputs."""
+    Attributes:
+        rasters: Names mapped to native Datasets or DataArrays: ingested
+            observations, then the model arrays and auxiliary rasters such as
+            boolean masks produced by preprocessing.
+        metadata: Run information: the input region and the published catalog.
+            Raster coordinates, grid and per-band metadata live on xarray objects.
+        prediction: A Dataset for pixel predictions or a GeoDataFrame for
+            features such as classified areas and detected objects. None
+            before prediction.
+    """
 
-PredictedRaster = Annotated[
-    xr.Dataset,
-    "prediction on the region's grid ((time,) y, x), one variable per output",
-]
-"""A dense prediction, such as a class map, quantities or change classes."""
-
-PredictedGeometries = Annotated[
-    "gpd.GeoDataFrame", "prediction, one row per predicted geometry"
-]
-"""A sparse prediction, such as detected objects as boxes or polygons."""
+    rasters: NamedRasters = field(default_factory=dict)
+    metadata: dict[str, Any] = field(default_factory=dict)
+    prediction: xr.Dataset | gpd.GeoDataFrame | None = None

@@ -8,7 +8,7 @@ import holoviews as hv
 import spatialpandas as spd
 from matplotlib.colors import to_hex, to_rgba
 
-from geosave.geodata.viz import shapes
+from geosave.geodata.viz.geometry import split_by_geometry_type
 
 if TYPE_CHECKING:
     import geopandas as gpd
@@ -48,15 +48,21 @@ def draw_vector(frame: gpd.GeoDataFrame, *, color: str, alpha: float) -> hv.Over
         hv.Path: {"color": color, "linewidth": LINE_WIDTH},
         hv.Points: {"color": color},
     }
-    # One element per geometry type, overlaid
+
     elements = []
-    for geometry_type, rows in shapes.split_by_geometry_type(frame).items():
+    for geometry_type, rows in split_by_geometry_type(frame).items():
+        # SpatialPandas infers the point type from the first row. A Point
+        # followed by a MultiPoint would otherwise fail conversion.
+        if geometry_type == "Point" and rows.geom_type.nunique() > 1:
+            rows = rows.explode(index_parts=False)
+
         element = ELEMENTS[geometry_type]
         elements.append(
             element(spd.GeoDataFrame(rows)).opts(
                 **options_by_element[element], backend="matplotlib"
             )
         )
+
     plot = hv.Overlay(elements)
     plot.opts(aspect="equal", backend="matplotlib")
     return plot

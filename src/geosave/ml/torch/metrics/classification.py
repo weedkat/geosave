@@ -28,7 +28,8 @@ class ClassificationMetrics(TaskMetrics):
             None names them by class ID.
         metrics: Names among `accuracy_micro`, `accuracy_macro`, `f1_macro`,
             `f1_per_class`, `precision_macro`, `recall_macro`, `kappa`, `mcc`
-            and `auroc_macro`. None or an empty list selects `defaults`.
+            and `auroc_macro`. None or an empty list selects `accuracy_micro`,
+            `accuracy_macro`, `f1_macro` and `kappa`.
 
     Raises:
         ValueError: A metric name is unknown.

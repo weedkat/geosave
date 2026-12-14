@@ -1,31 +1,33 @@
 import pytest
 import torch
 
-from geosave.ml.torch.transforms.mixing import cutmix_boxes
+from geosave.ml.torch import draw_cutmix_masks
 
 
-def test_each_box_is_one_rectangle_within_the_area_bounds() -> None:
+def test_each_mask_is_one_rectangle_within_the_area_bounds() -> None:
     torch.manual_seed(0)
 
-    boxes = cutmix_boxes(64, (32, 48), scale=(0.1, 0.3))
+    masks = draw_cutmix_masks(batch_size=64, shape=(32, 48), scale=(0.1, 0.3))
 
-    assert boxes.shape == (64, 32, 48)
-    assert boxes.dtype == torch.bool
-    for box in boxes:
-        rows = box.any(dim=1).nonzero().squeeze(1)
-        columns = box.any(dim=0).nonzero().squeeze(1)
+    assert masks.shape == (64, 32, 48)
+    assert masks.dtype == torch.bool
+
+    for mask in masks:
+        rows = mask.any(dim=1).nonzero().squeeze(1)
+        columns = mask.any(dim=0).nonzero().squeeze(1)
         height = int(rows[-1] - rows[0] + 1)
         width = int(columns[-1] - columns[0] + 1)
+
         # A filled bounding rectangle: no holes inside the box.
-        assert int(box.sum()) == height * width
+        assert int(mask.sum()) == height * width
         assert 0.05 <= height * width / (32 * 48) <= 0.35
 
 
 @pytest.mark.parametrize(("p", "expected"), [(0.0, 0), (1.0, 16)])
 def test_probability_decides_which_samples_get_a_box(p: float, expected: int) -> None:
-    boxes = cutmix_boxes(16, (8, 8), p=p)
+    masks = draw_cutmix_masks(16, (8, 8), p=p)
 
-    assert int(boxes.flatten(1).any(dim=1).sum()) == expected
+    assert int(masks.flatten(1).any(dim=1).sum()) == expected
 
 
 def test_cutmix_pastes_one_donor_box_across_temporal_inputs_and_targets():

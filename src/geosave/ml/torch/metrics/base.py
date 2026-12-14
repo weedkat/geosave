@@ -4,6 +4,18 @@ from collections.abc import Sequence
 from typing import ClassVar
 
 from torchmetrics import Metric, MetricCollection
+from torchmetrics.wrappers import ClasswiseWrapper
+
+
+def has_updates(metrics: MetricCollection) -> bool:
+    """Return whether a metric has received any observations since reset."""
+    for metric in metrics.values():
+        # ClasswiseWrapper starts with a count of one even before its first update.
+        if isinstance(metric, ClasswiseWrapper):
+            metric = metric.metric
+        if metric.update_called:
+            return True
+    return False
 
 
 class TaskMetrics(MetricCollection):

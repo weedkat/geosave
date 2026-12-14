@@ -1,183 +1,167 @@
-"""Run a model over a raster tree, built from a region by the ingestors: the stages and their order."""
+"""Run a model from a region, or named raster inputs, to its prediction: the stages and their order."""
 
-import copy
 import inspect
 import sys
-import types
-import typing
-from collections.abc import Collection, Mapping
+from dataclasses import asdict, is_dataclass, replace
+from datetime import datetime, timedelta
 from enum import Enum
-from importlib import import_module
-from os import PathLike
 from pathlib import Path
+from pydoc import locate
 from typing import Any, Self
 
 import xarray as xr
-import yaml
-from huggingface_hub import ModelHubMixin, hf_hub_download
+from dask.base import compute
+from huggingface_hub import ModelHubMixin, snapshot_download
 from jsonargparse import ArgumentParser
 
-from upath import UPath
-
-from geosave.geodata.core.region import GeoRegion
 from geosave.geodata.io.openers import open_raster_tree
-from geosave.geodata.io import storage
-from geosave.geodata.io.storage import Location
+from geosave.geodata.products.base import RasterProduct
+from geosave.geodata.raster.transform.packing import storage_encoding
+from geosave.geodata.utils import storage
+from geosave.typing import URLPath
 
-from .ingestion.base import RasterIngestor
+from .ingestion.ingestor import Ingestor
 from .prediction.base import Predictor
 from .preprocessing.preprocessor import Preprocessor
 from .publishing.base import Publisher
-from .typing import RasterTree
+from .typing import PipelineData
 
-_CONFIG_FILE = "pipeline.yaml"
 # The public namespaces a configuration names GeoSave classes by, so a release
 # keeps loading after the modules that define them move.
-_PUBLIC_NAMESPACES = ("geosave.ml", "geosave.ml.torch")
+_PUBLIC_NAMESPACES = (
+    "geosave.ml",
+    "geosave.ml.torch",
+    "geosave.geodata.products",
+)
+_MODEL_FOLDER = "model"
 _STAGING_STORE = "rasters.zarr"
 
 
 class Pipeline(ModelHubMixin):
-    """Turn a raster tree into one task's prediction with one model, and publish it.
+    """Run a model from a region, or named raster inputs, to its prediction.
 
-    The pipeline runs its stages in a fixed order. Each stage is identified
-    by one thing, and its `__call__` is its contract, typed with the values in
-    `geosave.ml.pipeline.typing`:
+    ```text
+    stage          in                                     out
+    ingestor       metadata["region"] or supplied rasters  rasters: raw Datasets
+    preprocessor   rasters                                rasters: named model inputs
+    predictor      rasters, model                         prediction: Dataset or GeoDataFrame
+    publisher      prediction, destination                metadata["catalog"]   (called by you: pipeline.publisher)
+    ```
 
-    - ingestors: the source collections they read, one Dataset each; the
-      pipeline places them as the leaves of one `RasterTree`
-    - preprocessor: the model inputs it makes; `TemporalSamples`
-    - predictor: the task and the ML framework of its model; the
-      prediction, `PredictedRaster` for dense tasks; jsonargparse builds no
-      subscripted generic, so the pipeline returns it typed `Any`
-    - publisher: the product format it writes the prediction in; the
-      written files
+    Call `pipeline(data)` with a `PipelineData` object. Supply Datasets
+    by name in `data.rasters`. For inputs with a configured product, the
+    ingestor can fetch missing Datasets for `data.metadata["region"]`.
+    Preprocessing transforms supplied and fetched observations alike.
+
+    Save locally with `save_pretrained` or share with `push_to_hub`.
+    Load the release directory or Hub repository with `Pipeline.from_pretrained`.
+
+    ```text
+    config.json    the model's class_path, every stage by class_path and its constructor arguments
+    model/         the model, saved by its own save_pretrained
+    ```
+
+    A release records the model and stage settings. Choose the device,
+    precision, batch size and staging folder for each prediction. Pass
+    the destination to the publisher when saving a result.
 
     Args:
-        ingestors: Builders of the source collections' rasters.
-        preprocessor: Maker of the model inputs.
-        predictor: Maker of the prediction, with the model it runs.
-        publisher: Writer of the prediction.
-        staging_folder: Folder the ingested tree is staged in, as
-            `<staging_folder>/rasters.zarr`; None loads it into memory.
+        model: The trained model, a Hugging Face Hub model such as `ModelChain`.
+        predictor: Samples inputs, runs the model and interprets its outputs
+            for the task. Dense predictors also cut chips and merge results.
+        preprocessor: Ordered steps that prepare named model inputs; None
+            passes inputs that are already model inputs through.
+        ingestor: Fetch missing raw observations. None requires supplied rasters.
+        publisher: Writer of the prediction under the destination its call is given.
 
     Raises:
-        TypeError: The publisher writes another representation than the
-            predictor makes.
+        TypeError: The model is not a Hugging Face Hub model, so it cannot be released.
 
     Examples:
-        >>> pipeline = Pipeline.from_pretrained("org/landcover-s2")
-        >>> classes = pipeline(pipeline.ingest(region))
-        >>> files = pipeline.publisher(classes, "s3://bucket/kenya")
-        >>> pipeline.push_to_hub("org/landcover-s2")
+        Use the local release from the Train guide’s sample pair with
+        the image from First map.
+
+        >>> import geosave as gs
+        >>> from geosave.ml import Pipeline, PipelineData
+        >>> pipeline = Pipeline.from_pretrained("sample-pipeline")
+        >>> scene = gs.open_raster("sample-scene.tif")
+        >>> result = pipeline(PipelineData(rasters={"image": scene}), device="cpu")
+        >>> result.prediction["class_id"].shape
+        (1, 337, 267)
     """
 
     def __init__(
         self,
-        ingestors: list[RasterIngestor],
-        preprocessor: Preprocessor,
+        model: ModelHubMixin,
         predictor: Predictor,
-        publisher: Publisher,
         *,
-        staging_folder: Location | None = None,
+        preprocessor: Preprocessor | None = None,
+        ingestor: Ingestor | None = None,
+        publisher: Publisher | None = None,
     ) -> None:
-        made = _read_prediction(predictor, Predictor)
-        written = _read_prediction(publisher, Publisher)
-        if made is not None and written is not None and made != written:
+        if not isinstance(model, ModelHubMixin):
             raise TypeError(
-                f"{type(predictor).__name__} makes {_describe(made)}, but "
-                f"{type(publisher).__name__} writes {_describe(written)}"
+                f"{type(model).__name__} is not a ModelHubMixin; inherit "
+                "huggingface_hub.PyTorchModelHubMixin to release it"
             )
 
-        self.ingestors = ingestors
-        self.preprocessor = preprocessor
+        self.model = model
+        self.ingestor = ingestor
+        self.preprocessor = preprocessor or Preprocessor([])
         self.predictor = predictor
         self.publisher = publisher
-        self.staging_folder = staging_folder
+
+    # ModelHubMixin writes the constructor arguments to config.json through these hooks.
+    @classmethod
+    def _is_jsonable(cls, value: Any) -> bool:
+        return True
 
     @classmethod
-    def from_config(cls, config: Location | Mapping[str, Any], model: Any) -> Self:
-        """Build a pipeline from its configuration and the model its predictor runs.
+    def _encode_arg(cls, arg: Any) -> Any:
+        """Return an argument as JSON: an object by its class path and its constructor arguments, read back by name."""
+        if arg is None or isinstance(arg, bool | int | float | str):
+            return arg
 
-        Each stage is selected by `class_path` with its `init_args`, and every
-        value is checked against the constructors' type hints before anything
-        is built. The configuration leaves out the model; it is passed to the
-        predictor as its `model` argument.
+        if isinstance(arg, datetime):
+            return arg.isoformat()
 
-        Args:
-            config: The configuration itself, or the location of its YAML file.
-            model: The model the predictor runs.
+        if isinstance(arg, timedelta):
+            return str(arg)
 
-        Returns:
-            The pipeline the configuration describes.
+        if isinstance(arg, Enum):
+            return arg.name
 
-        Raises:
-            jsonargparse.ArgumentError: A stage or a value does not fit its type.
+        if isinstance(arg, list | tuple):
+            return [cls._encode_arg(item) for item in arg]
 
-        Examples:
-            >>> model = ModelChain.from_pretrained("org/landcover-s2")
-            >>> pipeline = Pipeline.from_config("pipeline.yaml", model)
-        """
-        if isinstance(config, Mapping):
-            stages = config
-        else:
-            stages = yaml.safe_load(storage.create_upath(config).read_text())
+        if isinstance(arg, dict):
+            return {key: cls._encode_arg(value) for key, value in arg.items()}
 
-        parser = ArgumentParser(exit_on_error=False)
-        parser.add_class_arguments(cls)
-        parsed = parser.parse_object(_place_model(stages, model))
-        return cls(**parser.instantiate_classes(parsed))
+        # A custom product can be a dataclass. Keep its import path so the
+        # concrete RasterProduct subclass can be reconstructed on reload.
+        if is_dataclass(arg) and not isinstance(arg, (type, RasterProduct)):
+            return asdict(arg)
 
-    def to_config(self) -> dict[str, Any]:
-        """Return the configuration `from_config` rebuilds this pipeline from.
+        # A Hub model saves itself into the release's model folder.
+        if isinstance(arg, ModelHubMixin):
+            return {"class_path": _find_class_path(type(arg))}
 
-        Each stage's constructor arguments are read from the attributes of the
-        same name, as they are now, so a value changed after construction is
-        the one returned. The predictor's model is left out.
+        init_args = {}
+        for name, parameter in inspect.signature(type(arg)).parameters.items():
+            if parameter.kind in (parameter.VAR_POSITIONAL, parameter.VAR_KEYWORD):
+                continue
+            init_args[name] = cls._encode_arg(getattr(arg, name))
 
-        Returns:
-            The stages as jsonargparse reads them, each `class_path` with its
-            `init_args`.
+        return {"class_path": _find_class_path(type(arg)), "init_args": init_args}
 
-        Raises:
-            AttributeError: An object keeps no attribute for a constructor
-                argument: a stage breaking the rule, or a value a config
-                cannot hold, such as an array or a function.
-            ValueError: A stage's class is defined in `__main__`, such as in a
-                notebook, so no other session can import it.
-            jsonargparse.ArgumentError: A value does not fit its constructor's
-                type hint.
-
-        Examples:
-            >>> config = pipeline.to_config()
-            >>> Pipeline.from_config(config, pipeline.predictor.model).to_config() == config
-            True
-        """
-        config = {
-            "ingestors": _read_constructor_config(self.ingestors),
-            "preprocessor": _read_constructor_config(self.preprocessor),
-            "predictor": _read_constructor_config(self.predictor, skip={"model"}),
-            "publisher": _read_constructor_config(self.publisher),
-            "staging_folder": _read_constructor_config(self.staging_folder),
-        }
-
-        # Parse it as `from_config` will, so a value no config can hold is
-        # refused now rather than when the release is loaded.
-        parser = ArgumentParser(exit_on_error=False)
-        parser.add_class_arguments(type(self))
-        parser.parse_object(_place_model(config, self.predictor.model))
-        return config
+    @classmethod
+    def _decode_arg(cls, expected_type: Any, value: Any) -> Any:
+        # _from_pretrained rebuilds the stages, after the model.
+        return value
 
     def _save_pretrained(self, save_directory: Path) -> None:
-        """Write `pipeline.yaml`, then the model's own files beside it."""
-        model_class = type(self.predictor.model)
-        config = {
-            "model": _find_class_path(model_class),
-            **self.to_config(),
-        }
-        text = yaml.safe_dump(config, sort_keys=False)
-        (save_directory / _CONFIG_FILE).write_text(text)
-        self.predictor.model.save_pretrained(save_directory)
+        """Write the model into the release's model folder."""
+        self.model.save_pretrained(save_directory / _MODEL_FOLDER)
 
     @classmethod
     def _from_pretrained(
@@ -189,139 +173,131 @@ class Pipeline(ModelHubMixin):
         force_download: bool,
         local_files_only: bool,
         token: str | bool | None,
-        **model_kwargs: Any,
+        **stage_configs: Any,
     ) -> Self:
-        """Load the model with its class's `from_pretrained`, then build the stages around it.
-
-        Keyword arguments `from_pretrained` does not take itself go to the
-        model's `from_pretrained`.
-        """
-        path = Path(model_id) / _CONFIG_FILE
-        if not path.is_file():
-            path = hf_hub_download(
-                model_id,
-                _CONFIG_FILE,
-                revision=revision,
-                cache_dir=cache_dir,
-                force_download=force_download,
-                local_files_only=local_files_only,
-                token=token,
+        """Load the model from the release's model folder, then build every stage around it."""
+        folder = Path(model_id)
+        if not folder.is_dir():
+            folder = Path(
+                snapshot_download(
+                    model_id,
+                    revision=revision,
+                    cache_dir=cache_dir,
+                    force_download=force_download,
+                    local_files_only=local_files_only,
+                    token=token,
+                )
             )
-        config = yaml.safe_load(Path(path).read_text())
 
-        module_name, _, class_name = config.pop("model").rpartition(".")
-        model_class = getattr(import_module(module_name), class_name)
-        model = model_class.from_pretrained(
-            model_id,
-            revision=revision,
-            cache_dir=cache_dir,
-            force_download=force_download,
-            local_files_only=local_files_only,
-            token=token,
-            **model_kwargs,
-        )
-        return cls.from_config(config, model)
+        model_class = locate(stage_configs.pop("model")["class_path"])
+        if not isinstance(model_class, type) or not issubclass(
+            model_class, ModelHubMixin
+        ):
+            raise TypeError(
+                "the released model must be an importable ModelHubMixin class"
+            )
+        model = model_class.from_pretrained(folder / _MODEL_FOLDER)
 
-    def __call__(self, raster_tree: RasterTree) -> Any:
-        """Return the prediction over a raster tree, one temporal sample after another.
+        # jsonargparse checks every value against its annotation: int keys, enums, dataclasses.
+        parser = ArgumentParser(exit_on_error=False)
+        parser.add_class_arguments(cls, skip={"model"})
+        parsed_stages = parser.parse_object(stage_configs)
+        stages = vars(parser.instantiate_classes(parsed_stages))
 
-        Args:
-            raster_tree: One raster leaf per collection under the root, as
-                `ingest` builds it from a region.
+        return cls(model, **stages)
 
-        Returns:
-            The predictor's prediction over every temporal sample.
+    def __call__(
+        self,
+        data: PipelineData,
+        *,
+        device: str = "auto",
+        dtype: str = "float32",
+        batch_size: int = 8,
+        staging_folder: URLPath | None = None,
+    ) -> PipelineData:
+        """Run ingestion, preprocessing and prediction.
 
-        Raises:
-            RasterValidationError: The tree is not one level.
-            ValueError: The tree has no complete temporal window.
-            FileExistsError: A stage's staging folder already holds a run.
-
-        Examples:
-            >>> classes = pipeline(pipeline.ingest(region))
-            >>> classes.class_id.dims
-            ('time', 'y', 'x')
-        """
-        temporal_samples = self.preprocessor(raster_tree)
-
-        return self.predictor(temporal_samples)
-
-    def ingest(self, region: GeoRegion) -> RasterTree:
-        """Build every collection's raster over a region into one tree.
-
-        Each ingestor's Dataset becomes the leaf of its name under the root.
-        The tree is loaded into memory, or, given a staging folder, written
-        there as Zarr once and reopened lazily, so a region larger than
-        memory is read from the providers only once.
+        The pipeline stages newly fetched raw rasters or loads
+        them into memory before preprocessing so providers are read once.
 
         Args:
-            region: Place and time span to read.
+            data: `metadata["region"]`, or `rasters` holding named Datasets.
+            device: Device to run the model on; "auto" picks CUDA when present.
+            dtype: Floating-point type the model computes in, such as "bfloat16".
+            batch_size: Model inputs per model call.
+            staging_folder: Folder newly ingested rasters and intermediate
+                results are written to and reopened from; None holds them in memory.
 
         Returns:
-            One tree with one raster leaf per collection.
+            The data with its `prediction` Dataset or GeoDataFrame.
 
         Raises:
-            ValueError: Two ingestors share a name.
+            KeyError: An ingestor lacks its named Dataset or a region, or a supplied
+                Dataset lacks a requested band.
             FileExistsError: The staging folder already holds a tree.
 
         Examples:
-            >>> raster_tree = pipeline.ingest(region)
-            >>> list(raster_tree.children)
-            ['s2', 's1']
+            >>> data = pipeline(PipelineData(metadata={"region": region}))
+            >>> data = pipeline(PipelineData({"image": scene}), device="cuda:0", dtype="bfloat16")
         """
-        children = {}
-        for ingestor in self.ingestors:
-            if ingestor.name in children:
-                raise ValueError(f"two ingestors are named {ingestor.name!r}")
-            children[ingestor.name] = xr.DataTree(ingestor(region))
-        raster_tree = xr.DataTree(children=children)
+        supplied_names = set(data.rasters)
+        if self.ingestor is not None:
+            data = self.ingestor(data)
 
-        if self.staging_folder is None:
-            return raster_tree.compute()
-        path = storage.create_upath(self.staging_folder) / _STAGING_STORE
-        raster_tree.gs.to_zarr(path)
-        return open_raster_tree(path, chunks={})
+        added_names = [name for name in data.rasters if name not in supplied_names]
+        if added_names:
+            added_rasters = {name: data.rasters[name] for name in added_names}
 
+            if staging_folder is None:
+                (ingested_rasters,) = compute(added_rasters)
+            else:
+                # Only newly acquired product Datasets enter raw storage.
+                datasets = {}
+                for name, raster in added_rasters.items():
+                    assert isinstance(raster, xr.Dataset)
+                    datasets[name] = raster.copy(deep=False)
+                    for band in datasets[name].data_vars.values():
+                        band.encoding = {}
 
-def _read_prediction(stage: object, base: type) -> Any:
-    """Return the representation a stage's class gives `base` as its type argument, or None.
+                path = storage.create_upath(staging_folder) / _STAGING_STORE
+                xr.DataTree.from_dict(datasets).gs.to_zarr(path)
+                staged_tree = open_raster_tree(path, chunks={})
 
-    `SegmentationPredictor` subclasses `Predictor[PredictedRaster]` through
-    `DensePredictor`, so it gives `PredictedRaster`.
-    """
-    for cls in type(stage).__mro__:
-        for parent in types.get_original_bases(cls):
-            if typing.get_origin(parent) is base:
-                return typing.get_args(parent)[0]
-    return None
+                ingested_rasters = {}
+                for name, raster in added_rasters.items():
+                    assert isinstance(raster, xr.Dataset)
+                    staged_raster = staged_tree.children[name].to_dataset(inherit=False)
+                    # Zarr may add a fill code. Keep the logical metadata and
+                    # future write precision of the input, including decoded bands.
+                    for key, band in staged_raster.data_vars.items():
+                        source = raster[key]
+                        band.attrs = source.attrs
+                        band.encoding.update(storage_encoding(source))
+                    ingested_rasters[name] = staged_raster
 
+            data = replace(data, rasters={**data.rasters, **ingested_rasters})
 
-def _describe(representation: Any) -> str:
-    """Return the description an `Annotated` representation carries, or its name."""
-    metadata = getattr(representation, "__metadata__", ())
-    if metadata:
-        return f"{metadata[0]!r}"
-    return getattr(representation, "__name__", repr(representation))
+        data = self.preprocessor(data)
 
-
-def _place_model(config: Mapping[str, Any], model: Any) -> dict[str, Any]:
-    """Return a copy of a pipeline configuration with the model as the predictor's `model` argument.
-
-    The copy is deep because jsonargparse converts the values it parses in
-    place, such as an enum member's name into the member.
-    """
-    placed = copy.deepcopy(dict(config))
-    placed["predictor"].setdefault("init_args", {})["model"] = model
-    return placed
+        return self.predictor(
+            data,
+            self.model,
+            device=device,
+            dtype=dtype,
+            batch_size=batch_size,
+            staging_folder=staging_folder,
+        )
 
 
 def _find_class_path(cls: type) -> str:
     """Return the path a configuration names a class by.
 
     A GeoSave class is named by the public namespace that exports it, such as
-    `geosave.ml.torch.SegmentationPredictor`; any other class, such as a
-    workspace step, by the module that defines it. Only namespaces already
-    imported are searched, so naming a class loads no ML framework.
+    `geosave.ml.torch.SegmentationPredictor`, or by the package exporting the
+    module that defines it, such as a task method's
+    `geosave.ml.torch.tasks.segmentation.supervised.SemSegModule`; any
+    other class by the module that defines it. Only modules already imported
+    are searched, so naming a class loads no ML framework.
 
     Examples:
         >>> _find_class_path(SegmentationPredictor)
@@ -332,61 +308,9 @@ def _find_class_path(cls: type) -> str:
         if module is not None and getattr(module, cls.__name__, None) is cls:
             return f"{namespace}.{cls.__name__}"
 
+    package = cls.__module__.rpartition(".")[0]
+    exporter = sys.modules.get(package)
+    if exporter is not None and getattr(exporter, cls.__name__, None) is cls:
+        return f"{package}.{cls.__name__}"
+
     return f"{cls.__module__}.{cls.__qualname__}"
-
-
-def _read_constructor_config(value: Any, skip: Collection[str] = ()) -> Any:
-    """Return the configuration jsonargparse rebuilds a value from.
-
-    A plain value is returned as it is, an enum member as its name, a path
-    as its text, and a list or dict entry by entry. Any other object is returned as its class
-    and its constructor arguments, each read from the attribute of the same
-    name:
-
-        {"class_path": "geosave.ml.Composite",
-         "init_args": {"freq": "MS", "method": "median", ...}}
-
-    Args:
-        value: A stage, or one of its constructor arguments.
-        skip: Constructor arguments of `value` to leave out.
-
-    Raises:
-        AttributeError: An object keeps no attribute for a constructor argument.
-        ValueError: An object's class is defined in `__main__`.
-    """
-    if isinstance(value, Enum):
-        return value.name
-    if value is None or isinstance(value, str | int | float | bool):
-        return value
-    if isinstance(value, PathLike | UPath):
-        return str(value)
-    if isinstance(value, list | tuple):
-        items = []
-        for item in value:
-            items.append(_read_constructor_config(item))
-        return items
-    if isinstance(value, dict):
-        entries = {}
-        for key, entry in value.items():
-            entries[key] = _read_constructor_config(entry)
-        return entries
-
-    cls = type(value)
-    if cls.__module__ == "__main__":
-        raise ValueError(
-            f"{cls.__qualname__} is defined in __main__, so no other session can "
-            f"import it; move it into an importable module"
-        )
-
-    init_args = {}
-    for name, parameter in inspect.signature(cls).parameters.items():
-        # `object.__init__` gives a class without its own constructor `*args, **kwargs`.
-        if parameter.kind in (parameter.VAR_POSITIONAL, parameter.VAR_KEYWORD):
-            continue
-        if name in skip:
-            continue
-        init_args[name] = _read_constructor_config(getattr(value, name))
-    return {
-        "class_path": _find_class_path(cls),
-        "init_args": init_args,
-    }

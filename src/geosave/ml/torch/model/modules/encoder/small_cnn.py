@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import ClassVar
+
 import torch.nn as nn
 
 from geosave.ml.torch.model.chain.published import Published
@@ -21,28 +23,19 @@ def _block(in_channels: int, out_channels: int) -> nn.Sequential:
 
 @MODULES.register("small_cnn")
 class SmallCNN(nn.Module):
-    """A small untrained CNN encoder, for tests, examples and CPU baselines.
+    """A small untrained CNN encoder for model-chain and training tests.
 
     Returns a four-level pyramid at strides 4, 8, 16 and 32, the layout the
     `unet` decoder reads.
 
     Args:
         in_channels: Input band count.
-        width: Channels of the first level; each deeper level doubles them.
         input_size: Input spatial size the head resizes its logits to.
-
-    Examples:
-        >>> from geosave.ml.torch import ModelChain
-        >>> model = ModelChain.from_config({
-        ...     "encoder": {"name": "small_cnn", "init_args": {"in_channels": 4, "input_size": 128}},
-        ...     "decoder": {"name": "unet"},
-        ...     "head": {"name": "segmentation", "init_args": {"num_classes": 10}},
-        ... })
-        >>> model(image=torch.rand(2, 4, 128, 128)).shape
-        torch.Size([2, 10, 128, 128])
+        width: Channels of the first level; each deeper level doubles them.
     """
 
-    returns = ("pyramid",)
+    inputs: ClassVar[tuple[str, ...]] = ("image",)
+    outputs: ClassVar[tuple[str, ...]] = ("pyramid",)
 
     pyramid_channels: Published[list[int]]
     pyramid_strides: Published[list[int]]
@@ -51,8 +44,8 @@ class SmallCNN(nn.Module):
     def __init__(
         self,
         in_channels: int = 3,
-        width: int = 16,
         input_size: int | tuple[int, int] = 224,
+        width: int = 16,
     ) -> None:
         super().__init__()
         self.pyramid_channels = [width * 2**level for level in range(4)]

@@ -5,7 +5,7 @@ import pytest
 import xarray as xr
 from shapely.geometry import Point, box
 
-from geosave.geodata.stac.catalog.items import create_catalog
+from geosave.geodata.stac.catalog.table import create_catalog
 from tests.conftest import build_dataset, build_dataset as build_raster
 from tests.geodata.viz.conftest import ORIGIN, create_grid
 from tests.geodata.conftest import create_file_items, create_test_collection
@@ -90,7 +90,10 @@ def rgb_catalog(scene: xr.Dataset, tmp_path):
         },
         scene.gs.geobox,
         time=np.datetime64("2024-03-05"),
-    ).gs.write_rgb("red", "green", "blue")
+    )
+    for colour in ("red", "green", "blue"):
+        image[colour] = image[colour].gs.write_spectral(colour)
+
     files = write_cogs(image, tmp_path, format_paths="rgb.tif")
     collection = create_test_collection("rgb", description="Browser RGB fixture")
     items = create_catalog(

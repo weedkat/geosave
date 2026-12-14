@@ -6,18 +6,33 @@ import torch
 from terratorch.registry import BACKBONE_REGISTRY
 from torch import nn
 
+from geosave.geodata.raster.context.readers import read_context
+from geosave.ml.torch.model.chain.chain import ModelChain
 from geosave.ml.torch.model.modules.encoder.prithvi import Prithvi, PrithviTL
+from geosave.typing import Dataset
+
+
+def test_prithvi_tl_derives_location_and_frame_dates_from_the_image(scene: Dataset):
+    encoder = PrithviTL(weights="prithvi_eo_v2_tiny_tl", input_size=32, num_frames=2)
+    model = ModelChain(encoder=encoder)
+
+    context = read_context({"image": scene}, model.context_inputs)
+
+    assert model.pixel_inputs == ("image",)
+    np.testing.assert_allclose(context["centroid"], [51.0, 11.0])
+    np.testing.assert_array_equal(context["year"], [2024, 2024])
+    np.testing.assert_array_equal(context["day_of_year"], [366, 1])
 
 
 def test_named_bands_keep_their_pretrained_patch_embedding(tmp_path: Path) -> None:
-    pretrained = PrithviTL(model_name="prithvi_eo_v2_tiny_tl", input_size=32)
+    pretrained = PrithviTL(weights="prithvi_eo_v2_tiny_tl", input_size=32)
     checkpoint = tmp_path / "prithvi.pt"
     torch.save(pretrained.model.state_dict(), checkpoint)
 
     encoder = PrithviTL(
-        model_name="prithvi_eo_v2_tiny_tl",
+        weights="prithvi_eo_v2_tiny_tl",
         pretrained=True,
-        ckpt_path=str(checkpoint),
+        checkpoint_path=str(checkpoint),
         bands=["BLUE", "GREEN", "RED", "NIR_NARROW", "elevation"],
         input_size=32,
     )

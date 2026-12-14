@@ -1,137 +1,141 @@
-from __future__ import annotations
+"""Reconstruction loss, checkpoint transfer and an unmasked release."""
 
-from functools import partial
-
+import numpy as np
 import pytest
 import torch
-from lightning.pytorch import Trainer
+import xarray as xr
+from lightning.pytorch.cli import LightningCLI
+from odc.geo.geobox import GeoBox
 from torch import nn
-from torch.utils.data import DataLoader, Dataset
 
-import geosave.ml.torch.tasks.pretraining.mim as mim
-from geosave.ml.torch.tasks.pretraining.mim.module import patch_mask
-from tests.ml.torch.tasks.pretraining.mim.test_datamodule import (
-    FLIP,
-    build_data,
+import geosave as gs
+from geosave.ml import Pipeline, PipelineData
+from geosave.ml.torch import ModelChain
+from geosave.ml.torch.tasks.pretraining.mim import MIMDataModule, MIMModule
+from geosave.ml.torch.tasks.segmentation.supervised import (
+    EncoderDecoderConfig,
+    SemSegModule,
 )
-from tests.ml.torch.tasks.pretraining.mim.test_datamodule import (
-    Chips as Scenes,
-)
+from geosave.ml.torch.typing import Image
+from tests.conftest import build_dataset
 
 
 class Reconstructor(nn.Module):
-    """Return the visible pixels, bands and instants flattened, times a scale."""
+    outputs = ("estimates",)
 
-    returns = ("reconstruction",)
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.scale = nn.Parameter(torch.tensor(1.0))
-
-    def forward(self, image: torch.Tensor) -> torch.Tensor:
-        return image.flatten(1, -3) * self.scale
+    def forward(self, image: Image) -> torch.Tensor:
+        return image
 
 
-STAGES = {"model": {"class_path": f"{__name__}.Reconstructor"}}
+def test_only_hidden_pixels_contribute_to_absolute_error_and_gradients():
+    module = MIMModule(ModelChain(head=Reconstructor()), variables=["red"])
+    estimates = torch.tensor([[[[100.0, 0.0, 3.0, 100.0]]]], requires_grad=True)
+    target = torch.tensor([[[[0.0, 2.0, 0.0, 1.0]]]])
+    hidden = torch.tensor([[[[False, True, True, False]]]])
 
+    loss = module.training_step(({"image": estimates}, {}, target, hidden), 0)
 
-def test_patch_masks_hide_whole_patches_in_the_given_share() -> None:
-    mask = patch_mask(3, (32, 48), patch_size=8, ratio=0.25)
-
-    assert mask.shape == (3, 32, 48)
-    patches = mask.reshape(3, 4, 8, 6, 8).permute(0, 1, 3, 2, 4).flatten(3)
-    # Each patch is hidden whole or not at all.
-    assert torch.equal(patches.all(dim=-1), patches.any(dim=-1))
-    assert patches.all(dim=-1).flatten(1).sum(dim=1).tolist() == [6, 6, 6]
-
-
-def build_module(**changes) -> mim.Module:
-    """Return a Module with every argument stated, as the YAML config states it."""
-    arguments = {
-        "model_chain": STAGES,
-        "optimizer": partial(torch.optim.AdamW, lr=1e-4),
-        "param_groups": None,
-        "lr_scheduler": None,
-        "lr_scheduler_config": None,
-        "reconstruct": "image",
-        "patch_size": 16,
-        "mask_ratio": 0.6,
-    }
-    arguments.update(changes)
-    return mim.Module(**arguments)
-
-
-def _module(**options) -> mim.Module:
-    module = build_module(**options)
-    module.configure_model()
-    return module
-
-
-@pytest.mark.parametrize(("ratio", "expected"), [(0.5, 1.0), (0.0, 0.0)])
-def test_only_hidden_pixels_are_scored(ratio: float, expected: float) -> None:
-    module = _module(patch_size=2, mask_ratio=ratio)
-    image = torch.ones(2, 3, 2, 8, 8)
-
-    loss = module.training_step({"inputs": {"image": image}}, 0)
-
-    assert loss.item() == pytest.approx(expected)
-
-
-class _Chips(Dataset):
-    def __len__(self) -> int:
-        return 4
-
-    def __getitem__(self, index: int):
-        return {
-            "inputs": {"image": torch.randn(2, 8, 8)},
-        }
-
-
-def test_lightning_fits_and_validates(tmp_path) -> None:
-    module = build_module(patch_size=4)
-    trainer = Trainer(
-        accelerator="cpu",
-        max_steps=2,
-        logger=False,
-        enable_checkpointing=False,
-        enable_progress_bar=False,
-        enable_model_summary=False,
-        default_root_dir=tmp_path,
+    assert loss.item() == pytest.approx(2.5)
+    loss.backward()
+    torch.testing.assert_close(
+        estimates.grad, torch.tensor([[[[0.0, -0.5, 0.5, 0.0]]]])
     )
-    loader = DataLoader(_Chips(), batch_size=2)
-
-    trainer.fit(module, train_dataloaders=loader, val_dataloaders=loader)
-
-    assert {"train_loss", "val_loss"} <= set(trainer.callback_metrics)
 
 
-def test_a_validation_batch_hides_the_same_patches_every_epoch() -> None:
-    module = _module(patch_size=2, mask_ratio=0.5)
-    image = torch.rand(2, 2, 8, 8)
-    batch: mim.Sample = {
-        "inputs": {"image": image},
-    }
-
-    first = [module._loss(batch, seed=index) for index in (0, 1)]
-    again = [module._loss(batch, seed=index) for index in (0, 1)]
-
-    assert torch.equal(torch.stack(first), torch.stack(again))
-    assert not torch.equal(first[0], first[1])
-
-
-def test_trainer_consumes_model_ready_samples(tmp_path):
-    data = build_data(train=Scenes(), val=Scenes(), augmentations=FLIP, batch_size=2)
-    module = build_module()
-    trainer = Trainer(
-        accelerator="cpu",
-        fast_dev_run=True,
-        logger=False,
-        enable_checkpointing=False,
-        enable_progress_bar=False,
-        enable_model_summary=False,
-        default_root_dir=tmp_path,
+def test_cli_pretrains_on_images_and_transfers_encoder_to_segmentation(tmp_path):
+    grid = GeoBox.from_bbox((0, 0, 480, 320), crs="EPSG:32633", resolution=10)
+    red = np.linspace(0, 1, 32 * 48, dtype="float32").reshape(32, 48)
+    image = build_dataset(
+        {"nir": (("y", "x"), 1 - red), "red": (("y", "x"), red)}, grid
     )
-    trainer.fit(module, datamodule=data)
-    assert trainer.global_step == 1
-    assert torch.isfinite(trainer.callback_metrics["train_loss"])
-    assert set(Scenes()[0]) == {"inputs"}
+    gs.io.write_cog(image, tmp_path / "image.tif")
+    table = tmp_path / "images.csv"
+    table.write_text("image,split\nimage.tif,train\nimage.tif,val\nimage.tif,test\n")
+
+    method = "geosave.ml.torch.tasks.pretraining.mim"
+    variables = ["red", "nir"]
+    model = {
+        "encoder": "small_cnn",
+        "decoder": "unet",
+        "in_channels": 2,
+        "input_size": 32,
+        "encoder_args": {"width": 4},
+        "decoder_args": {"decoder_channels": [16, 8, 4, 4]},
+    }
+    cli = LightningCLI(
+        subclass_mode_model=True,
+        subclass_mode_data=True,
+        auto_configure_optimizers=False,
+        save_config_callback=None,
+        seed_everything_default=0,
+        run=False,
+        args={
+            "model": {
+                "class_path": f"{method}.MIMModule",
+                "init_args": {"model": model, "variables": variables},
+            },
+            "data": {
+                "class_path": f"{method}.MIMDataModule",
+                "init_args": {
+                    "table": str(table),
+                    "raster_columns": ["image"],
+                    "variables": variables,
+                    "preprocessing_steps": [
+                        {
+                            "class_path": "geosave.ml.SelectBands",
+                            "init_args": {"targets": ["image"], "bands": variables},
+                        }
+                    ],
+                    "chipping": {"size": 32, "overlap": 8},
+                    "patch_size": 8,
+                    "batch_size": 2,
+                },
+            },
+            "trainer": {
+                "accelerator": "cpu",
+                "max_epochs": 1,
+                "logger": False,
+                "enable_progress_bar": False,
+                "enable_model_summary": False,
+                "enable_checkpointing": False,
+                "default_root_dir": str(tmp_path),
+            },
+        },
+    )
+    weight = next(cli.model.model.get_submodule("encoder").parameters())
+    before = weight.detach().clone()
+    cli.trainer.fit(cli.model, datamodule=cli.datamodule)
+
+    assert cli.trainer.global_step == 1
+    assert not torch.equal(before, weight)
+    assert torch.isfinite(cli.trainer.callback_metrics["train_loss"])
+    val_loss = cli.trainer.callback_metrics["val_loss"].item()
+    result = cli.trainer.test(cli.model, datamodule=cli.datamodule, verbose=False)
+    assert result[0]["test_loss"] == pytest.approx(val_loss)
+    pixels, _, _ = cli.datamodule.train_dataset[0]
+    np.testing.assert_allclose(pixels["image"][0], red[:, :32])
+
+    checkpoint = tmp_path / "mim.ckpt"
+    cli.trainer.save_checkpoint(checkpoint)
+    table.rename(tmp_path / "archived.csv")
+    module = MIMModule.load_from_checkpoint(checkpoint, weights_only=False)
+    data = MIMDataModule.load_from_checkpoint(checkpoint, weights_only=False)
+
+    segmenter = SemSegModule(EncoderDecoderConfig(**model), num_classes=3, nodata=255)
+    encoder = segmenter.model.get_submodule("encoder")
+    encoder.load_state_dict(module.model.get_submodule("encoder").state_dict())
+    torch.testing.assert_close(next(encoder.parameters()), weight)
+    assert segmenter.eval()(image=torch.ones(1, 2, 32, 32)).shape == (1, 3, 32, 32)
+
+    pipeline = data.create_pipeline(module.model)
+    release = tmp_path / "release"
+    pipeline.save_pretrained(release)
+    restored = Pipeline.from_pretrained(release, local_files_only=True)
+    inputs = PipelineData({"image": image})
+    expected = pipeline(inputs, device="cpu").prediction
+    prediction = restored(inputs, device="cpu").prediction
+    assert isinstance(prediction, xr.Dataset)
+    assert isinstance(expected, xr.Dataset)
+    xr.testing.assert_identical(prediction, expected)
+    assert list(prediction.data_vars) == variables
+    assert prediction.gs.geobox == grid

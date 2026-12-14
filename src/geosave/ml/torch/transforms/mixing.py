@@ -1,4 +1,4 @@
-"""Draw the boxes CutMix pastes between samples."""
+"""Draw rectangular masks for CutMix and mix samples within them."""
 
 from __future__ import annotations
 
@@ -7,8 +7,8 @@ import math
 import torch
 
 
-def cutmix_boxes(
-    batch: int,
+def draw_cutmix_masks(
+    batch_size: int,
     shape: tuple[int, int],
     *,
     p: float = 1.0,
@@ -16,13 +16,13 @@ def cutmix_boxes(
     ratio: tuple[float, float] = (0.3, 1 / 0.3),
     device: torch.device | str | None = None,
 ) -> torch.Tensor:
-    """Draw one random box per sample, as CutMix pastes it.
+    """Draw one random rectangular CutMix mask per sample.
 
     Pasting is left to the caller, so images, labels and pseudo-labels move
-    with the same box: ``torch.where(box, other, sample)``.
+    with the same mask in ``torch.where(mask, other, sample)``.
 
     Args:
-        batch: Number of boxes.
+        batch_size: Number of samples in the batch.
         shape: Height and width of the samples.
         p: Probability a sample gets a box; the others get an empty mask.
         scale: Range of the box area, as a fraction of the sample area.
@@ -31,15 +31,15 @@ def cutmix_boxes(
         device: Device of the returned masks.
 
     Returns:
-        Boolean ``(batch, height, width)`` masks, true inside each box.
+        Boolean ``(batch_size, height, width)`` masks, true inside each box.
 
     Examples:
-        >>> box = cutmix_boxes(len(image), image.shape[-2:], p=0.5)
-        >>> mixed = torch.where(box[:, None], image.roll(1, 0), image)
+        >>> masks = draw_cutmix_masks(len(image), image.shape[-2:], p=0.5)
+        >>> mixed = torch.where(masks[:, None], image.roll(1, 0), image)
     """
     height, width = shape
-    area = torch.empty(batch, device=device).uniform_(*scale) * height * width
-    log_ratio = torch.empty(batch, device=device).uniform_(
+    area = torch.empty(batch_size, device=device).uniform_(*scale) * height * width
+    log_ratio = torch.empty(batch_size, device=device).uniform_(
         math.log(ratio[0]), math.log(ratio[1])
     )
     aspect = log_ratio.exp()
@@ -47,8 +47,8 @@ def cutmix_boxes(
     # Box sides from area and aspect, kept inside the sample.
     box_height = (area * aspect).sqrt().round().clamp(1, height)
     box_width = (area / aspect).sqrt().round().clamp(1, width)
-    top = (torch.rand(batch, device=device) * (height - box_height + 1)).floor()
-    left = (torch.rand(batch, device=device) * (width - box_width + 1)).floor()
+    top = (torch.rand(batch_size, device=device) * (height - box_height + 1)).floor()
+    left = (torch.rand(batch_size, device=device) * (width - box_width + 1)).floor()
 
     rows = torch.arange(height, device=device)[None, :, None]
     columns = torch.arange(width, device=device)[None, None, :]
@@ -58,7 +58,8 @@ def cutmix_boxes(
     inside_columns = (columns >= left[:, None, None]) & (
         columns < (left + box_width)[:, None, None]
     )
-    drawn = torch.rand(batch, device=device) < p
+    drawn = torch.rand(batch_size, device=device) < p
+
     return inside_rows & inside_columns & drawn[:, None, None]
 
 
@@ -87,10 +88,17 @@ class CutMix(torch.nn.Module):
         """
         if not self.p:
             return (image, *targets)
+
         height, width = image.shape[-2:]
-        box = cutmix_boxes(len(image), (height, width), p=self.p, device=image.device)
+        masks = draw_cutmix_masks(
+            len(image), (height, width), p=self.p, device=image.device
+        )
+
         mixed = []
         for tensor in (image, *targets):
-            spread = box.reshape(len(box), *([1] * (tensor.ndim - 3)), *box.shape[-2:])
-            mixed.append(torch.where(spread, tensor.roll(1, 0), tensor))
+            broadcast_masks = masks.reshape(
+                len(masks), *([1] * (tensor.ndim - 3)), *masks.shape[-2:]
+            )
+            mixed.append(torch.where(broadcast_masks, tensor.roll(1, 0), tensor))
+
         return tuple(mixed)

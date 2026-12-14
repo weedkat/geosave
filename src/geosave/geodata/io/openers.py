@@ -1,4 +1,4 @@
-"""Open a raster or vector file by the format its suffix names."""
+"""Open a raster, vector or table file by the format its suffix names."""
 
 from __future__ import annotations
 
@@ -7,13 +7,15 @@ from pathlib import PurePath
 from typing import TYPE_CHECKING, Any, Literal, cast
 from urllib.parse import urlsplit
 
-from geosave.geodata.io.raster import geotiff, netcdf, zarr
-from geosave.geodata.io.vector import geoparquet, ogr
-
-from .storage import Location, StorageOptions
+from geosave.geodata.io import table
+from geosave.geodata.raster.io import geotiff, netcdf, zarr
+from geosave.geodata.vector.io import geoparquet, ogr
+from geosave.typing import StorageOptions, URLPath
 
 if TYPE_CHECKING:
-    from geosave.geodata.typing import Dataset, DataTree, GeoDataFrame
+    import pandas as pd
+
+    from geosave.typing import Dataset, DataTree, GeoDataFrame
 
 # The reader of each suffix, built from the suffixes each format module states.
 RASTER_OPENERS: dict[str, Callable[..., Dataset]] = {}
@@ -35,9 +37,15 @@ for _suffix in ogr.GEOPACKAGE_SUFFIXES:
 for _suffix in geoparquet.SUFFIXES:
     VECTOR_OPENERS[_suffix] = geoparquet.open_geoparquet
 
+TABLE_OPENERS: dict[str, Callable[..., pd.DataFrame]] = {}
+for _suffix in table.CSV_SUFFIXES:
+    TABLE_OPENERS[_suffix] = table.open_csv
+for _suffix in table.PARQUET_SUFFIXES:
+    TABLE_OPENERS[_suffix] = table.open_parquet
+
 
 def open_raster(
-    source: Location,
+    source: URLPath,
     *,
     group: str | None = None,
     chunks: int | Mapping[str, int] | Literal["auto"] | None = {},
@@ -48,16 +56,17 @@ def open_raster(
     """Open one raster file or one stored group as a Dataset.
 
     Args:
-        source: Path, URL, or UPath ending in .tif, .tiff, .jp2, .png, .zarr,
-            .nc, .nc4, or .cdf. Signed URL queries are preserved.
+        source: Path, URL, or UPath ending in .tif, .tiff, .jp2, .png, .jpg,
+            .jpeg, .zarr, .nc, .nc4, or .cdf. Signed URL queries are preserved.
         group: Zarr or NetCDF group path; None opens the root group.
             Child groups are not opened. Other formats do not accept a group.
         chunks: Dask chunk sizes: {} (default) uses backend-preferred chunks,
             "auto" uses Dask's target sizes, an integer or dimension mapping
             requests sizes, and None uses backend lazy indexing without Dask.
             Coordinate indexes may still be read eagerly.
-        mask_and_scale: False (default) retains stored numbers; True decodes
-            missing values, scale_factor and add_offset into physical values.
+        mask_and_scale: False (default) retains stored numbers. True masks
+            nodata values and applies `scale_factor` and `add_offset`.
+            Separate GDAL mask bands are ignored in both modes.
         storage_options: Filesystem configuration listed below. None uses the
             UPath's options and backend credential discovery.
         **options: Format-specific opening options listed below. Omitted keys
@@ -71,9 +80,13 @@ def open_raster(
 
     Raises:
         ValueError: Unsupported format or incompatible backend option.
-        TypeError: A sequence is supplied instead of one location.
+        TypeError: A sequence is supplied instead of one path or URL.
 
-    GeoTIFF / COG, JPEG2000 and PNG options:
+    Warns:
+        UnreadMaskWarning: A GDAL mask band marks missing pixels. Read the
+            mask with Rasterio to exclude those pixels.
+
+    GeoTIFF / COG, JPEG2000, PNG and JPEG options:
         parse_coordinates (bool | None): Generate spatial coordinates from the file's
             transform. None lets rioxarray decide for the stored grid.
         cache (bool | None): Cache accessed pixels as NumPy arrays. None lets rioxarray
@@ -251,7 +264,7 @@ def open_raster(
         raise TypeError(
             "open_raster reads one file or store; files laid out across dates or bands "
             "read back through the catalog published with them "
-            "(stac.load_dataset(rows.stac.to_items(), ...)), or open each file on its own"
+            "(gs.stac.load_dataset(rows.stac.to_items(), ...)), or open each file on its own"
         )
     opener = find_opener(source, RASTER_OPENERS)
     if group is not None:
@@ -268,7 +281,7 @@ def open_raster(
 
 
 def open_raster_tree(
-    source: Location,
+    source: URLPath,
     *,
     chunks: int | Mapping[str, int] | Literal["auto"] | None = {},
     mask_and_scale: bool = False,
@@ -295,7 +308,7 @@ def open_raster_tree(
 
     Raises:
         ValueError: Unsupported format or incompatible backend option.
-        TypeError: A sequence is supplied instead of one location.
+        TypeError: A sequence is supplied instead of one path or URL.
 
     Examples:
         >>> tree = open_raster_tree("scene.zarr")
@@ -314,7 +327,7 @@ def open_raster_tree(
 
 
 def open_vector(
-    source: Location,
+    source: URLPath,
     *,
     columns: Sequence[str] | None = None,
     bbox: tuple[float, float, float, float] | None = None,
@@ -506,10 +519,34 @@ def open_vector(
     return cast("GeoDataFrame", frame)
 
 
+def open_table(
+    source: URLPath, *, storage_options: StorageOptions | None = None
+) -> pd.DataFrame:
+    """Open one CSV or Parquet table as a pandas DataFrame, by its suffix.
+
+    For a table without geometry, such as the image and label paths a
+    training task reads; a table with geometry opens with `open_vector`.
+
+    Args:
+        source: Path or URL of a `.csv` or `.parquet` file.
+        storage_options: Filesystem options for a remote URL.
+
+    Raises:
+        ValueError: The suffix is neither `.csv` nor `.parquet`.
+
+    Examples:
+        >>> tiles = gs.open_table("data/tiles.csv")
+        >>> tiles.columns.tolist()
+        ['image', 'label', 'split']
+    """
+    opener = find_opener(source, TABLE_OPENERS)
+    return opener(source, storage_options=storage_options)
+
+
 def find_opener[T](
-    source: Location, openers: Mapping[str, Callable[..., T]]
+    source: URLPath, openers: Mapping[str, Callable[..., T]]
 ) -> Callable[..., T]:
-    """Pick the reader of the format a location's suffix names.
+    """Pick the reader of the format a path's suffix names.
 
     Args:
         source: Path or URL; a URL's query and fragment are not its suffix.

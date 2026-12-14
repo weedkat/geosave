@@ -1,19 +1,52 @@
-# Reference
+# API reference
 
-Generated from the code. Each page is one public namespace.
+Use `import geosave as gs`. Functions such as `gs.open_raster` live on
+the package. Methods such as `scene.gs.crop` depend on the type of
+`scene`. For an example you can run from scratch, see the
+[guides by task](../guides/index.md).
 
-| Namespace | Import | Holds |
-| --- | --- | --- |
-| [geosave](geosave.md) | `import geosave as gs` | open, place, search, sample, explore |
-| [Accessors](accessors.md) | `.gs`, `.stac` | methods on rasters, vectors and catalogs |
-| [gs.io](io.md) | `gs.io` | readers and writers per format |
-| [gs.stac](stac.md) | `gs.stac` | STAC search, loading, publishing, catalogs |
-| [gs.features](features.md) | `gs.features` | spectral indices and masks |
-| [gs.attrs](attrs.md) | `gs.attrs` | attr groups |
-| [geosave.errors](errors.md) | `from geosave.errors import ...` | exceptions and warnings |
-| [geosave.typing](typing.md) | `from geosave.typing import ...` | types for hints |
-| [geosave.ml](ml.md) | `from geosave.ml import ...` | Pipeline and its stages |
-| [geosave.ml.torch](ml-torch.md) | `from geosave.ml.torch import ...` | ModelChain, registry, predictors, metrics, optimizers, augmentation, callbacks |
-| [Modules](modules.md) | `from geosave.ml.torch.model.modules import ...` | encoders, decoders, heads |
-| [Training tasks](tasks.md) | `geosave.ml.torch.tasks.<task>.<method>` | LightningModule, DataModule and datasets per method |
-| [CLI](cli.md) | `geosave create` | workspace creation |
+## Find a call
+
+| Task | Public call |
+| --- | --- |
+| Open a raster as a Dataset | [`gs.open_raster`](geosave.md#geosave.open_raster) |
+| Open groups as a DataTree | [`gs.open_raster_tree`](geosave.md#geosave.open_raster_tree) |
+| Read features as a GeoDataFrame | [`gs.open_vector`](geosave.md#geosave.open_vector) |
+| Read a CSV or Parquet training table | [`gs.open_table`](geosave.md#geosave.open_table) |
+| Define a region and load images | [`gs.GeoRegion.from_bbox`](geosave.md#geosave.GeoRegion.from_bbox) · [`Sentinel2L2A.load`](products.md#geosave.geodata.products.Sentinel2L2A.load) |
+| Inspect band names and grid | [`scene.gs.variable_names`](accessors.md#geosave.geodata.raster.dataset.GeoDataset.variable_names) · [`scene.gs.geobox`](accessors.md#geosave.geodata.raster.dataset.GeoDataset.geobox) |
+| Decode and align bands | [`scene.gs.mask_and_scale`](accessors.md#geosave.geodata.raster.dataset.GeoDataset.mask_and_scale) · [`scene.gs.reproject`](accessors.md#geosave.geodata.raster.dataset.GeoDataset.reproject) |
+| Map vegetation as a DataArray | [`gs.features.ndvi`](features.md#geosave.geodata.raster.features.ndvi) |
+| Save a Cloud Optimized GeoTIFF | [`gs.io.write_cog`](io.md#geosave.geodata.io.write_cog) |
+| Publish one date or many | [`gs.stac.raster.publish_items`](stac.md#geosave.geodata.stac.raster.publish_items) · [`series.gs.publish_items`](accessors.md#geosave.geodata.raster.dataset.GeoDataset.publish_items) |
+| Cut chips and merge outputs | [`gs.RasterChipper`](geosave.md#geosave.RasterChipper) · [`gs.RasterMerger.merge`](geosave.md#geosave.RasterMerger.merge) |
+| Run a release and get a Dataset or GeoDataFrame | [`Pipeline.__call__`](ml.md#geosave.ml.Pipeline.__call__) · [`PipelineData.prediction`](ml.md#geosave.ml.PipelineData.prediction) |
+
+## Browse by object
+
+- **Raster** — [Dataset](accessors.md#dataset-gs), [DataArray](accessors.md#dataarray-gs)
+  or [DataTree](accessors.md#datatree-gs).
+- **Vector** — [GeoDataFrame](accessors.md#geodataframe-gs) or [a single row](accessors.md#row-gs).
+- **STAC** — [Catalog table](accessors.md#geodataframe-stac) or [one Item row](accessors.md#row-stac).
+
+## Browse by namespace
+
+| Namespace | What to look up |
+| --- | --- |
+| [`geosave`](geosave.md) | Openers, regions, STAC queries, sampling, statistics and Explorer |
+| [`gs.io`](io.md) | Format-specific readers, writers and options |
+| [`gs.products`](products.md) | Sentinel products, STAC collections and custom raster products |
+| [`gs.stac`](stac.md) | Search, loading, stamps, Items and catalogs |
+| [`gs.features`](features.md) | Spectral indices and masks |
+| [`gs.attrs`](attrs.md) | Metadata groups, class legends and packing |
+| [`geosave.errors`](errors.md) · [`geosave.typing`](typing.md) | Exceptions, warnings and type hints |
+| [`geosave.ml`](ml.md) | Pipeline, stages and run data |
+| [`geosave.ml.torch`](ml-torch.md) | ModelChain, registry, predictors, metrics, transforms, loss and optimizers |
+| [Model modules](modules.md) | Encoders, decoders, heads and whole models |
+| [Training tasks](tasks.md) | Task-specific Lightning modules, data modules and datasets |
+| [CLI](cli.md) | Create a workspace with `geosave create` |
+
+Search for the function or method name, such as `write_cog` or `reproject`.
+For a method shared by several types, check the object heading before copying
+its parameters. [Trace a call to its implementation](../walkthrough.md)
+when working from a checkout.

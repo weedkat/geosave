@@ -1,20 +1,18 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 import torch
 import torch.nn as nn
 from huggingface_hub import hf_hub_download
 
-from geosave.ml.torch.model.chain.registry import MODULES
+from geosave.geodata.raster.context.typing import Centroid, Hour, Week
 from geosave.ml.torch.model.chain.published import Published
+from geosave.ml.torch.model.chain.registry import MODULES
 from geosave.ml.torch.typing import (
-    Centroid,
     FeatureMap,
-    Hour,
     Image,
     PrefixTokens,
-    Week,
 )
 
 if TYPE_CHECKING:
@@ -73,11 +71,11 @@ _WEEK_PERIOD = 52.0
 _HOUR_PERIOD = 24.0
 
 
-def _normalize_time(time: torch.Tensor) -> torch.Tensor:
-    """Raw (iso_week, hour) -> Clay's own sin/cos week+hour position encoding.
+def _encode_time(time: torch.Tensor) -> torch.Tensor:
+    """Encode the ISO week and hour as sine and cosine pairs.
 
     Args:
-        time: (B, 2) float, (iso_week [1-52], hour [0-23]).
+        time: (B, 2) float, (ISO week, hour).
 
     Returns:
         (B, 4) float — (sin(week), cos(week), sin(hour), cos(hour)).
@@ -95,8 +93,8 @@ def _normalize_time(time: torch.Tensor) -> torch.Tensor:
     )
 
 
-def _normalize_latlon(latlon: torch.Tensor) -> torch.Tensor:
-    """Raw (lat, lon) degrees -> Clay's own sin/cos location encoding.
+def _encode_latlon(latlon: torch.Tensor) -> torch.Tensor:
+    """Encode latitude and longitude as sine and cosine pairs.
 
     Args:
         latlon: (B, 2) float, (lat, lon) in degrees.
@@ -124,17 +122,18 @@ def default_out_indices(depth: int) -> list[int]:
 
 
 def build_clay(
-    model_name: str,
+    weights: str,
     pretrained: bool = False,
     checkpoint_path: str | None = None,
 ) -> Encoder:
     """Build a Clay v1.5 `Encoder` for one architecture size, optionally with real weights.
 
     Args:
-        model_name: key of `MODEL_SPECS`.
+        weights: Pretrained weights by name, which also fix the architecture
+            size; a key of `MODEL_SPECS`.
         pretrained: load real Clay v1.5 weights onto the built `Encoder`, from
             `checkpoint_path` if given, else HF Hub via `MODEL_SOURCE`. Only
-            `model_name`s in `MODEL_SOURCE` have a published checkpoint.
+            `weights` names in `MODEL_SOURCE` have a published checkpoint.
         checkpoint_path: local ckpt path (same format as the HF one — a
             PyTorch Lightning checkpoint with a `state_dict` key). `None`
             fetches from HF Hub. Ignored if `pretrained` is `False`.
@@ -145,21 +144,21 @@ def build_clay(
         blocks to hook), not part of building the architecture itself.
 
     Raises:
-        ValueError: `model_name` not in `MODEL_SPECS`, or `pretrained` is
-            `True` without a local checkpoint and `model_name` has no entry
+        ValueError: `weights` not in `MODEL_SPECS`, or `pretrained` is
+            `True` without a local checkpoint and `weights` has no entry
             in `MODEL_SOURCE`.
     """
-    if model_name not in MODEL_SPECS:
+    if weights not in MODEL_SPECS:
         raise ValueError(
-            f"{model_name!r} not in MODEL_SPECS; must be one of {list(MODEL_SPECS)}"
+            f"{weights!r} not in MODEL_SPECS; must be one of {list(MODEL_SPECS)}"
         )
-    if pretrained and checkpoint_path is None and model_name not in MODEL_SOURCE:
+    if pretrained and checkpoint_path is None and weights not in MODEL_SOURCE:
         raise ValueError(
-            f"{model_name!r} has no published checkpoint; pretrained=True only "
+            f"{weights!r} has no published checkpoint; pretrained=True only "
             f"works for {list(MODEL_SOURCE)}"
         )
 
-    spec = MODEL_SPECS[model_name]
+    spec = MODEL_SPECS[weights]
     # TerraTorch loads Lightning, so registering this class must not import it.
     from terratorch.models.backbones.clay_v15.model import Encoder
 
@@ -177,7 +176,7 @@ def build_clay(
     if pretrained:
         path = checkpoint_path
         if path is None:
-            source = MODEL_SOURCE[model_name]
+            source = MODEL_SOURCE[weights]
             path = hf_hub_download(
                 repo_id=source["repo_id"], filename=source["filename"]
             )
@@ -200,8 +199,6 @@ class BaseClay(nn.Module):
     what their forward reads, so they are siblings with one construction.
     """
 
-    returns = ("pyramid", "prefix_tokens")
-
     pyramid_channels: Published[list[int]]
     pyramid_strides: Published[list[int]]
     input_size: Published[int | tuple[int, int]]
@@ -212,42 +209,43 @@ class BaseClay(nn.Module):
     def __init__(
         self,
         *,
-        model_name: str = "clay_v15_large",
-        in_channels: int,
-        input_size: int | tuple[int, int] = 224,
-        waves: list[float],
-        gsd: float,
+        weights: str = "clay_v15_large",
         pretrained: bool = False,
         checkpoint_path: str | None = None,
+        in_channels: int,
+        input_size: int | tuple[int, int] = 224,
         out_indices: list[int] | None = None,
+        waves: list[float],
+        gsd: float,
     ):
         """Build a Clay v1.5 encoder, wavelength-conditioned on caller-supplied band stats.
 
         Args:
-            model_name: must be a key of module-level `MODEL_SPECS`. Only
+            weights: Pretrained weights by name, which also fix the
+                architecture size; a key of module-level `MODEL_SPECS`. Only
                 `'clay_v15_large'` has a published checkpoint.
+            pretrained: load real Clay v1.5 weights (from `checkpoint_path`, or
+                HF Hub if `None`) onto the built encoder. Only `weights` names in
+                `MODEL_SOURCE` have a published checkpoint.
+            checkpoint_path: optional local ckpt path; ``None`` fetches from HF Hub.
+                Ignored if `pretrained` is ``False``.
             in_channels: Number of input bands, matching `waves`.
             input_size: input spatial size in pixels; `int` or `(h, w)`. Must
                 be square (`h == w`) — Clay's patch grid assumes it — and
-                evenly divisible by `model_name`'s patch size.
+                evenly divisible by `weights`' patch size.
+            out_indices: which transformer blocks to return features from. `None`
+                picks even quarters of `weights`' depth (see `build_clay`).
             waves: per-band wavelength in µm, length `in_channels`, ordered
                 like the input tensor's channels.
             gsd: ground sample distance in meters, this instance's default
                 (per-call override via `forward`'s own `gsd` param still works).
-            pretrained: load real Clay v1.5 weights (from `checkpoint_path`, or
-                HF Hub if `None`) onto the built encoder. Only `model_name`s in
-                `MODEL_SOURCE` have a published checkpoint.
-            checkpoint_path: optional local ckpt path; ``None`` fetches from HF Hub.
-                Ignored if `pretrained` is ``False``.
-            out_indices: which transformer blocks to return features from. `None`
-                picks even quarters of `model_name`'s depth (see `build_clay`).
 
         Raises:
-            ValueError: `model_name` not in `MODEL_SPECS`; `waves` doesn't have
+            ValueError: `weights` not in `MODEL_SPECS`; `waves` doesn't have
                 exactly `in_channels` values; `input_size` isn't square or
-                isn't evenly divisible by `model_name`'s patch size; or
+                isn't evenly divisible by `weights`' patch size; or
                 `pretrained` is `True` with no published checkpoint for
-                `model_name` (see `MODEL_SOURCE`).
+                `weights` (see `MODEL_SOURCE`).
         """
         super().__init__()
         if len(waves) != in_channels:
@@ -262,8 +260,12 @@ class BaseClay(nn.Module):
             raise ValueError(f"input_size must be square, got {height}x{width}")
 
         self.encoder = build_clay(
-            model_name, pretrained=pretrained, checkpoint_path=checkpoint_path
+            weights, pretrained=pretrained, checkpoint_path=checkpoint_path
         )
+
+        # The pyramid is read before the final norm, which then gets no
+        # gradient; DistributedDataParallel refuses a trainable parameter without one.
+        self.encoder.transformer.norm.requires_grad_(False)
 
         dim: int = self.encoder.dim
         patch_size: int = self.encoder.patch_size
@@ -271,9 +273,9 @@ class BaseClay(nn.Module):
 
         if height % patch_size != 0:
             raise ValueError(
-                f"input_size {height} not evenly divisible by {model_name}'s patch_size {patch_size}"
+                f"input_size {height} not evenly divisible by {weights}'s patch_size {patch_size}"
             )
-        self.grid = height // patch_size
+        self.patches_per_side = height // patch_size
 
         self.out_indices = (
             list(out_indices) if out_indices is not None else default_out_indices(depth)
@@ -298,13 +300,9 @@ class BaseClay(nn.Module):
 
         Args:
             image: (B, C, H, W) input tensor, C == this instance's `in_channels`.
-            time: (B, 2) float32 — raw `(iso_week, hour)`, normalized internally
-                (`_normalize_time`) into Clay's own sin/cos position encoding.
-                `None` fills zeros (no time signal fed to the model).
-            latlon: (B, 2) float32 — raw `(lat, lon)` in degrees, normalized
-                internally (`_normalize_latlon`) into Clay's own sin/cos
-                position encoding. `None` fills zeros (no location signal fed
-                to the model).
+            time: (B, 2) float32 `(iso_week, hour)`. None uses a zero time encoding.
+            latlon: (B, 2) float32 `(lat, lon)` in degrees. None uses a zero
+                location encoding.
             gsd: scalar float32 — ground sample distance in meters. `None` uses
                 `self.gsd` (this instance's constructor-time `gsd`).
             waves: (C,) float32 — per-band wavelength in µm, ordered like
@@ -326,16 +324,17 @@ class BaseClay(nn.Module):
             >>> encoded, *_ = clay.encode(image, time=time, latlon=latlon)
         """
         batch_size = image.shape[0]
-        time = (
-            _normalize_time(time)
+        time_encoding = (
+            _encode_time(time)
             if time is not None
             else torch.zeros(batch_size, 4, device=image.device, dtype=image.dtype)
         )
-        latlon = (
-            _normalize_latlon(latlon)
+        location_encoding = (
+            _encode_latlon(latlon)
             if latlon is not None
             else torch.zeros(batch_size, 4, device=image.device, dtype=image.dtype)
         )
+
         if gsd is None:
             gsd = self.gsd
         if waves is None:
@@ -343,15 +342,15 @@ class BaseClay(nn.Module):
 
         datacube = {
             "pixels": image,  # (B, C, H, W)
-            "time": time,  # (B, 4)
-            "latlon": latlon,  # (B, 4)
+            "time": time_encoding,  # (B, 4)
+            "latlon": location_encoding,  # (B, 4)
             "gsd": gsd,  # scalar
             "waves": waves,  # (C,)
         }
         return self.encoder(datacube)
 
     def _tokens_to_spatial(self, x: torch.Tensor) -> torch.Tensor:
-        """(B, L, D) patch tokens (no CLS) -> (B, D, H, W), `self.grid` precomputed at construction.
+        """(B, L, D) patch tokens (no CLS) -> (B, D, H, W), `self.patches_per_side` precomputed at construction.
 
         Args:
             x: (B, L, D) patch tokens, CLS already stripped.
@@ -361,7 +360,7 @@ class BaseClay(nn.Module):
         """
         b, _, dim = x.shape  # (B, L, D)
         return x.transpose(1, 2).reshape(
-            b, dim, self.grid, self.grid
+            b, dim, self.patches_per_side, self.patches_per_side
         )  # (B, L, D) -> (B, D, L) -> (B, D, H, W)
 
     def _extract_pyramid(
@@ -381,37 +380,35 @@ class BaseClay(nn.Module):
             (pyramid, prefix_tokens) — list of per-level (B, D, H, W) feature
             maps, list of per-level (B, 1, D) CLS tokens.
         """
-        target_modules = {
-            self.encoder.transformer.get_submodule(f"layers.{i}.1"): i
-            for i in self.out_indices
+        index_by_module = {
+            self.encoder.transformer.get_submodule(f"layers.{index}.1"): index
+            for index in self.out_indices
         }
-        captured: dict[int, torch.Tensor] = {}
+        tokens_by_block: dict[int, torch.Tensor] = {}
 
-        def hook(
+        def capture_tokens(
             module: nn.Module, hook_input: tuple, hook_output: torch.Tensor
         ) -> None:
-            captured[target_modules[module]] = (
-                hook_input[0] + hook_output
-            )  # ff(x) + x, true post-residual value
+            # The residual connection sits outside the hooked feed-forward layer.
+            tokens_by_block[index_by_module[module]] = hook_input[0] + hook_output
 
-        hooks = [module.register_forward_hook(hook) for module in target_modules]
+        hook_handles = [
+            module.register_forward_hook(capture_tokens) for module in index_by_module
+        ]
         try:
-            self.encode(
-                image, time=time, latlon=latlon
-            )  # (B, 1+L, D) per hooked block, discarded -- hooks captured what we need
+            self.encode(image, time=time, latlon=latlon)
         finally:
-            for h in hooks:
-                h.remove()
+            for handle in hook_handles:
+                handle.remove()
 
-        features = [
-            captured[i] for i in self.out_indices
-        ]  # list[len(out_indices)] of (B, 1+L, D), CLS at idx 0
+        selected_tokens = [tokens_by_block[index] for index in self.out_indices]
         prefix_tokens: list[torch.Tensor | None] = [
-            f[:, :1, :] for f in features
-        ]  # list of (B, 1, D) -- CLS only
+            tokens[:, :1, :] for tokens in selected_tokens
+        ]
         pyramid = [
-            self._tokens_to_spatial(f[:, 1:, :]) for f in features
-        ]  # list of (B, D, H, W)
+            self._tokens_to_spatial(tokens[:, 1:, :]) for tokens in selected_tokens
+        ]
+
         return pyramid, prefix_tokens
 
 
@@ -422,6 +419,9 @@ class Clay(BaseClay):
     Clay receives zeros for location and time; `ClayTL` reads them from the
     batch.
     """
+
+    inputs: ClassVar[tuple[str, ...]] = ("image",)
+    outputs: ClassVar[tuple[str, ...]] = ("pyramid", "prefix_tokens")
 
     def forward(self, image: Image) -> tuple[list[FeatureMap], list[PrefixTokens]]:
         """Extract multi-scale intermediate features from the ViT.
@@ -440,17 +440,19 @@ class Clay(BaseClay):
 class ClayTL(BaseClay):
     """Clay v1.5 encoder conditioned on band wavelengths, location and time.
 
-    It reads them from the batch's `centroid`, `week` and `hour`, as
-    `DataTree.gs.to_tensor(context=...)` with the readers of the same names
-    writes them, after DataLoader collation. Construction matches `Clay`.
+    It reads them as `Centroid`, `Week` and `Hour` context, whose readers a
+    predictor selects by those types. Construction matches `Clay`.
     """
+
+    inputs: ClassVar[tuple[str, ...]] = ("image", "centroid", "week", "hour")
+    outputs: ClassVar[tuple[str, ...]] = ("pyramid", "prefix_tokens")
 
     def forward(
         self,
         image: Image,
-        centroid: Centroid,
-        week: Week,
-        hour: Hour,
+        centroid: Centroid[torch.Tensor],
+        week: Week[torch.Tensor],
+        hour: Hour[torch.Tensor],
     ) -> tuple[list[FeatureMap], list[PrefixTokens]]:
         """Extract multi-scale intermediate features, conditioned on time/location.
 

@@ -1,0 +1,1 @@
+"""Copernicus Sentinel collections."""

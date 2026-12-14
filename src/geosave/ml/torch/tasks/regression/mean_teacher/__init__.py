@@ -1,7 +1,6 @@
-"""Mean Teacher regression: an EMA teacher's weak-view values supervise strong views."""
+"""Mean Teacher regression: an EMA teacher's weak-view values supervise strong views. Not implemented yet."""
 
-from .datamodule import DataModule, TrainingBatch
-from .dataset import UnlabeledDataset
+from .datamodule import DataModule
 from .module import Module
 
-__all__ = ["DataModule", "Module", "TrainingBatch", "UnlabeledDataset"]
+__all__ = ["DataModule", "Module"]

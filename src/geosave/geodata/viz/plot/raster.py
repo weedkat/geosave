@@ -5,22 +5,33 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, cast
 
 import holoviews as hv
-import hvplot.xarray  # noqa: F401  — registers .hvplot on xarray
 import numpy as np
 
-from geosave.geodata.core.conventions import (
+from geosave.geodata.conventions import (
     BAND_DIMENSION,
     TIME_COORDINATE,
 )
-from geosave.geodata.viz.colors import DEFAULT_CMAP, stretch_channels
+from geosave.geodata.viz.contrast import DEFAULT_CMAP, stretch_channels
 
 if TYPE_CHECKING:
-    import geosave.geodata.attrs as attrs
-    from collections.abc import Callable, Sequence
+    import geosave.geodata.raster.attrs as attrs
+    from collections.abc import Callable, Hashable, Sequence
 
     import xarray as xr
     from matplotlib.collections import PathCollection
     from holoviews.plotting.mpl.element import OverlayPlot
+
+# Percent of matplotlib's default figure size a panel draws at.
+FIGURE_SIZE = 150
+
+# Projected coordinates are long, so few ticks fit; they print whole, without
+# an offset such as `1e6` above the axis.
+AXIS_OPTIONS = {
+    "xticks": 4,
+    "yticks": 4,
+    "xformatter": "%d",
+    "yformatter": "%d",
+}
 
 
 def draw_raster(
@@ -68,18 +79,20 @@ def draw_raster(
         >>> draw_raster(ds, "ndvi", cmap="YlGn")
         >>> draw_raster(ds, rgb=("B08", "B04", "B03"), clim=(0.0, 0.3))
     """
-    band, rgb = _choose_variables(raster, band, rgb)
-    if xlabel is None:
+    band_name, rgb = _choose_variables(raster, band, rgb)
+
+    # Only a raster with a CRS has a place to name.
+    if xlabel is None and raster.gs.crs is not None:
         place = raster.gs.region.locate()
         xlabel = place.to_address() if place is not None else None
 
     y, x = cast("tuple[str, str]", raster.gs.spatial_dims)
-    flags = None if band is None else raster[band].gs.flags
-    has_classes = flags is not None and bool(flags.classes)
+    flags = None if band_name is None else raster[band_name].gs.flags
+    has_classes = flags is not None and bool(flags.class_map)
 
     # A band without classes draws through its colormap
-    if band is not None and not has_classes:
-        values = raster[band]
+    if band_name is not None and not has_classes:
+        values = raster[band_name]
         plot = _draw_dates(
             values,
             lambda frame: frame.hvplot.image(
@@ -90,7 +103,7 @@ def draw_raster(
                 colorbar=True,
                 data_aspect=1,
                 title="",
-            ),
+            ).opts(**AXIS_OPTIONS, backend="matplotlib"),
         )
         return _add_captions(plot, raster, cols=cols, title=title, xlabel=xlabel)
 
@@ -106,8 +119,8 @@ def draw_raster(
         )
 
     # Classes take their legend's colours; a composite stretches once for every date
-    if has_classes:
-        channels = raster[cast("str", band)].gs.colorize()
+    if band_name is not None:
+        channels = raster[band_name].gs.colorize()
     else:
         channels = stretch_channels(
             raster[list(cast("tuple", rgb))].gs.to_array(), clim
@@ -116,10 +129,10 @@ def draw_raster(
         channels,
         lambda frame: frame.hvplot.rgb(
             x=x, y=y, bands=BAND_DIMENSION, data_aspect=1, title=""
-        ),
+        ).opts(**AXIS_OPTIONS, backend="matplotlib"),
     )
-    if has_classes:
-        plot = plot * _draw_swatches(raster[cast("str", band)])
+    if band_name is not None:
+        plot = plot * _draw_swatches(raster[band_name])
         plot.opts(
             hv.opts.Overlay(
                 legend_position="right", hooks=[_share_legend], backend="matplotlib"
@@ -129,8 +142,8 @@ def draw_raster(
 
 
 def _choose_variables(
-    raster: xr.Dataset, band: str | None, rgb: tuple[str, str, str] | None
-) -> tuple[str | None, tuple[str, str, str] | None]:
+    raster: xr.Dataset, band: Hashable | None, rgb: tuple[str, str, str] | None
+) -> tuple[Hashable | None, tuple[str, str, str] | None]:
     """Return the band or composite to draw: the one named, the sole variable, or the recorded composite.
 
     Raises:
@@ -140,26 +153,30 @@ def _choose_variables(
     """
     if band is not None and rgb is not None:
         raise ValueError("name a band or a composite, not both")
+
     if band is None and rgb is None:
-        variables = list(raster.gs.variables)
-        if len(variables) == 1:
-            band = variables[0]
+        variable_names = list(raster.data_vars)
+        if len(variable_names) == 1:
+            band = variable_names[0]
         else:
             rgb = raster.gs.rgb
+
         if band is None and rgb is None:
             raise ValueError(
-                f"this raster holds {variables} and records no composite; name "
+                f"this raster holds {variable_names} and records no composite; name "
                 f"one band, ds.gs.plot('ndvi'), or a composite, "
                 f"ds.gs.plot(rgb=('B04', 'B03', 'B02')), or record one with "
                 f"ds.gs.write_rgb('B04', 'B03', 'B02')"
             )
+
     drawn = [band] if band is not None else list(cast("tuple", rgb))
     missing = [name for name in drawn if name not in raster.data_vars]
     if missing:
         raise KeyError(
             f"{missing} are not data variables of this raster; it carries "
-            f"{list(raster.gs.variables)}"
+            f"{list(raster.data_vars)}"
         )
+
     return band, rgb
 
 
@@ -181,14 +198,14 @@ def _draw_dates(
 def _draw_swatches(band: xr.DataArray) -> hv.Overlay:
     """Return a legend entry per class: its name beside a square of its colour."""
     flags = cast("attrs.CFFlags", band.gs.flags)
-    colors = cast("dict[int, str]", band.gs.class_colors)
+    color_map = cast("dict[int, str]", band.gs.color_map)
     # A point off the axes carries each entry; the legend shows its marker
     return hv.Overlay(
         [
             hv.Points([(np.nan, np.nan)], label=name).opts(
-                color=colors[class_id], marker="s", s=80, backend="matplotlib"
+                color=color_map[class_id], marker="s", s=80, backend="matplotlib"
             )
-            for class_id, name in (flags.classes or {}).items()
+            for class_id, name in (flags.class_map or {}).items()
         ]
     )
 
@@ -244,7 +261,10 @@ def _add_captions(
         caption_lines = [] if time_label is None else [time_label]
         if xlabel:
             caption_lines.append(xlabel)
-        options: dict[str, object] = {"show_title": title is not None}
+        options: dict[str, object] = {
+            "show_title": title is not None,
+            "fig_size": FIGURE_SIZE,
+        }
         if title is not None:
             options["title"] = title
         if caption_lines:

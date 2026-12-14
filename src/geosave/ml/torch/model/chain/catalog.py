@@ -8,10 +8,10 @@ from dataclasses import dataclass
 import pandas as pd
 import torch.nn as nn
 
-from .chain import check_chain
-from .signature import format_forward, read_forward_inputs, read_returns
 from .published import read_published
 from .registry import MODULES
+from .signature import format_forward, read_forward_inputs, read_return_hints
+from .spec import resolve_names
 
 
 @dataclass(frozen=True)
@@ -21,6 +21,8 @@ class ModuleRow:
     family: str
     name: str
     cls: str
+    inputs: str
+    outputs: str
     forward: str
     publishes: str
     requires: str
@@ -35,29 +37,29 @@ class ConnectionRow:
     values: str
 
 
-def list_models(name: str | None = None) -> pd.DataFrame:
-    """List the registered models, or what connects to one of them.
+def list_modules(name: str | None = None) -> pd.DataFrame:
+    """List the registered modules, or what connects to one of them.
 
     Args:
-        name: A model's registered name. None lists every model.
+        name: A module's registered name. None lists every module.
 
     Returns:
         With no name, one row per registered name, indexed by `family`
         (`encoder`, `decoder`, `head`, `monolith`, or `custom` for a class
-        registered outside the library) and `name`: its `class`; `forward`,
-        what it reads and returns; `publishes`, what later modules can take;
-        and `requires`, the arguments a caller must give. With a name, one
-        row per model that can run right `before` or `after` it, with the
-        `values` passed between them: the names the later model reads from
-        what the earlier one returns, by name and type hint. Names neither
-        returns, such as `centroid`, are chain inputs.
+        registered outside the library) and `name`: its `class`; `inputs`
+        and `outputs`, the chain names of the values it reads and writes;
+        `forward`, their type hints; `publishes`, what later modules can
+        take; and `requires`, the arguments a caller must give.
+        With a name, one row per module that can run right `before` or
+        `after` it, with the `values` passed between them: the names the
+        later module reads that the earlier one writes, with the same hint.
 
     Examples:
-        >>> list_models().loc[("encoder", "dinov3"), "forward"]
-        'forward(image) -> pyramid, prefix_tokens'
-        >>> list_models().loc["head"].index
+        >>> list_modules().loc[("decoder", "unet"), ["inputs", "outputs"]].tolist()
+        ['pyramid', 'feature_map']
+        >>> list_modules().loc["head"].index
         Index(['classification', 'regression', 'segmentation'], dtype='object', name='name')
-        >>> list_models("unet")
+        >>> list_modules("unet")
                                   values
         position name
         before   clay             pyramid
@@ -82,11 +84,15 @@ def build_module_table() -> pd.DataFrame:
         for name, cls in MODULES.items():
             if MODULES.find_family(cls) != family:
                 continue
+
+            read, written = resolve_names(cls, None, None)
             rows.append(
                 ModuleRow(
                     family=family,
                     name=name,
                     cls=cls.__name__,
+                    inputs=", ".join(read),
+                    outputs=", ".join(written),
                     forward=format_forward(cls),
                     publishes=", ".join(read_published(cls)),
                     requires=", ".join(find_required_arguments(cls, published)),
@@ -116,24 +122,32 @@ def build_connection_table(name: str) -> pd.DataFrame:
 
 
 def find_passed_names(previous: type[nn.Module], cls: type[nn.Module]) -> list[str]:
-    """Return the names `cls` reads from what `previous` returns, when the two form a chain.
+    """Return the names `cls` reads that `previous` writes, each with the same type hint.
+
+    `cls` can run right after `previous` when it reads only values
+    `previous` writes, or chain inputs `previous` itself reads, such as the
+    image; both by their declared names.
 
     Returns:
-        The names, in `cls`'s parameter order; none when the two do not form a
-        chain or `cls` reads nothing `previous` returns.
+        The names passed, in `cls`'s reading order; none when `cls` reads a
+        value `previous` neither writes nor reads, or none it writes.
     """
-    classes = {"previous": previous, "next": cls}
-    own_names = {"previous": None, "next": None}
-    try:
-        check_chain(classes, own_names, own_names)
-    except TypeError:
-        return []
+    previous_read, previous_written = resolve_names(previous, None, None)
 
-    returned = read_returns(previous)
+    available = {}
+    for value_name, parameter in zip(previous_read, read_forward_inputs(previous)):
+        available[value_name] = parameter.annotation
+    for value_name, hint in zip(previous_written, read_return_hints(previous)):
+        available[value_name] = hint
+
+    read, _ = resolve_names(cls, None, None)
     passed = []
-    for parameter in read_forward_inputs(cls):
-        if parameter.name in returned:
-            passed.append(parameter.name)
+    for value_name, parameter in zip(read, read_forward_inputs(cls)):
+        if available.get(value_name) != parameter.annotation:
+            return []
+        if value_name in previous_written:
+            passed.append(value_name)
+
     return passed
 
 

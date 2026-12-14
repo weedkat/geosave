@@ -2,18 +2,17 @@
 
 from __future__ import annotations
 
-from tests.conftest import write_cogs
-
 from datetime import datetime
 from pathlib import Path
 
 import numpy as np
 import pytest
 
-from geosave.geodata.errors import CollectionNotFoundError
+from geosave.errors import CollectionNotFoundError
 from geosave.geodata.stac import StacQuery
-from geosave.geodata.stac.catalog.items import create_catalog
+from geosave.geodata.stac.catalog.table import create_catalog
 from geosave.geodata.stac.search.table import StacTable
+from tests.conftest import write_cogs
 from tests.geodata.conftest import create_file_items, create_test_collection
 
 
@@ -46,7 +45,7 @@ def test_a_table_answers_a_stac_query(catalog) -> None:
     assert client.search_items(StacQuery(collections=["absent"])) == []
     assert [
         item.id
-        for item in client.search_items(forest.set_filter("eo:cloud_cover <= 10"))
+        for item in client.search_items(forest.and_filter("eo:cloud_cover <= 10"))
     ] == [first.id]
     assert [
         item.id for item in client.search_items(forest.sort_by("-eo:cloud_cover"))
@@ -90,8 +89,8 @@ def test_a_table_states_its_collections(catalog) -> None:
 
 def test_a_source_loads_from_a_table(catalog, scene) -> None:
     folder, _ = catalog
-    from geosave.geodata.stac.load import load_dataset
-    from geosave.geodata.stac.stamps import stamp_collection
+    from geosave.geodata.products.stac.load import load_dataset
+    from geosave.geodata.products.stac.stamps import stamp_collection
 
     client = StacTable(str(folder))
     items = client.search_items(
@@ -115,9 +114,8 @@ def test_a_source_loads_from_a_table(catalog, scene) -> None:
 def test_search_returns_an_item_table(scene, tmp_path) -> None:
     forest = create_test_collection("forest", description="Forest samples")
     paths = write_cogs(scene, tmp_path, format_paths="forest_{time:%Y%m%dT%H%M%S}.tif")
-    rows = create_catalog(
-        create_file_items(paths, collection=forest), collections=[forest]
-    )
+    items = list(create_file_items(paths, collection=forest))
+    rows = create_catalog(items, collections=[forest])
     path = rows.stac.to_geoparquet(tmp_path / "catalog.parquet", collections=[forest])
     client = StacTable(path)
 

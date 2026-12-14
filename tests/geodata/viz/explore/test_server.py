@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from geosave.geodata.viz.explore.layers import create_layer
+from geosave.geodata.viz.explore.layers.raster import RasterLayer
 
 import os
 import json
@@ -17,7 +17,6 @@ import panel as pn
 import pytest
 
 from geosave.geodata.viz.explore.explorer import Explorer
-from geosave.geodata.viz.explore.layers import RasterLayer
 from geosave.geodata.viz.explore.server import servers
 
 pytestmark = pytest.mark.slow
@@ -145,6 +144,55 @@ def test_header_download_survives_server_shutdown(scene, port, tmp_path):
         viewer.close()
 
 
+def test_resizing_the_time_series_keeps_the_map_and_player_live(monthly, port):
+    playwright = pytest.importorskip("playwright.sync_api")
+    viewer = monthly.gs.explore("B04", basemap="None")
+    viewer.serve(port=port, threaded=True, open=False, verbose=False)
+    try:
+        with playwright.sync_playwright() as runtime:
+            browser = runtime.chromium.launch(
+                executable_path=os.environ.get("GEOSAVE_BROWSER"),
+                args=["--no-sandbox"],
+            )
+            page = browser.new_page(viewport={"width": 1400, "height": 1000})
+            page.goto(f"http://localhost:{port}/")
+            page.get_by_text("2024-03-05", exact=True).wait_for(timeout=60000)
+            wait_for_raster(page)
+
+            canvas = page.locator("canvas").first
+            height = canvas.bounding_box()["height"]
+            handle = page.get_by_title("Drag to resize the map and tables")
+            box = handle.bounding_box()
+            x = box["x"] + box["width"] / 2
+            page.mouse.move(x, box["y"] + 1)
+            page.mouse.down()
+            page.mouse.move(x, box["y"] - 60)
+            page.mouse.up()
+            page.wait_for_function(
+                """([canvas, handle, height, y]) =>
+                    Math.abs(canvas.getBoundingClientRect().height - (height - 60)) < 2 &&
+                    Math.abs(handle.getBoundingClientRect().top - (y - 60)) < 2""",
+                arg=[
+                    canvas.element_handle(),
+                    handle.element_handle(),
+                    height,
+                    box["y"],
+                ],
+                timeout=5000,
+            )
+            wait_for_raster(page)
+
+            # April's values are twice March's, so the server must refit the legend.
+            limits = page.locator("small").filter(has_text=" — ")
+            march = limits.inner_text()
+            page.get_by_role("button", name="Next frame").click()
+            page.get_by_text("2024-04-05", exact=True).wait_for(timeout=5000)
+            playwright.expect(limits).not_to_have_text(march)
+            browser.close()
+    finally:
+        viewer.close()
+
+
 @pytest.fixture
 def port():
     """Return a port nothing listens on."""
@@ -175,7 +223,7 @@ def test_colab_serve_uses_the_proxy_origin_and_iframe(scene, monkeypatch, port):
         return handle
 
     monkeypatch.setattr(pn, "serve", serve)
-    viewer = Explorer(layers=[create_layer(scene)], basemap="None")
+    viewer = Explorer(layers=[RasterLayer(scene)], basemap="None")
     try:
         assert viewer.serve(port=port) is handle
         assert settings["threaded"] is True
@@ -194,7 +242,9 @@ def _wait_for(port, *, server=None, log_path=None):
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         if server is not None:
-            assert server.poll() is None, log_path.read_text()
+            assert server.poll() is None, (
+                log_path.read_text() if log_path else "server stopped"
+            )
         with socket.socket() as sock:
             if sock.connect_ex(("localhost", port)) == 0:
                 return
@@ -203,8 +253,8 @@ def _wait_for(port, *, server=None, log_path=None):
 
 
 def test_serving_again_on_a_port_replaces_the_earlier_explorer(scene, port):
-    first = Explorer(layers=[create_layer(scene)], basemap="None")
-    second = Explorer(layers=[create_layer(scene)], basemap="None")
+    first = Explorer(layers=[RasterLayer(scene)], basemap="None")
+    second = Explorer(layers=[RasterLayer(scene)], basemap="None")
     try:
         first.serve(port=port, threaded=True, open=False, verbose=False)
         _wait_for(port)
@@ -220,7 +270,7 @@ def test_serving_again_on_a_port_replaces_the_earlier_explorer(scene, port):
 
 
 def test_stop_releases_the_port(scene, port):
-    viewer = Explorer(layers=[create_layer(scene)], basemap="None")
+    viewer = Explorer(layers=[RasterLayer(scene)], basemap="None")
     try:
         viewer.serve(port=port, threaded=True, open=False, verbose=False)
         _wait_for(port)
@@ -348,7 +398,7 @@ def test_native_catalog_selection_renders_and_removes_raster(
 def test_native_notebook_comm():
     nbformat = pytest.importorskip("nbformat")
     nbclient = pytest.importorskip("nbclient")
-    from jupyter_client import KernelManager
+    from jupyter_client.manager import KernelManager
 
     notebook = nbformat.v4.new_notebook(
         cells=[
@@ -413,6 +463,7 @@ second.close()
         ]
     )
     manager = KernelManager(kernel_name="python3")
+    assert manager.kernel_spec is not None
     manager.kernel_spec.argv = [
         sys.executable,
         "-m",
@@ -424,7 +475,7 @@ second.close()
 
 
 def test_serving_the_same_explorer_again_keeps_its_layers(scene, port):
-    viewer = Explorer(layers=[create_layer(scene)], basemap="None")
+    viewer = Explorer(layers=[RasterLayer(scene)], basemap="None")
     try:
         viewer.serve(port=port, threaded=True, open=False, verbose=False)
         _wait_for(port)

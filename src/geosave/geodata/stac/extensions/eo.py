@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-from typing import TypedDict
-
+from typing import TypedDict, cast
 
 import pystac
 import xarray as xr
-from pystac.extensions.eo import Band, EOExtension
+from pystac.extensions.eo import AssetEOExtension, Band, EOExtension
 
-import geosave.geodata.attrs as attrs
+import geosave.geodata.raster.attrs as attrs
 
 
 def build_band(variable: xr.DataArray) -> Band:
@@ -38,6 +37,24 @@ def build_band(variable: xr.DataArray) -> Band:
     )
 
 
+def read_band(asset: pystac.Asset, index: int) -> Band:
+    """Read EO fields from the asset and its selected band."""
+    bands = AssetEOExtension(asset).bands or []
+    common = asset.extra_fields.get("bands", [])
+    fields = {
+        key.removeprefix("eo:"): value
+        for key, value in asset.extra_fields.items()
+        if key.startswith("eo:")
+    }
+    if index < len(bands):
+        fields.update(bands[index].properties)
+    if index < len(common):
+        for key, value in common[index].items():
+            fields[key.removeprefix("eo:")] = value
+
+    return Band(fields)
+
+
 class SpectralAttrs(TypedDict, total=False):
     """Spectral and descriptive attrs translated from one EO band."""
 
@@ -47,23 +64,13 @@ class SpectralAttrs(TypedDict, total=False):
     long_name: str
 
 
-def read_attrs(band: Band) -> SpectralAttrs:
+def read_attrs(asset: pystac.Asset, index: int) -> SpectralAttrs:
     """Translate an EO band's spectral facts and description into attrs."""
-    stated = band.properties
-    facts = attrs.EOBand(
-        common_name=stated.get("common_name"),
-        center_wavelength=stated.get("center_wavelength"),
-        full_width_half_max=stated.get("full_width_half_max"),
-    )
-    fields: SpectralAttrs = {}
-    if facts.common_name is not None:
-        fields["common_name"] = facts.common_name
-    if facts.center_wavelength is not None:
-        fields["center_wavelength"] = facts.center_wavelength
-    if facts.full_width_half_max is not None:
-        fields["full_width_half_max"] = facts.full_width_half_max
-    if stated.get("description") is not None:
-        fields["long_name"] = stated["description"]
+    band = read_band(asset, index)
+    facts = attrs.EOBand.model_validate(band.properties)
+    fields = cast("SpectralAttrs", facts.to_attrs())
+    if band.description is not None:
+        fields["long_name"] = band.description
     return fields
 
 

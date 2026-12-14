@@ -14,10 +14,11 @@ from odc.geo.geobox import GeoBox
 from odc.geo.xr import xr_coords
 
 from geosave.geodata.io.gdal_env import configure_gdal
-from geosave.geodata.stac.catalog.items import create_catalog
+from geosave.geodata.stac.catalog.table import create_catalog
+from geosave.geodata.utils import storage
+from geosave.typing import StorageOptions
 from tests.conftest import build_dataset as build
 from tests.conftest import build_tree
-from geosave.geodata.io import storage
 
 
 def flat(paths):
@@ -123,8 +124,8 @@ def create_file_items(
             instant = start if start == end else None
             if instant is None:
                 properties = {
-                    "start_datetime": pd.Timestamp(start).isoformat(),
-                    "end_datetime": pd.Timestamp(end).isoformat(),
+                    "start_datetime": start.isoformat(),
+                    "end_datetime": end.isoformat(),
                 }
             entry = raster_item(
                 {key: (path, raster) for key, (path, raster, _) in assets.items()},
@@ -360,11 +361,11 @@ def _refuse(*args, **kwargs):
     raise AssertionError("pixels were computed")
 
 
-def _s3_service() -> tuple[str, dict, str]:
+def _s3_service() -> tuple[str, StorageOptions, str]:
     """Return the prefix, storage options and GDAL endpoint of an S3 service."""
     endpoint = os.environ["GEOSAVE_S3_ENDPOINT"]
     bucket = os.environ.get("GEOSAVE_S3_BUCKET", "predictions")
-    options = {
+    options: StorageOptions = {
         "key": os.environ.get("AWS_ACCESS_KEY_ID", "minioadmin"),
         "secret": os.environ.get("AWS_SECRET_ACCESS_KEY", "minioadmin"),
         "client_kwargs": {"endpoint_url": endpoint, "region_name": "us-east-1"},
@@ -380,7 +381,7 @@ def _s3_service() -> tuple[str, dict, str]:
     return f"s3://{bucket}", options, endpoint
 
 
-def _hf_bucket() -> tuple[str, dict, str]:
+def _hf_bucket() -> tuple[str, StorageOptions, str]:
     """Return the prefix, storage options and GDAL endpoint of an HF bucket."""
     return f"hf://buckets/{os.environ['GEOSAVE_HF_BUCKET']}", {}, "https://s3.hf.co"
 

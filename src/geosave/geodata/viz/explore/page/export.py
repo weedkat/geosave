@@ -12,7 +12,8 @@ from bokeh.layouts import column
 from bokeh.models import Div
 from bokeh.resources import INLINE
 
-from ..layers import RasterLayer, VectorLayer
+from ..layers.raster import RasterLayer
+from ..layers.vector import VectorLayer
 from .legend import format_legend
 
 if TYPE_CHECKING:
@@ -23,7 +24,7 @@ def export_map(explorer: Explorer) -> StringIO:
     """Render the current view and shown-layer legends into an HTML download."""
     snapshot = explorer.snapshot()
     figure = hv.render(snapshot, backend="bokeh")
-    rasters = explorer.select_drawn_rasters()
+    rasters = explorer.visible_rasters()
     legends = []
     for label, layer in explorer.layers_by_label.items():
         if layer not in rasters and not (

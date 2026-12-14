@@ -1,58 +1,44 @@
-from __future__ import annotations
+"""Classification augments imagery and keeps each sample's class and context."""
 
 from types import SimpleNamespace
 
+import pytest
 import torch
-from torch.utils.data import Dataset
 
-import geosave.ml.torch.tasks.classification.supervised as supervised
-
-
-FLIP = [{"name": "RandomHorizontalFlip", "init_args": {"p": 1.0}}]
+from geosave.ml.torch.tasks.classification.supervised import ClassificationDataModule
 
 
-def _batch() -> dict:
-    image = torch.arange(2 * 2 * 8 * 8, dtype=torch.float32).reshape(2, 2, 8, 8)
-    return {"inputs": {"image": image}}
+def test_augmentation_flips_both_sensors_and_preserves_class_ids():
+    data = ClassificationDataModule(
+        "samples.csv",
+        raster_columns=["s1", "s2"],
+        class_map={0: "forest", 1: "cropland"},
+        batch_size=2,
+        augmentations=[{"name": "RandomHorizontalFlip", "init_args": {"p": 1.0}}],
+    )
+    data.trainer = SimpleNamespace(training=True)  # type: ignore[assignment]
+    image = torch.arange(24.0).reshape(2, 1, 3, 4)
+    pixels = {"s1": image, "s2": image + 1}
+    context = {"day": torch.tensor([[1], [32]])}
+    target = torch.tensor([1, 0])
+
+    images, dates, classes = data.on_after_batch_transfer((pixels, context, target), 0)
+
+    torch.testing.assert_close(images["s1"], image.flip(-1))
+    torch.testing.assert_close(images["s2"], (image + 1).flip(-1))
+    assert dates is context
+    torch.testing.assert_close(classes, target)
 
 
-class Chips(Dataset[supervised.Sample]):
-    """Source yielding this method's Sample contract."""
+def test_class_count_must_match_the_legend_before_opening_the_table():
+    data = ClassificationDataModule(
+        "samples.csv",
+        raster_columns=["image"],
+        class_map={0: "forest", 1: "cropland"},
+        batch_size=2,
+    )
+    module = SimpleNamespace(num_classes=3)
+    data.trainer = SimpleNamespace(lightning_module=module)  # type: ignore[assignment]
 
-    def __len__(self) -> int:
-        return 6
-
-    def __getitem__(self, index: int) -> supervised.Sample:
-        return {
-            "inputs": {"image": torch.full((2, 8, 8), float(index))},
-            "target": torch.tensor(index % 2),
-        }
-
-
-def build_data(**changes: object) -> supervised.DataModule:
-    """Return a DataModule with every argument stated, as the YAML config states it."""
-    arguments = {
-        "train": Chips(),
-        "val": Chips(),
-        "test": None,
-        "layers": ["image"],
-        "augmentations": [],
-        "batch_size": 8,
-        "num_workers": 0,
-    }
-    arguments.update(changes)
-    return supervised.DataModule(**arguments)
-
-
-def test_training_batches_move_pixels_and_preserve_class_targets(tmp_path) -> None:
-    data = build_data(augmentations=FLIP)
-    data.trainer = SimpleNamespace(training=True)
-    batch = _batch()
-    image = batch["inputs"]["image"].clone()
-    target = torch.tensor([1, 2])
-
-    result = data.on_after_batch_transfer({**batch, "target": target}, 0)
-
-    torch.testing.assert_close(result["inputs"]["image"], image.flip(-1))
-    assert torch.equal(result["target"], target)
-    assert set(result) == {"inputs", "target"}
+    with pytest.raises(ValueError, match="num_classes"):
+        data.setup("fit")

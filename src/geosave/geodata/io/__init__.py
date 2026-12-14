@@ -1,23 +1,22 @@
 """Readers and writers per format, reached as `gs.io`, with their option types.
 
 `gs.open_raster`, `gs.open_raster_tree` and `gs.open_vector` choose a reader
-by suffix; use a format's own function, such as `gs.io.write_cog`, for a known
-format. STAC Items load through `gs.stac`.
+by suffix. For a known format, call its reader directly, such as
+`gs.io.open_geotiff`. Load STAC Items with `gs.stac.load_dataset`.
 """
 
-from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
-from .raster.geotiff import (
+from geosave.geodata.raster.io.geotiff import (
     COGWriteOptions,
     GeoTIFFOpenOptions,
-    GeoTIFFWriteOptions,
     GTiffWriteOptions,
+    SharedTIFFWriteOptions,
     open_geotiff,
     write_cog,
     write_geotiff,
 )
-from .raster.netcdf import (
+from geosave.geodata.raster.io.netcdf import (
     NetCDFOpenOptions,
     NetCDFWriteOptions,
     open_netcdf,
@@ -25,7 +24,7 @@ from .raster.netcdf import (
     write_netcdf,
     write_netcdf_tree,
 )
-from .raster.zarr import (
+from geosave.geodata.raster.io.zarr import (
     ZarrOpenOptions,
     ZarrWriteOptions,
     create_zarr,
@@ -35,13 +34,13 @@ from .raster.zarr import (
     write_zarr_region,
     write_zarr_tree,
 )
-from .vector.geoparquet import (
+from geosave.geodata.vector.io.geoparquet import (
     GeoParquetOpenOptions,
     GeoParquetWriteOptions,
     open_geoparquet,
     write_geoparquet,
 )
-from .vector.ogr import (
+from geosave.geodata.vector.io.ogr import (
     OGROpenOptions,
     OGRWriteOptions,
     open_geojson,
@@ -51,13 +50,16 @@ from .vector.ogr import (
 )
 
 if TYPE_CHECKING:
-    from .vector.stac_geoparquet import write_stac_geoparquet
+    from geosave.geodata.vector.io.stac_geoparquet import write_stac_geoparquet
 
 
 def __getattr__(name: str) -> Any:
-    # stac_geoparquet imports the STAC package, which imports this one.
+    # Keep STAC dependencies unloaded when importing the other readers and writers.
     if name == "write_stac_geoparquet":
-        return getattr(import_module(f"{__name__}.vector.stac_geoparquet"), name)
+        from geosave.geodata.vector.io.stac_geoparquet import write_stac_geoparquet
+
+        return write_stac_geoparquet
+
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
@@ -89,7 +91,7 @@ __all__ = [
     "COGWriteOptions",
     "GTiffWriteOptions",
     "GeoTIFFOpenOptions",
-    "GeoTIFFWriteOptions",
+    "SharedTIFFWriteOptions",
     "NetCDFOpenOptions",
     "NetCDFWriteOptions",
     "ZarrOpenOptions",

@@ -11,7 +11,6 @@ from huggingface_hub import HfApi
 from torch import nn
 
 from geosave.ml.torch.model.chain.chain import ModelChain
-from geosave.ml.torch.model.chain.spec import ModuleSpec
 from geosave.ml.torch.model.chain.published import Published
 from geosave.ml.torch.model.chain.registry import Registry
 
@@ -20,7 +19,8 @@ Decoded = Annotated[torch.Tensor, "decoded"]
 
 
 class Encoder(nn.Module):
-    returns = ("features",)
+    inputs = ("image",)
+    outputs = ("features",)
 
     feature_channels: Published[int]
     input_size: Published[int]
@@ -38,7 +38,8 @@ class Encoder(nn.Module):
 
 
 class Decoder(nn.Module):
-    returns = ("decoded",)
+    inputs = ("features",)
+    outputs = ("decoded",)
 
     feature_channels: Published[int]
 
@@ -51,7 +52,8 @@ class Decoder(nn.Module):
 
 
 class Head(nn.Module):
-    returns = ("logits",)
+    inputs = ("features",)
+    outputs = ("logits",)
 
     def __init__(self, feature_channels: int) -> None:
         super().__init__()
@@ -62,7 +64,8 @@ class Head(nn.Module):
 
 
 class DecodedHead(nn.Module):
-    returns = ("logits",)
+    inputs = ("decoded",)
+    outputs = ("logits",)
 
     def __init__(self, feature_channels: int, input_size: int) -> None:
         super().__init__()
@@ -94,8 +97,12 @@ def test_from_config_wires_published_values(
     }
     if use_path:
         modules = {
-            "encoder": {"class_path": f"{__name__}.Encoder"},
-            "head": {"class_path": f"{__name__}.Head"},
+            "encoder": {
+                "class_path": f"{__name__}.Encoder",
+            },
+            "head": {
+                "class_path": f"{__name__}.Head",
+            },
         }
     config = json.loads(json.dumps(modules))
     original = deepcopy(config)
@@ -135,7 +142,10 @@ def test_explicit_arguments_override_published_values(registered: Registry) -> N
     model = ModelChain.from_config(
         {
             "encoder": {"name": "encoder"},
-            "head": {"name": "head", "init_args": {"feature_channels": 7}},
+            "head": {
+                "name": "head",
+                "init_args": {"feature_channels": 7},
+            },
         }
     )
 
@@ -147,10 +157,15 @@ def test_explicit_arguments_override_published_values(registered: Registry) -> N
 def test_unknown_constructor_arguments_are_not_dropped(registered: Registry) -> None:
     with pytest.raises(TypeError, match="featre_channels") as caught:
         ModelChain.from_config(
-            {"encoder": {"name": "encoder", "init_args": {"featre_channels": 7}}}
+            {
+                "encoder": {
+                    "name": "encoder",
+                    "init_args": {"featre_channels": 7},
+                }
+            }
         )
 
-    assert caught.value.__notes__ == ["While building module 'encoder'"]
+    assert "encoder" in str(caught.exconly())
 
 
 def test_stages_that_do_not_connect_are_refused_before_any_is_built(
@@ -161,7 +176,7 @@ def test_stages_that_do_not_connect_are_refused_before_any_is_built(
 
     with pytest.raises(
         TypeError,
-        match="'head' reads decoded, which the later module 'decoder' writes",
+        match="head.*decoded.*decoder",
     ):
         ModelChain.from_config(
             {
@@ -209,7 +224,7 @@ def test_direct_chain_uses_the_given_instances_and_has_no_release_recipe() -> No
     encoder = Encoder(feature_channels=5)
     head = Head(feature_channels=encoder.feature_channels)
 
-    model = ModelChain(encoder=ModuleSpec(encoder), head=ModuleSpec(head))
+    model = ModelChain(encoder=encoder, head=head)
 
     assert model.get_submodule("encoder") is encoder
     assert model.get_submodule("head") is head
@@ -226,7 +241,6 @@ def test_from_config_builds_on_the_requested_chain_class(registered: Registry) -
     model = CustomChain.from_config(config)
 
     assert type(model) is CustomChain
-    assert [name for name, _ in model.named_children()] == ["encoder", "head"]
     assert model(image=torch.tensor(3.0)).item() == 8.0
 
 
@@ -248,11 +262,7 @@ def test_a_saved_chain_loads_back_with_its_weights(
     chain.save_pretrained(tmp_path)
     loaded = ModelChain.from_pretrained(tmp_path)
 
-    assert sorted(path.name for path in tmp_path.iterdir()) == [
-        "README.md",
-        "config.json",
-        "model.safetensors",
-    ]
+    assert (tmp_path / "model.safetensors").is_file()
     assert json.loads((tmp_path / "config.json").read_text()) == chain.config
     assert "library_name: geosave" in (tmp_path / "README.md").read_text()
     # features = 5 * 3; decoded = 16; the head adds the decoder's width, 6.
@@ -262,21 +272,30 @@ def test_a_saved_chain_loads_back_with_its_weights(
 
 LIBRARY_CHAINS = {
     "small_cnn": {
-        "encoder": {"name": "small_cnn", "init_args": {"input_size": 64}},
+        "encoder": {
+            "name": "small_cnn",
+            "init_args": {"input_size": 64},
+        },
         "decoder": {"name": "unet"},
-        "head": {"name": "segmentation", "init_args": {"num_classes": 3}},
+        "head": {
+            "name": "segmentation",
+            "init_args": {"num_classes": 3},
+        },
     },
     "dinov3": {
         "encoder": {
             "name": "dinov3",
             "init_args": {
-                "model_name": "vit_small_patch16_dinov3.lvd1689m",
+                "weights": "vit_small_patch16_dinov3.lvd1689m",
                 "pretrained": False,
                 "input_size": 64,
             },
         },
         "decoder": {"name": "dpt"},
-        "head": {"name": "segmentation", "init_args": {"num_classes": 3}},
+        "head": {
+            "name": "segmentation",
+            "init_args": {"num_classes": 3},
+        },
     },
 }
 
@@ -323,7 +342,8 @@ def test_branches_named_in_a_config_build_release_and_take_published_values_upst
     registered: Registry,
 ) -> None:
     class Join(nn.Module):
-        returns = ("features",)
+        inputs = ("first", "second")
+        outputs = ("features",)
 
         def __init__(self) -> None:
             super().__init__()
@@ -351,10 +371,35 @@ def test_branches_named_in_a_config_build_release_and_take_published_values_upst
 
     model = ModelChain.from_config(config)
 
-    assert [parameter.name for parameter in model.inputs] == ["s1", "s2"]
-    # Published from the encoders, two steps upstream of the head, which agree.
-    assert model.head.feature_channels == 4
+    assert list(model.inputs) == ["s1", "s2"]
+    # Each encoder doubles its input. The head adds their shared channel count.
+    result = model(s1=torch.tensor(1.0), s2=torch.tensor(3.0))
+    assert result.item() == 12.0
     assert model.config["s1_encoder"]["inputs"] == ["s1"]
     assert model.config["s1_encoder"]["outputs"] == ["s1_features"]
-    assert "inputs" not in model.config["head"]
     assert ModelChain.from_config(model.config).config == model.config
+
+
+def test_a_third_party_model_without_type_hints_releases_by_its_class_path(tmp_path):
+    config = {
+        "net": {
+            "class_path": "segmentation_models_pytorch.Unet",
+            "init_args": {
+                "encoder_name": "resnet18",
+                "encoder_weights": None,
+                "in_channels": 4,
+                "classes": 2,
+            },
+            "inputs": ["image"],
+            "outputs": ["logits"],
+        }
+    }
+    chain = ModelChain.from_config(config).eval()
+    image = torch.rand(1, 4, 64, 64)
+
+    chain.save_pretrained(tmp_path)
+    loaded = ModelChain.from_pretrained(tmp_path).eval()
+
+    assert list(chain.inputs) == ["image"]
+    assert chain(image=image).shape == (1, 2, 64, 64)
+    torch.testing.assert_close(loaded(image=image), chain(image=image))

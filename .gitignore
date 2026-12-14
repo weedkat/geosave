@@ -142,7 +142,6 @@ celerybeat.pid
 
 # Environments
 .env
-!src/templates/common/.env
 .envrc
 .venv
 env/
@@ -233,5 +232,6 @@ lightning_logs/
 .VSCodeCounter
 /reference
 
-# Written by running examples/02_prepare.ipynb
+# Local inputs and outputs of the example notebooks
 examples/data/
+examples/output/

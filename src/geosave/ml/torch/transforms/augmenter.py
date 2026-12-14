@@ -7,8 +7,10 @@ from typing import Any, Literal, cast
 
 import kornia.augmentation as K
 import torch
-from kornia.augmentation.base import _AugmentationBase
 from kornia.augmentation._2d.intensity.base import IntensityAugmentationBase2D
+from kornia.augmentation.base import _AugmentationBase
+from kornia.constants import DataKey as KorniaDataKey
+from kornia.constants import Resample
 
 DataKey = Literal[
     "input",
@@ -74,6 +76,8 @@ class ImageAugmenter(torch.nn.Module):
     Args:
         augmentations: Kornia transforms and their constructor arguments.
         photometric: Require intensity transforms that preserve pixel geometry.
+        mask_fill: Value of mask pixels a spatial transform invents, such as a
+            segmentation task's `ignore_index`; None keeps Kornia's 0.
 
     Raises:
         AttributeError: A transform name is absent from Kornia.
@@ -85,11 +89,19 @@ class ImageAugmenter(torch.nn.Module):
         augmentations: list[dict[str, Any]],
         *,
         photometric: bool = False,
+        mask_fill: float | None = None,
     ) -> None:
         super().__init__()
+        self.mask_fill = mask_fill
         self.pipeline = K.AugmentationSequential(
             *build_augmentation_pipeline(augmentations),
             data_keys=None,
+            extra_args={
+                KorniaDataKey.MASK: {
+                    "resample": Resample.NEAREST,
+                    "align_corners": None,
+                }
+            },
         )
         if photometric and any(
             isinstance(module, _AugmentationBase)
@@ -121,34 +133,58 @@ class ImageAugmenter(torch.nn.Module):
         """
         if len(data_keys) != len(tensors):
             raise ValueError("data_keys must match the number of tensors.")
+
         if data_keys[0] != "input":
             raise ValueError("The first tensor must be an `input` image.")
+
         image = tensors[0]
         inputs = list(tensors)
 
         # Joint geometry folds time into channels; normalization folds it into
         # the batch instead, in the model recipe transforms.
-        shapes = {}
-        masks = []
+        folded_shapes = {}
+        unsqueezed_indices = []
         for index, (tensor, key) in enumerate(zip(inputs, data_keys, strict=True)):
             if key == "input" and tensor.ndim > 4:
-                shapes[index] = tensor.shape[1:-2]
+                folded_shapes[index] = tensor.shape[1:-2]
                 inputs[index] = tensor.flatten(1, -3)
             elif key == "mask" and tensor.ndim == 3 and image.ndim >= 4:
-                masks.append(index)
+                unsqueezed_indices.append(index)
                 inputs[index] = tensor.unsqueeze(1)
+
+        # Kornia pads every pixel a spatial transform invents, such as a
+        # rotated corner, with 0, and only RandomAffine accepts another fill.
+        # 0 is a real class here, so shift the classes up by one: after the
+        # transform, 0 can only be an invented pixel, which becomes
+        # `mask_fill` (the task's ignore_index) and is left out of the loss.
+        shifted_indices = []
+        if self.mask_fill is not None:
+            for index, key in enumerate(data_keys):
+                if key == "mask":
+                    shifted_indices.append(index)
+                    inputs[index] = inputs[index] + 1
 
         # DataModules are not nn.Modules, so Lightning does not move their
         # augmentation buffers when it moves the training model.
         self.pipeline.to(image.device)
         result = self.pipeline(*inputs, data_keys=list(data_keys))
+
         # Kornia returns a bare tensor for a single input.
         if isinstance(result, torch.Tensor):
             outputs = [result]
         else:
             outputs = list(cast(list[torch.Tensor], result))
-        for index, shape in shapes.items():
+
+        for index, shape in folded_shapes.items():
             outputs[index] = outputs[index].unflatten(1, shape)
-        for index in masks:
+
+        for index in unsqueezed_indices:
             outputs[index] = outputs[index].squeeze(1)
+
+        for index in shifted_indices:
+            shifted_mask = outputs[index]
+            outputs[index] = (shifted_mask - 1).masked_fill(
+                shifted_mask == 0, self.mask_fill
+            )
+
         return tuple(outputs)

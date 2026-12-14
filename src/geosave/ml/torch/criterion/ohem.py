@@ -9,15 +9,15 @@ from torch import nn
 class ProbOhemCrossEntropy2d(nn.Module):
     """Cross-entropy over the hardest pixels only (online hard example mining).
 
-    Pixels whose predicted probability for their own label exceeds `thresh`
-    are dropped from the loss, so training concentrates on the pixels the
-    model still gets wrong. At least `min_kept` pixels always survive.
+    Rank valid pixels by the probability assigned to their target class,
+    hardest first. Raise the cutoff when needed to keep at least `min_kept`
+    valid pixels if available.
 
     Args:
         ignore_index: Label excluded from the loss.
         reduction: Reduction passed to `torch.nn.CrossEntropyLoss`.
-        thresh: Probability above which a correctly classified pixel is dropped.
-        min_kept: Lower bound on the pixels entering the loss.
+        thresh: Initial upper bound on the target class probability.
+        min_kept: Minimum number of valid pixels to keep. Zero disables mining.
         weight: Per-class rescaling weights passed to `torch.nn.CrossEntropyLoss`.
     """
 
@@ -38,39 +38,43 @@ class ProbOhemCrossEntropy2d(nn.Module):
         )
 
     def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-        """Score predictions against labels over the mined pixels.
+        """Compute cross-entropy on the selected pixels.
 
         Args:
             pred: (B, C, H, W) class logits.
             target: (B, H, W) class labels.
 
         Returns:
-            Scalar loss over the kept pixels.
+            Loss reduced as configured, or a per-pixel loss with `reduction="none"`.
         """
-        b, c, h, w = pred.size()
-        target = target.view(-1)  # (B*H*W,)
-        valid_mask = target.ne(self.ignore_index)
-        target = target * valid_mask.long()
+        batch_size, num_classes, height, width = pred.size()
+        flat_target = target.view(-1)
+        valid_mask = flat_target.ne(self.ignore_index)
+        # Ignored labels can fall outside the class axis.
+        class_ids = flat_target * valid_mask.long()
         num_valid = valid_mask.sum()
 
-        prob = F.softmax(pred, dim=1)  # (B, C, H, W)
-        prob = (prob.transpose(0, 1)).reshape(c, -1)  # (C, B*H*W)
+        class_probs = F.softmax(pred, dim=1)
+        class_probs = class_probs.transpose(0, 1).reshape(num_classes, -1)
 
         # Below min_kept valid pixels there is nothing to mine.
         if 0 < num_valid and self.min_kept <= num_valid:
-            prob = prob.masked_fill_(~valid_mask, 1)
-            mask_prob = prob[target, torch.arange(len(target), dtype=torch.long)]
+            class_probs.masked_fill_(~valid_mask, 1)
+            pixel_indices = torch.arange(len(flat_target), dtype=torch.long)
+            target_probs = class_probs[class_ids, pixel_indices]
+
             threshold = self.thresh
             if self.min_kept > 0:
-                index = mask_prob.argsort()
-                threshold_index = index[min(len(index), self.min_kept) - 1]
-                if mask_prob[threshold_index] > self.thresh:
-                    threshold = mask_prob[threshold_index]
-                kept_mask = mask_prob.le(threshold)
-                target = target * kept_mask.long()
+                hardest_first = target_probs.argsort()
+                cutoff_pixel = hardest_first[self.min_kept - 1]
+                if target_probs[cutoff_pixel] > self.thresh:
+                    threshold = target_probs[cutoff_pixel]
+
+                kept_mask = target_probs.le(threshold)
+                class_ids = class_ids * kept_mask.long()
                 valid_mask = valid_mask * kept_mask
 
-        target = target.masked_fill_(~valid_mask, self.ignore_index)
-        target = target.view(b, h, w)  # (B, H, W)
+        mined_target = class_ids.masked_fill_(~valid_mask, self.ignore_index)
+        mined_target = mined_target.view(batch_size, height, width)
 
-        return self.criterion(pred, target)
+        return self.criterion(pred, mined_target)

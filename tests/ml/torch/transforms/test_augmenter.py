@@ -63,3 +63,24 @@ def test_temporal_inputs_and_labels_keep_their_axes_after_a_joint_crop():
     torch.testing.assert_close(pixels, image[..., 2:6, 2:6])
     torch.testing.assert_close(elevation, dem[..., 2:6, 2:6])
     torch.testing.assert_close(target, labels[..., 2:6, 2:6])
+
+
+@pytest.mark.parametrize(
+    "augmentation",
+    [
+        {"name": "RandomRotation", "init_args": {"degrees": (45, 45), "p": 1.0}},
+        {"name": "RandomPerspective", "init_args": {"distortion_scale": 0.8, "p": 1.0}},
+        {"name": "RandomAffine", "init_args": {"degrees": (45, 45), "p": 1.0}},
+    ],
+)
+def test_label_pixels_a_spatial_transform_invents_take_the_mask_fill(augmentation):
+    image = torch.rand(2, 2, 16, 16)
+    labels = torch.ones(2, 16, 16, dtype=torch.int64)
+    labels[:, 7:9, 7:9] = 0
+
+    _, augmented = ImageAugmenter([augmentation], mask_fill=255)(
+        image, labels, data_keys=["input", "mask"]
+    )
+
+    assert set(augmented.unique().tolist()) == {0, 1, 255}
+    assert augmented.dtype == torch.int64

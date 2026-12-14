@@ -24,40 +24,41 @@ classifiers = [
 dependencies = [
     "affine>=2.4",
     "bokeh>=3.8",
+    "botocore",
     "cf-xarray>=0.11.3",
     "colorcet>=3.1",
     "cql2>=0.5.6",
     "dask>=2026.3",
     "datashader>=0.18",
+    "exactextract>=0.3",
     "fsspec>=2026.3.0",
     "geopandas>=1.0.0",
     "geopy>=2.4.0",
     "geoviews>=1.15",
-    "h5netcdf>=1.6",
+    "h5netcdf[h5py]>=1.6",
     "holoviews>=1.23",
     "hvplot>=0.12",
     "ipywidgets>=8.1",
     "jupyter-bokeh>=4.0",
-    "litdata>=0.2.76",
     "matplotlib>=3.7.5",
     "mgrs>=1.5",
     "netcdf4>=1.6.0",
     "numpy>=1.24.4",
     "odc-geo>=0.5.1",
-    "odc-stac>=0.5.2",
+    "odc-stac>=0.5.3",
     "orjson>=3.12.0",
     "pandas>=2.0.3",
-    "panel>=1.10.0",
+    "panel>=1.11.2",
     "param>=2.2",
     "planetary-computer>=1.0.0",
     "pyarrow>=17.0.0",
     "pydantic>=2.0.0",
+    "pyogrio",
     "pyproj>=3.6.0",
     "pystac>=1.12.0",
     "pystac-client>=0.7.6",
     "python-dotenv>=1.0.1",
     "pyyaml>=6.0.3",
-    "questionary>=2.1.1",
     "rasterio>=1.3.11",
     "rioxarray>=0.15.0",
     "rustac[arrow]>=0.9.17",
@@ -66,7 +67,6 @@ dependencies = [
     "shapely>=2.1",
     "spatialpandas>=0.5",
     "stac-geoparquet>=0.8.2",
-    "tomlkit>=0.15.1",
     "typer>=0.20.1",
     "typing-extensions>=4.13.0",
     "universal-pathlib>=0.3.10",
@@ -78,19 +78,20 @@ dependencies = [
 [project.optional-dependencies]
 ml = [
     "huggingface-hub>=1.0.0",
+    "jsonargparse[signatures]>=4.27.7",
     "safetensors>=0.4.3",
-    "kornia>=0.8.2",
+    "kornia>=0.8.3",
     "lightning>=2.3.3",
     "tensorboard>=2.14.0",
     "terratorch>=1.2.7",
     "timm>=1.0",
     "torch>=2.6",
     "torchmetrics>=1.9",
+    "torchvision>=0.21",
 ]
-flows = ["geosave[ml]", "prefect>=3.8.6"]
 cloud = ["gcsfs>=2026.3.0", "s3fs>=2026.3.0"]
 mlflow = ["mlflow>=2.17.2"]
-all = ["geosave[ml,flows,cloud,mlflow]"]
+all = ["geosave[ml,cloud,mlflow]"]
 
 [project.urls]
 Documentation = "https://weedkat.github.io/geosave/"
@@ -101,14 +102,13 @@ Source = "https://github.com/weedkat/geosave"
 geosave = "geosave.cli.main:app"
 
 [project.entry-points."xarray.backends"]
-geosave = "geosave.geodata.io.backend:GeoSaveBackendEntrypoint"
+geosave = "geosave.geodata.raster.io.backend:GeoSaveBackendEntrypoint"
 
 [tool.hatch.version]
 path = "src/geosave/__about__.py"
 
 [tool.hatch.build.targets.wheel]
-# Templates are resource files copied by the CLI.
-packages = ["src/geosave", "src/geosave_flows", "src/templates"]
+packages = ["src/geosave"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -128,7 +128,7 @@ managed = true
 package = true
 
 [tool.coverage.run]
-source_pkgs = ["geosave", "geosave_flows", "tests"]
+source_pkgs = ["geosave", "tests"]
 branch = true
 parallel = true
 omit = [

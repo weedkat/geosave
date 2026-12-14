@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import ClassVar
+
 import torch
 import torch.nn as nn
 
@@ -30,7 +32,8 @@ class ClassificationHead(nn.Module):
         2
     """
 
-    returns = ("logits",)
+    inputs: ClassVar[tuple[str, ...]] = ("pyramid",)
+    outputs: ClassVar[tuple[str, ...]] = ("logits",)
 
     def __init__(
         self,

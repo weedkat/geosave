@@ -2,23 +2,23 @@
 
 from __future__ import annotations
 
-from geosave.geodata.core.raster.transform.nodata import mask_missing
-
 from typing import cast
 
 import geoviews as gv
-from bokeh.models import HoverTool
 import holoviews as hv
 import numpy as np
-import pandas as pd
 import param
 import xarray as xr
 from odc.geo.geobox import GeoBox
+from odc.geo.geom import Geometry
+from shapely.geometry import Point
 
-from geosave.geodata.attrs import stamp_attrs
-from geosave.geodata.viz.colors import (
-    CMAPS,
+from geosave.geodata.raster.attrs import stamp_attrs
+from geosave.geodata.raster.rules import common as common_rules
+from geosave.geodata.raster.transform.packing import mask_missing
+from geosave.geodata.viz.contrast import (
     DEFAULT_CMAP,
+    STRETCH_PERCENTILES,
     find_percentile_range,
     stretch_channels,
 )
@@ -31,6 +31,9 @@ from ..mercator import (
     to_web_mercator,
 )
 from .layer import Layer
+
+# Offered in the colormap picker; any matplotlib, colorcet or bokeh name is accepted.
+CMAPS = ["viridis", "cividis", "magma", "RdYlGn", "YlGn", "Spectral", "gray"]
 
 # Largest side, in pixels, of the scene overview a composite's contrast fits.
 OVERVIEW_SIZE = 256
@@ -67,8 +70,8 @@ class RasterLayer(Layer):
     Display choices never change the raster's pixels or metadata.
     """
 
-    heading = "Rasters"
     icon = "grid_on"
+    summary_params = (*Layer.summary_params, "time")
 
     draw_params = (
         *Layer.draw_params,
@@ -80,7 +83,14 @@ class RasterLayer(Layer):
         "time",
         "axis_positions",
     )
-    legend_params = ("band", "rgb", "cmap", "clim", "fitted_clim")
+    legend_params = (
+        "band",
+        "rgb",
+        "cmap",
+        "clim",
+        "fitted_clim",
+        "stretch_percentiles",
+    )
 
     cache_bytes = param.Integer(
         128 * 1024**2,
@@ -95,7 +105,7 @@ class RasterLayer(Layer):
         default=DEFAULT_CMAP, objects=CMAPS, check_on_set=False, label="Colormap"
     )
     stretch_percentiles = param.Range(
-        (2.0, 98.0), bounds=(0.0, 100.0), label="Stretch percentiles"
+        STRETCH_PERCENTILES, bounds=(0.0, 100.0), label="Stretch percentiles"
     )
     clim = param.Range(None, allow_None=True, label="Color limits")
     fitted_clim = param.Range((0.0, 1.0), precedence=-1)
@@ -107,7 +117,6 @@ class RasterLayer(Layer):
         raster,
         band=None,
         *,
-        row: pd.Series | None = None,
         rgb=None,
         name=None,
         cmap=None,
@@ -119,8 +128,6 @@ class RasterLayer(Layer):
             raster: Dataset, or a DataArray with or without a `band` axis.
             band: Band shown first. None shows the declared composite, else
                 the first band.
-            row: Catalog row whose files hold `raster`'s pixels, read from
-                their overviews. None computes the pixels from `raster`.
             rgb: Bands composited red, green and blue, overriding the
                 raster's declared composite.
             name: Name in the layer list. None names it after what it shows.
@@ -143,12 +150,10 @@ class RasterLayer(Layer):
         if band is not None and rgb is not None:
             raise ValueError("choose a band or RGB, not both")
         self.data = raster
-        self.row = row
 
         # 2. The spatial bands, and the band and composite chosen among them
         self.bands = []
-        for band_name in raster.gs.variables:
-            variable = raster[band_name]
+        for band_name, variable in raster.data_vars.items():
             if variable.gs.spatial_dims is not None:
                 self.bands.append(str(band_name))
         if not self.bands:
@@ -171,7 +176,7 @@ class RasterLayer(Layer):
         self._offer_bands(band, channels)
         if self.cmap not in self.param.cmap.objects:
             self.param.cmap.objects = [*CMAPS, self.cmap]
-        self._offer_dates(raster)
+        self._offer_dates()
         # Labels of each axis besides the grid and time, such as a level, and
         # the position shown along each.
         self.axis_labels = self._read_axes(raster)
@@ -182,9 +187,7 @@ class RasterLayer(Layer):
 
         # 4. Drawing caches: pixels read at one zoom level around the view and
         #    the selection they show, the contrast applied, and the RGB overview
-        self._scene_grid = (
-            self._full_scene_grid(raster.gs.geobox) if row is None else None
-        )
+        self._scene_grid = self._full_scene_grid(raster.gs.geobox)
         self._pixel_windows = []
         self._cached_pixels = None
         self._cached_zoom = None
@@ -199,11 +202,11 @@ class RasterLayer(Layer):
     @staticmethod
     def _check_mappable(raster: xr.Dataset) -> None:
         """Refuse a raster a web map cannot place."""
-        raster.gs.validate()
+        raster.gs.validate(common_rules.georeferenced)
         bounds = raster.gs.bounds
         if raster.gs.crs.geographic and bounds.right > 180:
             # Web Mercator reads longitudes past 180° as the ones they wrap to,
-            # so a 0-360° grid would draw and identify on the wrong ground.
+            # so a 0-360° grid would draw on the wrong ground.
             raise ValueError(
                 f"longitudes run to {bounds.right:g}°; wrap them into -180..180 "
                 'first: raster.assign_coords(x=(raster.x + 180) % 360 - 180).sortby("x")'
@@ -224,13 +227,12 @@ class RasterLayer(Layer):
         self.band = band if band is not None else (self.composite or self.bands[0])
         self.param.band.allow_None = False
 
-    def _offer_dates(self, raster: xr.Dataset) -> None:
-        """Offer each date of the `time` axis, labelled to the second; show the first."""
-        dates = list(raster.time.values) if "time" in raster.dims else []
-        dates_by_label = {}
-        for date in dates:
-            dates_by_label[str(np.datetime_as_string(date, unit="s"))] = date
-        self.param.time.objects = dates_by_label
+    def _offer_dates(self) -> None:
+        """Show the first acquisition and label each with its exact timestamp."""
+        dates = self.times
+        self.param.time.objects = {
+            str(np.datetime_as_string(date, unit="auto")): date for date in dates
+        }
         self.time = dates[0] if dates else None
 
     def _read_axes(self, raster: xr.Dataset) -> dict[str, list[str]]:
@@ -252,24 +254,21 @@ class RasterLayer(Layer):
             return []
         return list(self.data.time.values)
 
-    def select_time(self, period: pd.Period) -> np.datetime64 | None:
-        """Return the raster's last date inside `period`; None when it has none there."""
-        times_in_period = []
-        for time in self.times:
-            if period.start_time <= pd.Timestamp(time) <= period.end_time:
-                times_in_period.append(time)
-        return times_in_period[-1] if times_in_period else None
-
     @property
     def summary(self) -> str:
         """Return the band count and pixel size, such as `3 bands · 10 m`."""
         grid = self.data.gs.geobox
         resolution = abs(grid.resolution.x)
-        unit = "°" if grid.crs.geographic else f" {grid.crs.units[1]}"
-        if unit == " metre":
-            unit = " m"
         noun = "band" if len(self.bands) == 1 else "bands"
-        return f"{len(self.bands)} {noun} · {resolution:.4g}{unit}"
+        if grid.crs.geographic:
+            # Analysts judge pixels in metres: a degree of longitude at the centre.
+            latitude = grid.extent.centroid.to_crs("EPSG:4326").coords[0][1]
+            metres = resolution * 111_320 * np.cos(np.radians(latitude))
+            return f"{len(self.bands)} {noun} · ~{metres:.3g} m pixels"
+        unit = grid.crs.units[1]
+        if unit == "metre":
+            unit = "m"
+        return f"{len(self.bands)} {noun} · {resolution:.4g} {unit} pixels"
 
     @property
     def caption(self) -> str | None:
@@ -283,12 +282,12 @@ class RasterLayer(Layer):
     def swatches(self) -> dict[str, str] | None:
         """Return each class's colour by its name, when the band lists classes."""
         legend = self.legend
-        if self.is_rgb or legend is None or not legend.classes:
+        if self.is_rgb or legend is None or not legend.class_map:
             return None
         swatches = {}
-        colors = self.data[self.band].gs.class_colors or {}
-        for class_id, title in legend.classes.items():
-            swatches[str(title)] = colors[class_id]
+        color_map = self.data[self.band].gs.color_map or {}
+        for class_id, title in legend.class_map.items():
+            swatches[str(title)] = color_map[class_id]
         return swatches
 
     @property
@@ -296,10 +295,18 @@ class RasterLayer(Layer):
         """Return the band, colormap and limits of a continuous band."""
         if self.is_rgb or self.swatches is not None:
             return None
-        return str(self.band), self.cmap, self.clim or self.fitted_clim
+        title = str(self.band)
+        units = self.data[self.band].attrs.get("units")
+        if units:
+            title += f" ({units})"
+        low, high = self.stretch_percentiles
+        if self.clim is None and (low, high) != (0, 100):
+            # Values past the stretch take the end colours.
+            title += f" · {low:g}–{high:g}% stretch"
+        return title, self.cmap, self.clim or self.fitted_clim
 
     def _create_copy(self):
-        return RasterLayer(self.data, name=self.name, row=self.row, rgb=self.rgb)
+        return RasterLayer(self.data, name=self.name, rgb=self.rgb)
 
     @property
     def is_rgb(self):
@@ -313,19 +320,54 @@ class RasterLayer(Layer):
 
     def select_shown_bands(self):
         """Select the current date, steps and bands without reading pixels."""
+        data = self._select_bands_on_every_date()
+        if "time" in data.dims:
+            data = data.sel(time=self.time)
+
+        return data
+
+    def _select_bands_on_every_date(self) -> xr.Dataset:
+        """Select the shown bands at the shown steps of each axis besides time."""
         if self.is_rgb:
             assert self.rgb is not None
             names = list(dict.fromkeys(self.rgb))
         else:
             names = [self.band]
         data = self.data[names]
-        if "time" in data.dims:
-            data = data.sel(time=self.time)
+
         steps = {}
         for axis, position in self.axis_positions.items():
             if axis in data.dims:
                 steps[axis] = position
+
         return data.isel(steps)
+
+    def read_time_series(self, x: float, y: float) -> xr.Dataset | None:
+        """Read the shown bands at a map point on every date.
+
+        Args:
+            x: Easting of the point, in Web Mercator metres.
+            y: Northing of the point, in Web Mercator metres.
+
+        Returns:
+            The nearest pixel's values along `time`, missing values as NaN;
+            None when the point lies outside the raster.
+        """
+        grid = self.data.gs.geobox
+        point = Geometry(Point(x, y), crs="EPSG:3857").to_crs(grid.crs)
+        if not point.intersects(grid.extent):
+            return None
+
+        y_dim, x_dim = self.data.gs.spatial_dims
+        ((point_x, point_y),) = point.coords
+        pixel = self._select_bands_on_every_date().sel(
+            {x_dim: point_x, y_dim: point_y}, method="nearest"
+        )
+        variables = {}
+        for name in pixel.data_vars:
+            variables[name] = mask_missing(pixel[name]).variable
+
+        return pixel.assign(variables).compute()
 
     def _full_scene_grid(self, source: GeoBox) -> GeoBox | None:
         """Use a single display image when both source and projected grid are small."""
@@ -424,25 +466,23 @@ class RasterLayer(Layer):
         self._overview_selection = None
 
     def _read_pixels(self, geobox: GeoBox) -> xr.Dataset:
-        """Read the shown bands onto `geobox`: from the row's files, or computed."""
-        if self.row is None:
-            shown = self.select_shown_bands()
-            variables = {}
-            for name in shown.gs.variables:
-                variables[name] = mask_missing(shown[name]).variable
-            floats = shown.assign(variables).astype("float32")
-            # A view is bounded by the screen: load the pixels it covers, then
-            # reproject once. A lazy reproject inherits the source's chunk size,
-            # which makes thousands of tasks for a finely chunked raster.
-            covered = floats.gs.crop(geobox.extent, mask=False).compute()
-            return covered.gs.reproject(geobox)
-        names = list(self.select_shown_bands().data_vars)
-        return self.row.stac.read_pixels(geobox, variables=names)
+        """Read the shown bands onto the view's grid."""
+        shown = self.select_shown_bands()
+        variables = {}
+        for name, band in shown.data_vars.items():
+            variables[name] = mask_missing(band).variable
+        floats = shown.assign(variables).astype("float32")
+
+        # Crop first, then reproject once. A lazy reproject inherits the source's
+        # chunk size, which makes thousands of tasks for a finely chunked raster.
+        covered = floats.gs.crop(geobox.extent, mask=False).compute()
+        return covered.gs.reproject(geobox)
 
     def _draw_pixels(self, sampled):
         """Draw the sampled view: a band's values, its classes' colours, or a composite."""
         if not sampled.data_vars:
             return hv.Overlay([gv.Image([], crs=gv.tile_sources.OSM.crs)])
+
         x, y = sampled.x.values, sampled.y.values
         if self.is_rgb:
             # The channels as read; `_stretch` maps them onto colours
@@ -452,17 +492,19 @@ class RasterLayer(Layer):
             return hv.Overlay(
                 [_create_rgb(x, y, red, green, blue, shown.astype("float32"))]
             )
+
         legend = self.legend
-        if legend is not None and legend.classes:
+        if legend is not None and legend.class_map:
             # Classes take their legend's colours, as `.gs.plot` draws them;
             # a pixel no class names is transparent.
-            classes = stamp_attrs(sampled[self.band], legend)
-            red, green, blue = classes.gs.colorize().values
+            class_ids = stamp_attrs(sampled[self.band], legend)
+            red, green, blue = class_ids.gs.colorize().values
             shown = np.isfinite(red).astype("float32")
             red, green, blue = (
                 np.nan_to_num(channel) for channel in (red, green, blue)
             )
             return hv.Overlay([_create_rgb(x, y, red, green, blue, shown)])
+
         # A continuous band's values, which the colormap colours
         values = sampled[self.band].values
         return hv.Overlay(
@@ -480,11 +522,13 @@ class RasterLayer(Layer):
             view = create_view(
                 (box.left, box.right), (box.bottom, box.top), DEFAULT_VIEW_SHAPE
             )
+
         pixels = self.read_view_pixels(view)
         # The same pixels draw the same element, which the map does not resend.
         if pixels is not self._drawn_pixels:
             self._drawn_image = self._draw_pixels(pixels)
             self._drawn_pixels = pixels
+
         contrasted = self._stretch(
             self._drawn_image, self.clim, self.stretch_percentiles
         )
@@ -502,6 +546,7 @@ class RasterLayer(Layer):
             )
             self._overview = self._read_pixels(target)
             self._overview_selection = selection
+
         assert self.rgb is not None
         limits = []
         for name in self.rgb:
@@ -515,6 +560,7 @@ class RasterLayer(Layer):
         """
         element = plot.values()[0]
         data = element.data
+
         if self._contrast_key is not None and self._contrasted_image is not None:
             previous, limits, previous_percentiles = self._contrast_key
             if (
@@ -523,12 +569,14 @@ class RasterLayer(Layer):
                 and previous_percentiles == percentiles
             ):
                 return self._contrasted_image
+
         if self.is_rgb:
             plot = self._stretch_composite(element, clim, percentiles)
-        elif not (self.legend and self.legend.classes):
+        elif not (self.legend and self.legend.class_map):
             # A band's range comes from the view's pixels; classes need none.
             values = element.dimension_values(element.vdims[0], flat=False)
             self.fitted_clim = _fit_limits(values, percentiles)
+
         self._contrasted_image = cast(
             "hv.Overlay",
             plot.opts(hv.opts.Image(clim=clim or self.fitted_clim, backend="bokeh")),
@@ -543,14 +591,17 @@ class RasterLayer(Layer):
         )
         if not channels.size:
             return hv.Overlay([element])
+
         limits = [clim] * 3 if clim is not None else self._get_rgb_limits(stretch)
         self.fitted_clim = (
             min(low for low, _ in limits),
             max(high for _, high in limits),
         )
+
         pixels = np.empty_like(channels, dtype="float32")
         for position, channel_limits in enumerate(limits):
             pixels[position] = stretch_channels(channels[position], channel_limits)
+
         x = element.dimension_values(element.kdims[0], expanded=False)
         y = element.dimension_values(element.kdims[1], expanded=False)
         shown = element.dimension_values("A", flat=False)
@@ -563,29 +614,13 @@ class RasterLayer(Layer):
                 visible=self.visible,
                 cmap=self.cmap,
                 # Name the value only: the map's x and y are Web Mercator metres.
-                tools=[HoverTool(tooltips=[(self.band, "@image")])],
+                tools=["hover"],
+                hover_tooltips=[(self.band, "@image")],
                 backend="bokeh",
             ),
             hv.opts.RGB(alpha=self.alpha, visible=self.visible, backend="bokeh"),
         )
         return cast("hv.Overlay", styled)
-
-    def identify(self, x, y, tolerance=0):
-        """Read one source pixel at a map click."""
-        from pyproj import Transformer
-
-        grid = self.data.gs.geobox
-        x, y = Transformer.from_crs(3857, grid.crs, always_xy=True).transform(x, y)
-        bounds = grid.boundingbox
-        if not (bounds.left <= x <= bounds.right and bounds.bottom <= y <= bounds.top):
-            return {}
-        y_dim, x_dim = self.data.gs.spatial_dims
-        data = self.select_shown_bands().sel({x_dim: x, y_dim: y}, method="nearest")
-        variables = {}
-        for name, variable in data.data_vars.items():
-            variables[name] = mask_missing(variable).variable
-        data = data.assign(variables).compute()
-        return {str(name): str(value.item()) for name, value in data.data_vars.items()}
 
     def get_info(self):
         """Return the source grid and band metadata without computing pixels."""

@@ -3,94 +3,97 @@
 import numpy as np
 import xarray as xr
 
-from geosave.geodata.io.storage import Location
-from geosave.geodata.sampling.layout import ChipMode
-from geosave.geodata.sampling.merger import MergeWindow
-
-from geosave.ml.torch.model.chain.chain import ModelChain
+from geosave.geodata.raster.sampling.typing import Chipping, Sampling
 from geosave.ml.pipeline.prediction.torch.dense import DensePredictor
 
 CLASS_VARIABLE = "class_id"
 
 
 class SegmentationPredictor(DensePredictor):
-    """Classify every pixel: each output pixel is its most probable class.
+    """Classify every pixel; also change detection trained as change classes.
 
     ```text
-    merged logits       (class, y, x) float32
-      softmax           (class, y, x) probabilities
-      argmax            (y, x) most probable class
-      thresholds        a class below its minimum probability -> nodata
-    prediction          Dataset class_id (y, x): uint8, nodata 255 (uint16, 65535 from 255 classes)
+    input     data.rasters: named model arrays
+    logits    (class, y, x) per temporal sample, merged as in DensePredictor
+    output    data.prediction: class_id ((time,) y, x) in the result Dataset, in the smallest
+              integer type holding every class and nodata; legend from class_map
     ```
 
-    Change detection trained as segmentation of change classes uses this
-    predictor too.
+    A pixel takes its most probable class, or nodata when that class's
+    probability is below its threshold or no chip weight reached it.
 
     Args:
-        model: The model chain; its last module returns one logit band per class.
-        class_map: Class value mapped to class name, one per logit band, written
-            as the class map's legend.
-        color_map: Class value mapped to hex colour; None leaves colours to the palette.
-        thresholds: Class value mapped to the minimum probability a pixel needs to
-            keep that class, as threshold calibration finds them; None keeps every
-            most probable class.
-        size: Chip height and width in pixels.
-        overlap: Pixels neighbouring chips share, or a fraction of `size` in [0, 1).
-        mode: Edge policy, as in `DensePredictor`.
-        constant_value: Fill of "constant" padding.
-        window: Taper weighting overlapping logits.
-        batch_size: Chips per model call.
-        context: Model input names mapped to the context readers of each chip,
-            names in `CONTEXT_READERS` such as `{"centroid": "centroid"}`;
-            None reads no context.
-        staging_folder: Folder to merge logits in as Zarr; None merges in memory.
+        class_map: Class value to name, one per logit band: logit band `i`
+            is class value `i`.
+        chipping: Chip size, overlap, edge policy and merge window.
+        sampling: Temporal buckets and samples of dated inputs; None keeps
+            `Sampling`'s defaults, as timeless inputs need.
+        nodata: Value of pixels without a class, as the targets mark them; never a class value.
+        color_map: Class ID to hex colour. Unlisted classes use the palette.
+        thresholds: Class ID to the minimum probability in [0, 1] that keeps it.
+            Unlisted classes have no threshold.
+        invalid_mask: Name of a boolean raster. Pixels flagged in every
+            selected observation receive nodata. None disables masking.
+
+    Raises:
+        ValueError: The class IDs are empty, nonconsecutive or include `nodata`,
+            a colour or threshold names an unknown class, or a threshold is
+            outside [0, 1].
 
     Examples:
         >>> predictor = SegmentationPredictor(
-        ...     model,
-        ...     class_map={0: "water", 1: "trees", 2: "crops"},
-        ...     thresholds={1: 0.6},
-        ...     size=224,
-        ...     overlap=0.25,
+        ...     {0: "water", 1: "trees"},
+        ...     gs.Chipping(224, overlap=0.25, window="hann"),
+        ...     gs.Sampling("MS"),
+        ...     nodata=255,
         ... )
-        >>> predictor(temporal_samples).class_id.dims
-        ('time', 'y', 'x')
+        >>> pipeline = Pipeline(model, predictor, preprocessor=preprocessor)
     """
+
+    _merge_folder = "logits"
 
     def __init__(
         self,
-        model: ModelChain,
-        *,
         class_map: dict[int, str],
+        chipping: Chipping,
+        sampling: Sampling | None = None,
+        *,
+        nodata: int,
         color_map: dict[int, str] | None = None,
         thresholds: dict[int, float] | None = None,
-        size: int,
-        overlap: int | float = 0,
-        mode: ChipMode = "reflect",
-        constant_value: int | float = 0,
-        window: MergeWindow = "boxcar",
-        batch_size: int = 8,
-        context: dict[str, str] | None = None,
-        staging_folder: Location | None = None,
+        invalid_mask: str | None = None,
     ) -> None:
-        super().__init__(
-            model,
-            size=size,
-            overlap=overlap,
-            mode=mode,
-            constant_value=constant_value,
-            window=window,
-            batch_size=batch_size,
-            context=context,
-            staging_folder=staging_folder,
-        )
+        if not class_map:
+            raise ValueError("class_map must contain at least one class")
+        if set(class_map) != set(range(len(class_map))):
+            raise ValueError(
+                "class_map keys must be consecutive class values starting at 0"
+            )
+
+        if nodata in class_map:
+            raise ValueError(f"nodata {nodata} is a class value of class_map")
+
+        for class_id in color_map or {}:
+            if class_id not in class_map:
+                raise ValueError(f"unknown class ID {class_id} in color_map")
+
+        for class_id, threshold in (thresholds or {}).items():
+            if class_id not in class_map:
+                raise ValueError(f"unknown class ID {class_id} in thresholds")
+            if not 0 <= threshold <= 1:
+                raise ValueError(
+                    f"threshold for class {class_id} must be in [0, 1], got {threshold}"
+                )
+
+        super().__init__(chipping, sampling, invalid_mask=invalid_mask)
+
         self.class_map = class_map
+        self.nodata = nodata
         self.color_map = color_map
         self.thresholds = thresholds
 
     def postprocess(self, logits: xr.DataArray) -> xr.Dataset:
-        """Return one sample's class map from its merged `(class, y, x)` logits.
+        """Return one sample's predicted class IDs from its merged `(class, y, x)` logits.
 
         Raises:
             ValueError: The model returns another number of logit bands than
@@ -102,23 +105,24 @@ class SegmentationPredictor(DensePredictor):
                 f"but class_map has {len(self.class_map)} classes"
             )
 
-        dtype, nodata = np.uint8, 255
-        if len(self.class_map) >= 255:
-            dtype, nodata = np.uint16, 65535
+        dtype = np.result_type(
+            np.min_scalar_type(len(self.class_map) - 1),
+            np.min_scalar_type(self.nodata),
+        )
 
         exponentials = xr.ufuncs.exp(logits - logits.max("band"))
         probabilities = exponentials / exponentials.sum("band")
 
         # The merger leaves NaN, never infinity, where no chip reached.
         keep = logits.notnull().all("band")
-        classes = probabilities.argmax("band", skipna=False)
+        winning_ids = probabilities.argmax("band", skipna=False)
         confidence = probabilities.max("band")
 
         for value, threshold in (self.thresholds or {}).items():
-            keep = keep & ~((classes == value) & (confidence < threshold))
+            keep = keep & ~((winning_ids == value) & (confidence < threshold))
 
-        class_map = classes.where(keep, nodata).astype(dtype)
-        class_map = class_map.gs.write_nodata(nodata)
-        class_map = class_map.gs.write_flags(self.class_map, self.color_map)
+        class_ids = winning_ids.where(keep, self.nodata).astype(dtype)
+        class_ids = class_ids.gs.write_nodata(self.nodata)
+        class_ids = class_ids.gs.write_flags(self.class_map, self.color_map)
 
-        return class_map.to_dataset(name=CLASS_VARIABLE)
+        return class_ids.to_dataset(name=CLASS_VARIABLE)

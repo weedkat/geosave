@@ -1,1 +1,1 @@
-"""The preprocessor and its steps, from a one-level raster tree to model inputs."""
+"""The preprocessor and its ordered steps on named rasters."""

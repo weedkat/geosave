@@ -7,45 +7,75 @@ from dataclasses import dataclass
 
 from torch import nn
 
-from .signature import read_forward_inputs, read_returns
+from .signature import format_forward, read_forward_inputs, read_return_hints
 
 
 @dataclass(frozen=True)
 class ModuleSpec:
-    """A built module and the chain names of the values it reads and writes.
+    """A built module and the chain names of the values it reads and writes, when they differ from its class's.
 
-    Without names, the module reads values named as its forward parameters
-    and writes them named as its `returns`. Given names keep the module's
-    shape: one per forward parameter, in order, and one per returned value.
-    A module naming its inputs may read chain inputs no other module writes,
-    such as one encoder per sensor.
+    A registered module class declares `inputs`, one chain name per forward
+    parameter, and `outputs`, one per returned value: one per member of a
+    `tuple[...]` return hint, or one for any other hint. A spec overwrites
+    either, such as one encoder per sensor reading `s1` instead of `image`;
+    a module naming its inputs may read chain inputs no other module writes.
+    `list_modules` shows each registered module's names and forward.
 
     Attributes:
         module: The built module.
-        inputs: The chain names its forward parameters read, in order; None
-            reads them by parameter name.
         outputs: The chain names its returned values are written under, in
-            order; None writes them under its `returns`.
+            order; None keeps its class's `outputs`.
+        inputs: The chain names its forward parameters read, in order; None
+            keeps its class's `inputs`, or its parameter names for a class
+            declaring none.
 
     Raises:
-        TypeError: The names do not fit the module's forward signature.
+        TypeError: The names do not fit the module's forward signature, or
+            neither the spec nor the class names the outputs.
 
     Examples:
-        >>> ModuleSpec(Prithvi(...), inputs=("s1",), outputs=("s1_pyramid",))
-        >>> ModuleSpec(UNet(...))   # reads `pyramid`, writes `feature_map`
+        >>> ModuleSpec(Unet(...))   # reads `pyramid`, writes `feature_map`
+        >>> ModuleSpec(Prithvi(...), inputs=("s1",), outputs=("s1_pyramid", "s1_tokens"))
     """
 
     module: nn.Module
-    inputs: tuple[str, ...] | None = None
     outputs: tuple[str, ...] | None = None
+    inputs: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         # A configuration gives lists; the spec keeps tuples.
-        if self.inputs is not None:
-            object.__setattr__(self, "inputs", tuple(self.inputs))
         if self.outputs is not None:
             object.__setattr__(self, "outputs", tuple(self.outputs))
+        if self.inputs is not None:
+            object.__setattr__(self, "inputs", tuple(self.inputs))
         resolve_names(type(self.module), self.inputs, self.outputs)
+
+
+def read_declared_names(
+    cls: type[nn.Module],
+) -> tuple[tuple[str, ...], tuple[str, ...] | None]:
+    """Return the chain names a module of `cls` reads and writes when no spec overwrites them.
+
+    Args:
+        cls: The module's class.
+
+    Returns:
+        Its `inputs`, or its forward parameter names when it declares none;
+        and its `outputs`, or None when it declares none.
+    """
+    declared_inputs = getattr(cls, "inputs", None)
+    if declared_inputs is None:
+        parameters = []
+        for parameter in read_forward_inputs(cls):
+            parameters.append(parameter.name)
+        declared_inputs = parameters
+
+    declared_outputs = getattr(cls, "outputs", None)
+
+    return (
+        tuple(declared_inputs),
+        None if declared_outputs is None else tuple(declared_outputs),
+    )
 
 
 def resolve_names(
@@ -53,58 +83,59 @@ def resolve_names(
     inputs: Sequence[str] | None,
     outputs: Sequence[str] | None,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """Return the chain names a module of `cls` reads and writes, after checking their shape.
+    """Check and return the chain names a module of `cls` reads and writes.
 
     It reads only the class, so a configuration is checked before anything
     is built.
 
     Args:
         cls: The module's class.
-        inputs: The names its forward parameters read, or None for the
-            parameter names.
-        outputs: The names its returned values take, or None for its `returns`.
+        inputs: The names its forward parameters read, or None for its
+            declared names.
+        outputs: The names its returned values take, or None for its
+            declared names.
 
     Returns:
         The names read, one per forward parameter, and the names written,
         one per returned value.
 
     Raises:
-        TypeError: The class declares no `returns`, a forward parameter has a
-            default, or the names miscount, repeat or are not identifiers.
+        TypeError: A forward parameter has a default; the names miscount,
+            repeat or are not identifiers; or nothing names the outputs.
     """
-    parameters = []
-    for parameter in read_forward_inputs(cls):
-        parameters.append(parameter.name)
-    returns = list(read_returns(cls))
+    declared_inputs, declared_outputs = read_declared_names(cls)
 
-    read = tuple(parameters) if inputs is None else tuple(inputs)
-    written = tuple(returns) if outputs is None else tuple(outputs)
-    check_shape(cls, "inputs", "forward parameters", parameters, read)
-    check_shape(cls, "outputs", "returns", returns, written)
+    read = declared_inputs if inputs is None else tuple(inputs)
+    written = declared_outputs if outputs is None else tuple(outputs)
+    if written is None:
+        raise TypeError(
+            f"{cls.__name__} declares no outputs; name one per value "
+            f"{format_forward(cls)} returns in its spec or configuration"
+        )
+
+    check_names(cls, "inputs", len(read_forward_inputs(cls)), read)
+    check_names(cls, "outputs", len(read_return_hints(cls)), written)
+
     return read, written
 
 
-def check_shape(
-    cls: type[nn.Module],
-    field: str,
-    described: str,
-    own: list[str],
-    names: tuple[str, ...],
+def check_names(
+    cls: type[nn.Module], field: str, count: int, names: tuple[str, ...]
 ) -> None:
-    """Require one valid, distinct name for each of the class's own values.
+    """Require one valid, distinct name for each value forward reads or returns.
 
     Args:
         cls: The module's class.
         field: The spec field the names come from, `inputs` or `outputs`.
-        described: What the class's own names are, for the message.
-        own: The class's own names.
+        count: How many values forward reads or returns.
         names: The names to check.
     """
-    if len(names) != len(own):
+    if len(names) != count:
         raise TypeError(
-            f"{cls.__name__} {described} are ({', '.join(own)}); "
-            f"{field} names {len(names)}: {names}"
+            f"{cls.__name__}.{format_forward(cls)}: {field} needs {count} "
+            f"name(s), got {len(names)}: {names}"
         )
+
     for name in names:
         if not name.isidentifier():
             raise TypeError(

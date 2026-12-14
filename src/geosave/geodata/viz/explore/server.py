@@ -24,20 +24,23 @@ def serve_explorer(explorer: Explorer, *, port: int, address: str | None, **opti
     """Replace a locally owned server and serve independent explorer sessions."""
     if not 1 <= port <= 65535:
         raise ValueError("port must be between 1 and 65535")
+
     served = servers.get(port)
     if served is not None:
         if served is explorer:
             served.stop()
         else:
             served.close()
+
     check_port(port, address)
     server = start_server(
         explorer._create_session,
         port=port,
         address=address,
-        iframe_height=explorer.height + 480,
+        iframe_height=explorer.height,
         **options,
     )
+
     explorer.server = server
     explorer.port = port
     servers[port] = explorer
@@ -48,9 +51,11 @@ def stop_explorer(explorer: Explorer) -> None:
     """Stop and unregister an explorer's server, waiting for its port release."""
     if explorer.server is None or explorer.port is None:
         return
+
     explorer.server.stop()
     if isinstance(explorer.server, threading.Thread):
         explorer.server.join(timeout=STOP_TIMEOUT)
+
     if servers.get(explorer.port) is explorer:
         del servers[explorer.port]
     explorer.server = None

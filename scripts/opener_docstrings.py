@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import argparse
 import ast
-from pathlib import Path
 import textwrap
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-IO = ROOT / "src/geosave/geodata/io"
+GEODATA = ROOT / "src/geosave/geodata"
+OPENERS = GEODATA / "io/openers.py"
 
 
 def options(path: Path, name: str) -> str:
@@ -28,21 +29,22 @@ def options(path: Path, name: str) -> str:
 
 
 def generate() -> str:
-    source = (IO / "openers.py").read_text()
+    source = OPENERS.read_text()
     storage = (ROOT / "scripts/references/storage-options.txt").read_text().rstrip()
     raster = """Open one raster file or one stored group as a Dataset.
 
 Args:
-    source: Path, URL, or UPath ending in .tif, .tiff, .jp2, .png, .zarr,
-        .nc, .nc4, or .cdf. Signed URL queries are preserved.
+    source: Path, URL, or UPath ending in .tif, .tiff, .jp2, .png, .jpg,
+        .jpeg, .zarr, .nc, .nc4, or .cdf. Signed URL queries are preserved.
     group: Zarr or NetCDF group path; None opens the root group.
         Child groups are not opened. Other formats do not accept a group.
     chunks: Dask chunk sizes: {} (default) uses backend-preferred chunks,
         "auto" uses Dask's target sizes, an integer or dimension mapping
         requests sizes, and None uses backend lazy indexing without Dask.
         Coordinate indexes may still be read eagerly.
-    mask_and_scale: False (default) retains stored numbers; True decodes
-        missing values, scale_factor and add_offset into physical values.
+    mask_and_scale: False (default) retains stored numbers. True masks
+        nodata values and applies `scale_factor` and `add_offset`.
+        Separate GDAL mask bands are ignored in both modes.
     storage_options: Filesystem configuration listed below. None uses the
         UPath's options and backend credential discovery.
     **options: Format-specific opening options listed below. Omitted keys
@@ -56,7 +58,11 @@ Returns:
 
 Raises:
     ValueError: Unsupported format or incompatible backend option.
-    TypeError: A sequence is supplied instead of one location.
+    TypeError: A sequence is supplied instead of one path or URL.
+
+Warns:
+    UnreadMaskWarning: A GDAL mask band marks missing pixels. Read the
+        mask with Rasterio to exclude those pixels.
 """
     vector = """Open one vector file as a native GeoDataFrame.
 
@@ -85,26 +91,26 @@ Raises:
 """
     for title, path, name, extra in [
         (
-            "GeoTIFF / COG, JPEG2000 and PNG",
-            IO / "raster/geotiff.py",
+            "GeoTIFF / COG, JPEG2000, PNG and JPEG",
+            GEODATA / "raster/io/geotiff.py",
             "GeoTIFFOpenOptions",
             "",
         ),
-        ("Zarr", IO / "raster/zarr.py", "ZarrOpenOptions", ""),
-        ("NetCDF", IO / "raster/netcdf.py", "NetCDFOpenOptions", ""),
+        ("Zarr", GEODATA / "raster/io/zarr.py", "ZarrOpenOptions", ""),
+        ("NetCDF", GEODATA / "raster/io/netcdf.py", "NetCDFOpenOptions", ""),
     ]:
         raster += f"\n{title} options:\n{extra}{options(path, name)}\n"
     for title, path, name, extra in [
-        ("GeoJSON", IO / "vector/ogr.py", "OGROpenOptions", ""),
+        ("GeoJSON", GEODATA / "vector/io/ogr.py", "OGROpenOptions", ""),
         (
             "GeoPackage",
-            IO / "vector/ogr.py",
+            GEODATA / "vector/io/ogr.py",
             "OGROpenOptions",
             "    layer: Layer name; None requires exactly one layer.\n",
         ),
         (
             "GeoParquet / STAC GeoParquet",
-            IO / "vector/geoparquet.py",
+            GEODATA / "vector/io/geoparquet.py",
             "GeoParquetOpenOptions",
             "",
         ),
@@ -127,12 +133,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
-    target = IO / "openers.py"
     result = generate()
     if args.check:
-        if target.read_text() != result:
+        if OPENERS.read_text() != result:
             raise SystemExit(
                 "Opener docstrings are stale; run scripts/opener_docstrings.py"
             )
     else:
-        target.write_text(result)
+        OPENERS.write_text(result)

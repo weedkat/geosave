@@ -6,9 +6,10 @@ on:
     paths:
       - "docs/**"
       - "README.md"
+      - "examples/01_rasters.ipynb"
+      - "tests/examples/test_notebooks.py"
       - "zensical.toml"
       - "src/geosave/**/*.py"
-      - "src/geosave_flows/**/*.py"
       - "scripts/opener_docstrings.py"
       - "scripts/check_doc_examples.py"
       - "scripts/references/storage-options.txt"
@@ -51,6 +52,16 @@ jobs:
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site
+
+  raster-map:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Run the Sentinel-2 map section of Raster basics
+        run: uv run --group dev pytest -m integration tests/examples/test_notebooks.py::test_raster_map_runs
 
   deploy:
     needs: build

@@ -6,4 +6,4 @@ config.py     ModuleConfig: a module's class and constructor arguments
 registry.py   Registry, MODULES: classes by name
 published.py  Published: values a module offers modules built after it
 signature.py  a module class's forward signature
-catalog.py    list_models"""
+catalog.py    list_modules"""

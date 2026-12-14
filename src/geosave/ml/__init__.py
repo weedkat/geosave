@@ -1,41 +1,76 @@
-"""The pipeline that runs a model from a region to a published prediction, and its stages.
+"""Use a released model through its Pipeline or reuse the model independently.
 
-`Pipeline` is the interface for using a model, as a Hugging Face pipeline is,
-with one stage per geospatial concern. Each ML framework has its own
-subpackage; `geosave.ml.torch` holds PyTorch model chains, modules, training
-and the predictors that run a model chain.
+`Pipeline` runs prediction on named rasters. A release with a configured
+product can fetch imagery for a region. Its stages exchange `PipelineData`.
+Call the configured publisher separately. The PyTorch models, training
+components and predictors are available from `geosave.ml.torch`.
 
 Examples:
+    Load the local release from the Train guide’s sample pair.
+
     >>> from geosave.ml import Pipeline
-    >>> pipeline = Pipeline.from_pretrained("org/landcover-s2")
-    >>> classes = pipeline(pipeline.ingest(region))
+    >>> pipeline = Pipeline.from_pretrained("sample-pipeline")
+    >>> model = pipeline.model
 """
 
-from geosave.ml.pipeline.ingestion.base import RasterIngestor
-from geosave.ml.pipeline.ingestion.sentinel1_rtc import Sentinel1RTCIngestor
-from geosave.ml.pipeline.ingestion.sentinel2_l2a import Sentinel2L2AIngestor
-from .pipeline.pipeline import Pipeline
+from typing import TYPE_CHECKING, Any
+
+from geosave.ml.pipeline.ingestion.ingestor import Ingestor
 from geosave.ml.pipeline.prediction.base import Predictor
-from geosave.ml.pipeline.preprocessing.steps.composite import Composite
-from geosave.ml.pipeline.preprocessing.steps.base import LeafStep, Step
-from geosave.ml.pipeline.preprocessing.steps.mask_and_scale import MaskAndScale
 from geosave.ml.pipeline.preprocessing.preprocessor import Preprocessor
+from geosave.ml.pipeline.preprocessing.steps.align_grid import AlignGrid
+from geosave.ml.pipeline.preprocessing.steps.base import RasterStep, Step
+from geosave.ml.pipeline.preprocessing.steps.composite import Composite
+from geosave.ml.pipeline.preprocessing.steps.fill_missing import FillMissing
+from geosave.ml.pipeline.preprocessing.steps.mask_and_scale import MaskAndScale
+from geosave.ml.pipeline.preprocessing.steps.masks import (
+    ClassMask,
+    S2CloudlessMask,
+    SCLCloudMask,
+)
+from geosave.ml.pipeline.preprocessing.steps.normalize import Normalize
+from geosave.ml.pipeline.preprocessing.steps.select_bands import SelectBands
 from geosave.ml.pipeline.preprocessing.steps.stack import Stack
-from geosave.ml.pipeline.publishing.cog import CogPublisher
 from geosave.ml.pipeline.publishing.base import Publisher
 
+from .pipeline.pipeline import Pipeline
+from .pipeline.typing import PipelineData
+
+if TYPE_CHECKING:
+    from geosave.ml.pipeline.publishing.cog import CogPublisher
+
+
+def __getattr__(name: str) -> Any:
+    """Import STAC publishing only when requested."""
+    if name == "CogPublisher":
+        from geosave.ml.pipeline.publishing.cog import CogPublisher
+
+        return CogPublisher
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted({*globals(), *__all__})
+
+
 __all__ = [
+    "AlignGrid",
     "CogPublisher",
     "Composite",
-    "LeafStep",
-    "MaskAndScale",
+    "FillMissing",
+    "Ingestor",
+    "Normalize",
     "Pipeline",
+    "PipelineData",
     "Predictor",
     "Preprocessor",
     "Publisher",
-    "RasterIngestor",
-    "Sentinel1RTCIngestor",
-    "Sentinel2L2AIngestor",
+    "MaskAndScale",
+    "SCLCloudMask",
+    "ClassMask",
+    "S2CloudlessMask",
+    "RasterStep",
+    "SelectBands",
     "Stack",
     "Step",
 ]

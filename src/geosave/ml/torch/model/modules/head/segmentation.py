@@ -29,6 +29,8 @@ class SegmentationHead(DenseHead):
         2
     """
 
+    outputs = ("logits",)
+
     def __init__(
         self,
         num_classes: int,
@@ -42,7 +44,7 @@ class SegmentationHead(DenseHead):
                 f"a segmentation head needs at least one class, got {num_classes}"
             )
         super().__init__(
-            num_classes=num_classes,
+            out_channels=num_classes,
             feature_channels=feature_channels,
             input_size=input_size,
             hidden_channels=hidden_channels,

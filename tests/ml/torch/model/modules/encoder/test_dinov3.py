@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from geosave.ml.torch import ModelChain, ModuleSpec, list_models
+from geosave.ml.torch import ModelChain
 from geosave.ml.torch.model.modules.encoder.dinov3 import DINOv3, DINOv3Embedding
 
 MODEL_NAME = "vit_small_patch16_dinov3.lvd1689m"
@@ -16,7 +16,7 @@ def image() -> torch.Tensor:
 
 
 def test_dinov3_returns_one_feature_map_and_prefix_tokens_per_level(image):
-    encoder = DINOv3(model_name=MODEL_NAME, pretrained=False, input_size=32).eval()
+    encoder = DINOv3(weights=MODEL_NAME, pretrained=False, input_size=32).eval()
 
     with torch.no_grad():
         pyramid, prefix_tokens = encoder(image)
@@ -30,26 +30,15 @@ def test_dinov3_returns_one_feature_map_and_prefix_tokens_per_level(image):
 
 def test_dinov3_embedding_is_timms_pooled_pre_logits_output(image):
     encoder = DINOv3Embedding(
-        model_name=MODEL_NAME, pretrained=False, input_size=32
+        weights=MODEL_NAME, pretrained=False, input_size=32
     ).eval()
 
+    chain = ModelChain(encoder=encoder).eval()
+
     with torch.no_grad():
-        embedding = encoder(image)
+        embedding = chain(image=image)
         expected = encoder.model(image)
 
     assert encoder.embedding_channels == 384
     assert embedding.shape == (2, 384)
     torch.testing.assert_close(embedding, expected)
-
-
-def test_dinov3_embedding_runs_alone_as_a_chain():
-    chain = ModelChain(
-        encoder=ModuleSpec(
-            DINOv3Embedding(model_name=MODEL_NAME, pretrained=False, input_size=32)
-        )
-    )
-
-    assert [parameter.name for parameter in chain.inputs] == ["image"]
-    assert list_models().loc[("encoder", "dinov3_embedding"), "forward"] == (
-        "forward(image) -> embedding"
-    )

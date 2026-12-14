@@ -3,53 +3,21 @@
 import json
 from copy import deepcopy
 
-import geopandas as gpd
 import pyarrow.parquet as pq
 import pytest
-from shapely.geometry import Point
 
-from geosave.geodata.core.vector.catalog import GeoCatalog
-from geosave.geodata.core.vector.vector import GeoVector
+from geosave.errors import VectorValidationError
 from geosave.geodata import stac
 from geosave.geodata.io.openers import open_vector
-from geosave.geodata.stac.catalog.collections import concat_catalogs
-from geosave.geodata.stac.catalog.items import create_catalog
-from geosave.geodata.stac.stamps import stamp_properties
-from tests.geodata.conftest import create_test_collection
+from geosave.geodata.products.stac.stamps import stamp_properties
+from geosave.geodata.stac.catalog.table import concat_catalogs, create_catalog
 from tests.geodata.stac.conftest import entry
-from tests.geodata.stac.test_publish import publish_two_grids
+from tests.geodata.stac.raster.test_publish import publish_two_grids
 
 
-def test_catalog_preserves_item_order_and_copies_collection_definitions():
-    collection = create_test_collection("optical", description="Optical imagery")
-    before = deepcopy(collection.to_dict())
-    first = entry("optical")
-    second = entry("optical")
-    first.id = "first"
-    second.id = "second"
-
-    catalog = create_catalog([second, first], collections=[collection])
-    collection.description = "Changed"
-
-    assert isinstance(catalog, gpd.GeoDataFrame)
-    assert type(catalog.gs) is GeoVector
-    assert type(catalog.stac) is GeoCatalog
-    assert catalog.id.tolist() == ["second", "first"]
-    assert catalog.crs.to_epsg() == 4326
-    assert "bbox" not in catalog
-    assert catalog.attrs["stac-geoparquet"]["collections"]["optical"] == before
-
-
-def test_empty_catalog_has_the_item_columns():
-    catalog = create_catalog([])
-
-    assert catalog.empty
-    assert {"id", "links", "assets", "stac_extensions", "geometry"} <= set(catalog)
-    assert catalog.stac.to_items() == []
-
-
-def test_catalog_takes_the_collection_published_items_link_to(tmp_path):
+def test_published_items_round_trip_through_their_catalog(tmp_path):
     items, _, _ = publish_two_grids(tmp_path)
+    properties = [deepcopy(item.properties) for item in items]
 
     catalog = create_catalog(items)
 
@@ -58,21 +26,18 @@ def test_catalog_takes_the_collection_published_items_link_to(tmp_path):
     assert catalog["eo:cloud_cover"].tolist() == [24.001125, 40.0]
     assert list(catalog.stac.collections) == ["optical"]
 
+    restored = catalog.stac.to_items()
 
-def test_catalog_rows_convert_back_to_the_items(tmp_path):
-    items, _, _ = publish_two_grids(tmp_path)
-
-    restored = create_catalog(items).stac.to_items()
-
+    assert [item.properties for item in items] == properties
     assert [item.id for item in restored] == [item.id for item in items]
     for original, item in zip(items, restored, strict=True):
         assert item.datetime == original.datetime
         # stac-geoparquet restates the datetime with microseconds.
-        original.properties.pop("datetime", None)
         item.properties.pop("datetime", None)
         assert item.properties == original.properties
-        assert item.stac_extensions == original.stac_extensions
-        assert item.get_collection().id == "optical"
+        assert set(item.stac_extensions) == set(original.stac_extensions)
+        collection = item.get_collection()
+        assert collection is not None and collection.id == "optical"
         for key, asset in original.assets.items():
             assert item.assets[key].to_dict() == asset.to_dict()
 
@@ -87,20 +52,20 @@ def test_published_catalog_round_trips_through_geoparquet(tmp_path):
     restored = opened.stac.to_items()
 
     # Hrefs are stored absolute, so any stac-geoparquet reader locates the assets.
-    stored = pq.read_table(path).column("assets")[0].as_py()["red"]["href"]
-    assert stored == str(tmp_path / "published" / "20250601" / "red.tif")
-    assert restored[0].assets["red"].href == stored
+    stored = pq.read_table(path).column("assets")[0].as_py()["image"]["href"]
+    assert stored == str(tmp_path / "published" / "20250601" / "image.tif")
+    assert restored[0].assets["image"].href == stored
     assert list(opened.stac.collections) == ["optical"]
-    loaded = stac.load_native_datasets(
+    tree = stac.load_native(
         restored,
         chunks={},
         with_properties=[{"key": "eo:cloud_cover", "dtype": "float64"}],
         stamps=["collection", stamp_properties],
     )
     sources = [fine, coarse]
-    for (_, _, native), source in zip(loaded, sources, strict=True):
-        # Arrow keeps a row's assets as a struct, ordered by key.
-        assert sorted(native.data_vars) == sorted(source.data_vars)
+    for leaf, source in zip(tree.leaves, sources, strict=True):
+        native = leaf.to_dataset()
+        assert set(native.data_vars) == set(source.data_vars)
         assert native.gs.geobox == source.gs.geobox
         assert native.gs.stac_collection.id == "optical"
         assert native["eo_cloud_cover"].values.tolist() == [24.001125, 40.0]
@@ -120,15 +85,7 @@ def test_a_row_converts_to_the_item_its_table_gives(tmp_path):
         json.dumps(table_item.to_dict())
     )
     assert item.get_collection().id == "optical"
-    assert catalog.iloc[1].gs.region.timespan == catalog.iloc[[1]].gs.region.timespan
-
-
-def test_a_plain_feature_row_is_not_an_item():
-    rows = gpd.GeoDataFrame({"geometry": [Point(0, 0)]}, crs="EPSG:4326")
-    from geosave.geodata.errors import VectorValidationError
-
-    with pytest.raises(VectorValidationError, match=r"Missing columns \['id'"):
-        rows.iloc[0].stac.to_item()
+    assert catalog.iloc[1].gs.region.timespan == catalog.iloc[[1]].gs.timespan
 
 
 def test_catalog_rows_load_as_one_dataset(tmp_path):
@@ -139,13 +96,13 @@ def test_catalog_rows_load_as_one_dataset(tmp_path):
         chunks={}, like=fine, bands=["red", "nir"], stamps=["collection"]
     )
 
-    assert scene.gs.stac_collection.id == "optical"
+    collection = scene.gs.stac_collection
+    assert collection is not None and collection.id == "optical"
     for name in ("red", "nir"):
         assert scene[name].chunks is not None
         assert (scene[name].values == fine[name].values).all()
 
     mixed = concat_catalogs([catalog, create_catalog([entry("radar")])])
-    from geosave.geodata.errors import VectorValidationError
 
     with pytest.raises(VectorValidationError, match="collections"):
         mixed.stac.to_dataset(chunks={})
@@ -161,3 +118,4 @@ def test_relative_item_hrefs_become_absolute_in_the_table():
     catalog = create_catalog([item])
 
     assert catalog["assets"][0]["red"]["href"] == "s3://bucket/scenes/red.tif"
+    assert item.assets["red"].href == "./red.tif"

@@ -1,25 +1,13 @@
 """Supervised segmentation: the training module and the data that feeds it."""
 
-from .datamodule import DataModule
-from .dataset import (
-    InputSample,
-    RasterDataset,
-    RasterTileDataset,
-    Sample,
-    SampleDataset,
-    Tile,
-    TileDataset,
-)
-from .module import Module
+from .datamodule import SemSegDataModule
+from .dataset import SemSegDataset, open_target
+from .module import EncoderDecoderConfig, SemSegModule
 
 __all__ = [
-    "DataModule",
-    "InputSample",
-    "Module",
-    "RasterDataset",
-    "RasterTileDataset",
-    "Sample",
-    "SampleDataset",
-    "Tile",
-    "TileDataset",
+    "EncoderDecoderConfig",
+    "SemSegDataModule",
+    "SemSegDataset",
+    "SemSegModule",
+    "open_target",
 ]

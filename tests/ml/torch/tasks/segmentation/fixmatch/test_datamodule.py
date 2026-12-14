@@ -1,116 +1,183 @@
-from __future__ import annotations
+"""Labelled and unlabelled training inputs share the supervised release pipeline."""
 
-from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
-from torch.utils.data import Dataset
+from lightning.pytorch.cli import LightningCLI
+from odc.geo.geobox import GeoBox
 
-import geosave.ml.torch.tasks.segmentation.fixmatch as fixmatch
-from geosave.ml.torch.tasks.segmentation.supervised import InputSample
+import geosave as gs
+from geosave.ml import Pipeline, PipelineData
+from geosave.ml.torch.tasks.segmentation.fixmatch import SemSegDataModule, SemSegModule
+from tests.conftest import build_dataset
 from tests.ml.torch.tasks.segmentation.supervised.test_datamodule import (
     FLIP,
-    Chips,
-    Tiles,
-    _batch,
+    build_batch,
+)
+from tests.ml.torch.tasks.segmentation.supervised.test_module import (
+    CHAIN_ARGS,
+    write_tiles,
 )
 
-NOISE = [{"name": "RandomGaussianNoise", "init_args": {"std": 0.5, "p": 1.0}}]
+NOISE = [{"name": "RandomGaussianNoise", "init_args": {"std": 0.1, "p": 1.0}}]
 
 
-class Scenes(Dataset[InputSample]):
-    """Unlabeled source returning only model inputs."""
-
-    def __len__(self) -> int:
-        return 6
-
-    def __getitem__(self, index: int) -> InputSample:
-        return {"image": torch.full((2, 8, 8), float(index))}
-
-
-def test_strong_augmentations_cannot_move_geometry(tmp_path):
-    with pytest.raises(ValueError, match="geometry"):
-        _training(tmp_path, strong_augmentations=FLIP)
-
-
-def build_data(**changes: object) -> fixmatch.DataModule:
-    """Return a DataModule with every argument stated, as the YAML config states it."""
-    arguments = {
-        "train": Chips(),
-        "val": Tiles(),
-        "test": None,
-        "unlabeled": Scenes(),
-        "layers": ["image"],
-        "augmentations": [],
-        "strong_augmentations": [],
-        "cutmix": 0.0,
-        "ignore_index": 255,
-        "batch_size": 8,
-        "eval_batch_size": 1,
-        "num_workers": 0,
-    }
-    arguments.update(changes)
-    return fixmatch.DataModule(**arguments)
+def build_data(strong_augmentations):
+    return SemSegDataModule(
+        "labels.csv",
+        unlabeled_table="images.csv",
+        raster_columns=["image"],
+        nodata=255,
+        class_map={0: "background", 1: "target"},
+        chipping=gs.Chipping(8),
+        batch_size=2,
+        augmentations=FLIP,
+        strong_augmentations=strong_augmentations,
+    )
 
 
-def _training(tmp_path: Path, **options: object) -> fixmatch.DataModule:
-    """Build only the batch pipelines of a module that is fitting."""
-    data = build_data(**options)
+def test_views_share_the_same_pixels_and_context_before_adding_noise():
+    data = build_data(NOISE)
     data.trainer = SimpleNamespace(training=True)  # type: ignore[assignment]
-    return data
+    pixels, context, target, indexes = build_batch()
+    image = pixels["image"]
+    sensors = {"s1": image, "s2": image + 10}
+    batch = {
+        "labeled": (pixels, context, target, indexes),
+        "unlabeled": (sensors, context, indexes),
+    }
+
+    result = data.on_after_batch_transfer(batch, 0)
+    labeled, _, labels, _ = result["labeled"]
+    torch.testing.assert_close(labeled["image"], image.flip(-1))
+    torch.testing.assert_close(labels, target.flip(-1))
+
+    weak = result["unlabeled"]["weak"]
+    strong = result["unlabeled"]["strong"]
+    for name, sensor in sensors.items():
+        torch.testing.assert_close(weak[name], sensor.flip(-1))
+        assert not torch.equal(strong[name], weak[name])
+        torch.testing.assert_close(strong[name], weak[name], atol=1.0, rtol=0.0)
+    for name, value in context.items():
+        assert weak[name] is value
+        assert strong[name] is value
 
 
-def _unlabeled(times: int = 0) -> InputSample:
-    inputs, _ = _batch(times)
-    inputs["location_coords"] = torch.ones(2, 2)
-
-    return inputs
+def test_strong_augmentation_must_preserve_geometry():
+    with pytest.raises(ValueError, match="geometry"):
+        build_data(FLIP)
 
 
-def test_strong_views_perturb_the_weak_view_without_moving_it(tmp_path) -> None:
-    data = _training(tmp_path, augmentations=FLIP, strong_augmentations=NOISE)
-    inputs = _unlabeled()
+def test_fit_uses_an_imagery_only_table_and_releases_a_segmentation_pipeline(tmp_path):
+    table = write_tiles(tmp_path)
+    extra = tmp_path / "extra"
+    extra.mkdir()
+    grid = GeoBox.from_bbox((0, 0, 480, 320), crs="EPSG:32633", resolution=10)
+    scene = build_dataset(
+        {
+            "B04": (("y", "x"), np.full((32, 48), 2000, dtype="uint16")),
+            "B08": (("y", "x"), np.full((32, 48), 6000, dtype="uint16")),
+        },
+        grid,
+    )
+    for band in scene.data_vars.values():
+        band.attrs["scale_factor"] = np.float32(0.0001)
+    gs.io.write_cog(scene, extra / "unlabeled.tif")
+    images = extra / "images.csv"
+    images.write_text("image\nunlabeled.tif\n")
 
-    batch = data.on_after_batch_transfer(
-        {"labeled": _batch(), "unlabeled": _unlabeled()}, 0
+    method = "geosave.ml.torch.tasks.segmentation.fixmatch"
+    cli = LightningCLI(
+        subclass_mode_model=True,
+        subclass_mode_data=True,
+        auto_configure_optimizers=False,
+        save_config_callback=None,
+        run=False,
+        seed_everything_default=0,
+        args={
+            "model": {
+                "class_path": f"{method}.SemSegModule",
+                "init_args": {
+                    **CHAIN_ARGS,
+                    "num_classes": 2,
+                    "nodata": 255,
+                    "confidence": 0.6,
+                    "unlabeled_weight": 0.5,
+                },
+            },
+            "data": {
+                "class_path": f"{method}.SemSegDataModule",
+                "init_args": {
+                    "table": table,
+                    "unlabeled_table": str(images),
+                    "raster_columns": ["image"],
+                    "nodata": 255,
+                    "class_map": {0: "low", 1: "high"},
+                    "chipping": {"size": 32, "overlap": 8},
+                    "batch_size": 2,
+                    "preprocessing_steps": [
+                        {
+                            "class_path": "geosave.ml.SelectBands",
+                            "init_args": {
+                                "bands": ["B04", "B08"],
+                                "targets": ["image"],
+                            },
+                        },
+                        {
+                            "class_path": "geosave.ml.MaskAndScale",
+                            "init_args": {"targets": ["image"]},
+                        },
+                        {
+                            "class_path": "geosave.ml.Stack",
+                            "init_args": {"output": "image", "inputs": ["image"]},
+                        },
+                    ],
+                    "strong_augmentations": NOISE,
+                },
+            },
+            "trainer": {
+                "accelerator": "cpu",
+                "max_epochs": 1,
+                "limit_train_batches": 1,
+                "num_sanity_val_steps": 0,
+                "logger": False,
+                "enable_progress_bar": False,
+                "enable_model_summary": False,
+                "enable_checkpointing": False,
+                "default_root_dir": str(tmp_path),
+            },
+        },
+    )
+    cli.trainer.fit(cli.model, cli.datamodule)
+    pixels, _, _ = cli.datamodule.unlabeled_dataset[0]
+    torch.testing.assert_close(pixels["image"][:, 0, 0], torch.tensor([0.2, 0.6]))
+
+    metrics = cli.trainer.callback_metrics
+    assert torch.isfinite(metrics["val_iou_macro"])
+    torch.testing.assert_close(
+        metrics["train_loss"],
+        metrics["train_labeled_loss"] + 0.5 * metrics["train_unlabeled_loss"],
     )
 
-    views = batch["unlabeled"]
-    weak, strong = views["weak"], views["strong"]
-    torch.testing.assert_close(weak["image"], inputs["image"].flip(-1))
-    noise = strong["image"] - weak["image"]
-    assert noise.abs().gt(0).any()
-    assert noise.abs().mean() < 2.0
-    assert torch.equal(weak["location_coords"], inputs["location_coords"])
-    assert set(views) == {"weak", "strong"}
+    checkpoint = tmp_path / "fixmatch.ckpt"
+    cli.trainer.save_checkpoint(checkpoint)
+    images.rename(extra / "archived.csv")
+    module = SemSegModule.load_from_checkpoint(checkpoint, weights_only=False)
+    data = SemSegDataModule.load_from_checkpoint(checkpoint, weights_only=False)
+    assert module.confidence == 0.6
+    assert module.unlabeled_weight == 0.5
+    assert data.unlabeled_table == str(images)
 
+    (scores,) = cli.trainer.test(module, datamodule=data, verbose=False)
+    assert 0 <= scores["test_iou_macro"] <= 1
 
-def test_labeled_chips_are_finished_as_in_supervised_training(tmp_path) -> None:
-    data = _training(tmp_path, augmentations=FLIP)
-    original = _batch()
-
-    batch = data.on_after_batch_transfer(
-        {"labeled": _batch(), "unlabeled": _unlabeled()}, 0
-    )
-
-    inputs, target = batch["labeled"]
-    original_inputs, original_target = original
-    torch.testing.assert_close(inputs["image"], original_inputs["image"].flip(-1))
-    assert torch.equal(target, original_target.flip(-1))
-
-
-def test_shared_geometry_is_applied_before_splitting_views(tmp_path) -> None:
-    crop = [{"name": "CenterCrop", "init_args": {"size": (4, 4)}}]
-    data = _training(tmp_path, augmentations=crop)
-    original = _unlabeled(times=2)
-
-    result = data.on_after_batch_transfer(
-        {"labeled": _batch(), "unlabeled": original}, 0
-    )
-
-    for view in ("weak", "strong"):
-        torch.testing.assert_close(
-            result["unlabeled"][view]["image"],
-            original["image"][..., 2:6, 2:6],
-        )
+    release = tmp_path / "release"
+    data.create_pipeline(module.model).save_pretrained(release)
+    pipeline = Pipeline.from_pretrained(release, local_files_only=True)
+    scene = gs.open_raster(tmp_path / "image3.tif")
+    prediction = pipeline(PipelineData({"image": scene}), device="cpu").prediction
+    assert prediction is not None
+    assert prediction.class_id.gs.geobox == scene.gs.geobox
+    assert prediction.class_id.gs.flags.class_map == {0: "low", 1: "high"}

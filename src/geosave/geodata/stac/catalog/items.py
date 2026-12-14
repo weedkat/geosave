@@ -1,88 +1,27 @@
-"""Convert native Items to item-table rows, and rows back to Items."""
+"""Convert between catalog rows and native PySTAC Items."""
 
 from __future__ import annotations
 
-import re
-from collections.abc import Iterable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, cast
+from collections.abc import Mapping
+from copy import copy
+from datetime import datetime
+from typing import TYPE_CHECKING, Any
 
 import geopandas as gpd
 import pandas as pd
+import pystac
+import shapely
 
-from .collections import write_collections
-from .hrefs import ABSOLUTE_HREF
-from .layout import ITEM_COLUMNS
+from geosave.geodata.conventions import GEOMETRY
+from geosave.geodata.utils.storage import create_upath
+
+from .collections import read_collections
+from .layout import ABSOLUTE_HREF, to_arrow
 
 if TYPE_CHECKING:
-    import pystac
+    from geosave.typing import URLPath
 
-    from geosave.geodata.typing import GeoDataFrame
-
-# One Item as STAC JSON: open-ended fields under the keys the specification names.
 type ItemJSON = dict[str, Any]
-ABSOLUTE_HREF_PATTERN = re.compile(ABSOLUTE_HREF)
-
-
-def create_catalog(
-    items: Sequence[pystac.Item],
-    *,
-    collections: Iterable[pystac.Collection] = (),
-) -> GeoDataFrame:
-    """Lay Items out as an item table, one row per Item, as stac-geoparquet does.
-
-    The stac-geoparquet library builds the columns. Item tables otherwise
-    come from `StacClient.search`, `create_catalog` over published Items and reading a
-    stac-geoparquet file.
-
-    Args:
-        items: Native Items, as `stac.publish_item` returns them. A relative
-            asset href is made absolute against its Item's own location.
-            Inputs are not changed.
-        collections: Collections the table carries beside the ones the Items
-            link to, as a stac-geoparquet file's footer metadata does.
-
-    Returns:
-        Item table in WGS84, in the order given. No Items give the empty
-        table, with the Item columns, that a search matching nothing returns.
-
-    Raises:
-        ValueError: Two definitions of one Collection disagree, or an asset
-            href is relative and its Item states no location.
-
-    Examples:
-        >>> create_catalog(items)["id"].tolist()
-        ['20250601T103000', '20250602T103000']
-    """
-    import pystac
-    from stac_geoparquet.arrow import parse_stac_items_to_arrow
-
-    item_dicts = []
-    collections = list(collections)
-    for item in items:
-        collection_link = item.get_single_link(pystac.RelType.COLLECTION)
-        if collection_link is not None:
-            if isinstance(collection_link.target, pystac.Collection):
-                collections.append(collection_link.target)
-        item_dicts.append(to_item_dict(item))
-
-    if item_dicts:
-        arrow_table = parse_stac_items_to_arrow(
-            item_dicts, drop_invalid_properties=False
-        ).read_all()
-        # Arrow's own column types are kept, as `open_vector` keeps them. The
-        # `bbox` covering goes, as geopandas drops it on read: geometry states it.
-        catalog = gpd.GeoDataFrame.from_arrow(
-            arrow_table, to_pandas_kwargs={"types_mapper": pd.ArrowDtype}
-        ).drop(columns="bbox")
-    else:
-        catalog = gpd.GeoDataFrame(
-            columns=pd.Index([*ITEM_COLUMNS, "geometry"]),
-            geometry="geometry",
-            crs="EPSG:4326",
-        )
-
-    write_collections(catalog, collections)
-    return cast("GeoDataFrame", catalog)
 
 
 def to_item_dict(item: pystac.Item) -> ItemJSON:
@@ -92,21 +31,20 @@ def to_item_dict(item: pystac.Item) -> ItemJSON:
     table's footer carries the Collection.
 
     Raises:
-        ValueError: An asset href is relative and the Item states no location.
+        ValueError: An asset href is relative and the Item states no self href.
     """
-    # Transforming link hrefs reads a searched Item's API root over HTTP.
-    item_dict = item.to_dict(include_self_link=False, transform_hrefs=False)
+    if "collection" in item.properties:
+        raise ValueError(
+            "A property named 'collection' would become the Item's collection ID"
+        )
 
-    for key, asset in item.assets.items():
-        if ABSOLUTE_HREF_PATTERN.match(asset.href):
-            continue
-        href = asset.get_absolute_href()
-        if href is None:
-            raise ValueError(
-                f"Item {item.id!r}: asset {key!r} has the relative href "
-                f"{asset.href!r} and the Item states no location to resolve it against"
-            )
-        item_dict["assets"][key]["href"] = href
+    # PySTAC writes datetime into the properties during serialization.
+    snapshot = copy(item)
+    snapshot.properties = item.properties.copy()
+
+    # Transforming link hrefs reads a searched Item's API root over HTTP.
+    item_dict = snapshot.to_dict(include_self_link=False, transform_hrefs=False)
+    resolve_item_hrefs(item_dict, item.get_self_href())
 
     located_links = []
     for link in item_dict["links"]:
@@ -116,26 +54,61 @@ def to_item_dict(item: pystac.Item) -> ItemJSON:
     return item_dict
 
 
-def build_item(
-    item_dict: ItemJSON,
+def resolve_item_hrefs(record: ItemJSON, source: URLPath | None) -> None:
+    """Resolve a STAC record's relative assets against its Item or table file in place."""
+    path = None
+    for key, asset in record["assets"].items():
+        href = asset["href"]
+        if ABSOLUTE_HREF.match(href):
+            continue
+        if source is None:
+            raise ValueError(
+                f"Item {record['id']!r}: asset {key!r} has the relative href "
+                f"{href!r} and the Item states no self href to resolve it against"
+            )
+        if path is None:
+            path = create_upath(source).absolute()
+        asset["href"] = str(path.joinuri(href))
+
+
+def items_from_table(rows: gpd.GeoDataFrame) -> list[pystac.Item]:
+    """Decode validated catalog rows in order using the table's CRS and footer."""
+    from stac_geoparquet.arrow import stac_table_to_items
+
+    if rows.empty:
+        return []
+
+    collections = read_collections(rows.attrs)
+    records = stac_table_to_items(to_arrow(rows))
+    return [item_from_record(record, collections) for record in records]
+
+
+def item_from_row(row: pd.Series) -> pystac.Item:
+    """Decode a single WGS84 row, which no longer has its table's Arrow schema."""
+    from stac_geoparquet import to_dict
+
+    record = to_dict(row.to_dict())
+    geometry = row[GEOMETRY]
+    record["bbox"] = None if geometry is None else shapely.bounds(geometry).tolist()
+    return item_from_record(record, read_collections(row.attrs))
+
+
+def item_from_record(
+    record: ItemJSON,
     collections_by_id: Mapping[str, pystac.Collection],
 ) -> pystac.Item:
     """Build a pystac Item from the JSON dict stac-geoparquet makes of one row.
 
     Args:
-        item_dict: One row as `stac_geoparquet.to_dict` or
+        record: One row as `stac_geoparquet.to_dict` or
             `stac_table_to_items` returns it.
         collections_by_id: The table's Collections; the Item links to its own.
 
     Returns:
         New Item without the properties the row leaves empty.
     """
-    from datetime import datetime
-
-    import pystac
-
     stated_properties = {}
-    for key, value in item_dict["properties"].items():
+    for key, value in record["properties"].items():
         # A table holds every collection's fields; the ones this Item's
         # collection lacks are empty.
         if value is None:
@@ -149,11 +122,12 @@ def build_item(
         {
             "type": "Feature",
             "stac_version": pystac.get_stac_version(),
-            **item_dict,
+            **record,
             "properties": stated_properties,
         }
     )
 
-    if item.collection_id in collections_by_id:
+    if item.collection_id is not None and item.collection_id in collections_by_id:
         item.set_collection(collections_by_id[item.collection_id])
+
     return item

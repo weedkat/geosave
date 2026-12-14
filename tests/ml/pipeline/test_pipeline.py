@@ -1,196 +1,219 @@
+"""A pipeline runs its stages in order: ingestion, preprocessing, then the predictor with the model."""
+
+from dataclasses import replace
 from pathlib import Path
 
-import dask
+import dask.array
 import numpy as np
 import pytest
-import yaml
 import xarray as xr
 from huggingface_hub import ModelHubMixin
-from jsonargparse import ArgumentError
-
-from geosave.geodata.core.region import GeoRegion
 from odc.geo.xr import xr_zeros
+
+import geosave as gs
+from geosave.geodata.products.stac.sentinel.s2_l2a import SCL_CLASS_MAP
+from geosave.geodata.region.region import GeoRegion
 from geosave.ml import (
+    Ingestor,
+    MaskAndScale,
     Pipeline,
     Preprocessor,
-    Publisher,
-    RasterIngestor,
-    Sentinel2L2AIngestor,
+    SCLCloudMask,
+    SelectBands,
 )
-from geosave.ml.pipeline.ingestion.sentinel2_l2a import SCL_CLASSES
-from geosave.ml.pipeline.preprocessing.steps.mask_and_scale import MaskAndScale
-from geosave.ml.pipeline.preprocessing.steps.composite import Composite
+from geosave.ml.pipeline.prediction.base import Predictor
 from geosave.ml.pipeline.preprocessing.steps.base import Step
-from geosave.ml.pipeline.prediction.base import Predictor, stack_samples
 from geosave.ml.pipeline.publishing.cog import CogPublisher
-from geosave.ml.pipeline.typing import (
-    PredictedRaster,
-    PredictedGeometries,
-    TemporalSamples,
-)
+from geosave.ml.pipeline.typing import PipelineData
+from geosave.typing import NamedRasters, URLPath
 from tests.geodata.conftest import build_raster
-from tests.ml.pipeline.ingestion.test_sentinel2_l2a import (
+from tests.geodata.products.stac.sentinel.test_s2_l2a import (
     REGION,
-    create_region_ingestor,
+    create_region_product,
 )
 
 
-class Elevation(RasterIngestor):
-    """A static collection: one timeless raster on its own grid."""
+class Elevation(gs.products.RasterProduct):
+    """A static collection with a single timeless raster on its own grid."""
 
-    def __init__(self, name: str = "dem") -> None:
-        self.name = name
-
-    def __call__(self, region: GeoRegion) -> xr.Dataset:
-        return build_raster()[["red"]].rename(red="height").chunk()
+    def load(self, region: GeoRegion, *, geobox=None) -> xr.Dataset:
+        return build_raster()[["red"]].rename(red="height")[self.bands].chunk()
 
 
 class TopClass(ModelHubMixin):
-    """A framework-free stand-in model: the class every chip scores highest.
-
-    The Hub mixin writes `class_index` to `config.json` and reads it back.
-    """
+    """A framework-free stand-in model: the class every chip scores highest."""
 
     def __init__(self, class_index: int = 1) -> None:
         self.class_index = class_index
 
-    def _save_pretrained(self, save_directory: Path) -> None:
-        pass
 
-    @classmethod
-    def _from_pretrained(
-        cls,
-        *,
-        model_id,
-        revision,
-        cache_dir,
-        force_download,
-        local_files_only,
-        token,
-        **model_kwargs,
-    ) -> "TopClass":
-        return cls(**model_kwargs)
-
-
-class Constant(Predictor[PredictedRaster]):
+class Constant(Predictor):
     """A framework-free stand-in predictor: every pixel is its model's class."""
 
-    def __init__(self, model: TopClass, *, name: str = "class_id") -> None:
-        self.model = model
+    def __init__(
+        self,
+        *,
+        name: str = "class_id",
+        freq: str = "D",
+        size: int = 1,
+    ) -> None:
         self.name = name
+        self.freq = freq
+        self.size = size
 
-    def __call__(self, temporal_samples: TemporalSamples) -> PredictedRaster:
+    def __call__(
+        self,
+        data: PipelineData,
+        model: TopClass,
+        *,
+        device: str,
+        dtype: str,
+        batch_size: int,
+        staging_folder: URLPath | None,
+    ) -> PipelineData:
+        samples = list(gs.iter_samples(data.rasters, self.freq, size=self.size))
+        if not samples:
+            raise ValueError("sampling found no complete temporal sample")
+
         predictions = []
         timespans = []
-        for sample in temporal_samples:
-            grid = sample.gs.geobox
+        for source in gs.RasterChipper(samples, size=1).sources:
+            class_ids = xr_zeros(source.geobox, dtype="uint8") + model.class_index
+            predictions.append(class_ids.to_dataset(name=self.name))
+            timespans.append(source.timespan)
 
-            class_map = xr_zeros(grid, dtype="uint8") + self.model.class_index
-            predictions.append(class_map.to_dataset(name=self.name))
-            timespans.append(sample.gs.timespan)
+        prediction = gs.stack_samples(predictions, timespans)
 
-        return stack_samples(predictions, timespans)
+        return replace(data, prediction=prediction)
 
 
-def create_pipeline(
-    *ingestors: RasterIngestor,
-    staging_folder: Path | None = None,
-    **preprocessing,
-) -> Pipeline:
+def create_pipeline(ingestor: Ingestor, **sampling) -> Pipeline:
     return Pipeline(
-        list(ingestors),
-        Preprocessor([], **preprocessing),
-        Constant(TopClass()),
-        CogPublisher(),
-        staging_folder=staging_folder,
+        TopClass(),
+        Constant(**sampling),
+        ingestor=ingestor,
+        publisher=CogPublisher(),
     )
 
 
-def predict(pipeline: Pipeline) -> xr.Dataset:
-    return pipeline(pipeline.ingest(REGION))
+class Record(Step):
+    """A step that records the mapping it received."""
+
+    def __call__(self, rasters: NamedRasters) -> NamedRasters:
+        self.received = rasters
+        return rasters
 
 
-def test_every_collection_is_one_leaf_of_the_root(tmp_path):
-    pipeline = create_pipeline(create_region_ingestor(tmp_path), Elevation())
+class Unchanged(Predictor):
+    """A stand-in predictor that returns its data as it is."""
 
-    raster_tree = pipeline.ingest(REGION)
+    def __call__(
+        self,
+        data: PipelineData,
+        model: TopClass,
+        *,
+        device: str,
+        dtype: str,
+        batch_size: int,
+        staging_folder: URLPath | None,
+    ) -> PipelineData:
+        return data
 
-    assert list(raster_tree.children) == ["s2", "dem"]
-    assert list(raster_tree["s2"].data_vars) == ["B04", "B03", "B02", "SCL"]
-    assert not raster_tree["s2"].children
+
+def ingest(ingestor: Ingestor, *, staging_folder: Path | None = None) -> NamedRasters:
+    """Return the mapping the preprocessor receives from ingestion over REGION."""
+    record = Record()
+    pipeline = Pipeline(
+        TopClass(),
+        Unchanged(),
+        preprocessor=Preprocessor([record]),
+        ingestor=ingestor,
+    )
+
+    pipeline(PipelineData(metadata={"region": REGION}), staging_folder=staging_folder)
+
+    return record.received
 
 
-def test_two_collections_under_one_name_are_refused():
-    pipeline = create_pipeline(Elevation(), Elevation())
+def predict(pipeline: Pipeline, staging_folder: Path | None = None) -> xr.Dataset:
+    data = pipeline(
+        PipelineData(metadata={"region": REGION}), staging_folder=staging_folder
+    )
 
+    assert isinstance(data.prediction, xr.Dataset)
+    return data.prediction
+
+
+def test_every_collection_is_one_named_dataset(tmp_path):
+    rasters = ingest(
+        Ingestor(
+            {"s2": create_region_product(tmp_path), "dem": Elevation(bands=["height"])}
+        )
+    )
+
+    assert list(rasters) == ["s2", "dem"]
+    assert list(rasters["s2"].data_vars) == ["B04", "B03", "B02", "SCL"]
+    assert isinstance(rasters["s2"], xr.Dataset)
+
+
+def test_cloud_masks_cannot_overwrite_an_input():
+    scene = build_raster()
     with pytest.raises(ValueError, match="'dem'"):
-        pipeline.ingest(REGION)
+        SCLCloudMask(source="s2", output="dem")({"s2": scene, "dem": scene})
 
 
-def test_without_a_staging_folder_the_tree_is_loaded_into_memory(tmp_path):
-    raster_tree = create_pipeline(create_region_ingestor(tmp_path)).ingest(REGION)
+def test_without_a_staging_folder_fetched_datasets_are_loaded_into_memory(tmp_path):
+    rasters = ingest(Ingestor({"s2": create_region_product(tmp_path)}))
 
-    assert isinstance(raster_tree["s2"].to_dataset().B04.data, np.ndarray)
+    assert isinstance(rasters["s2"].B04.data, np.ndarray)
 
 
 def test_a_staged_tree_reads_only_its_staging_folder(tmp_path):
     source = tmp_path / "source"
     source.mkdir()
-    expected = create_pipeline(create_region_ingestor(source)).ingest(REGION)
-    pipeline = create_pipeline(
-        create_region_ingestor(source), staging_folder=tmp_path / "run"
-    )
+    expected = ingest(Ingestor({"s2": create_region_product(source)}))
 
-    staged = pipeline.ingest(REGION)
+    staged = ingest(
+        Ingestor({"s2": create_region_product(source)}), staging_folder=tmp_path / "run"
+    )
     # The staged tree must not depend on the acquisitions' files any more.
     for path in source.iterdir():
         path.unlink()
 
-    image = staged["s2"].to_dataset()
-    xr.testing.assert_identical(image.compute(), expected["s2"].to_dataset())
+    image = staged["s2"]
+    xr.testing.assert_identical(image.compute(), expected["s2"])
     assert isinstance(image.B04.data, dask.array.Array)
     assert image.B04.chunks == ((1, 1), (2, 2), (2, 2))
     assert image.B04.gs.packing.add_offset == -0.1
-    assert image.SCL.gs.flags.classes == SCL_CLASSES
+    assert image.SCL.gs.flags.class_map == SCL_CLASS_MAP
     assert [path.name for path in (tmp_path / "run").iterdir()] == ["rasters.zarr"]
 
 
 def test_a_staged_tree_is_not_overwritten(tmp_path):
-    pipeline = create_pipeline(
-        create_region_ingestor(tmp_path), staging_folder=tmp_path / "run"
-    )
-    pipeline.ingest(REGION)
+    pipeline = create_pipeline(Ingestor({"s2": create_region_product(tmp_path)}))
+    predict(pipeline, staging_folder=tmp_path / "run")
 
     with pytest.raises(FileExistsError):
-        pipeline.ingest(REGION)
+        predict(pipeline, staging_folder=tmp_path / "run")
 
 
 def test_the_staged_tree_keeps_the_collection_time_chunks(tmp_path):
     source = tmp_path / "source"
     source.mkdir()
-    pipeline = create_pipeline(
-        create_region_ingestor(source, time_chunks=-1), staging_folder=tmp_path / "run"
+    staged = ingest(
+        Ingestor(
+            {"s2": create_region_product(source, chunks={"time": -1, "x": 2, "y": 2})}
+        ),
+        staging_folder=tmp_path / "run",
     )
 
-    staged = pipeline.ingest(REGION)
-
-    assert staged["s2"].to_dataset().B04.chunks == ((2,), (2, 2), (2, 2))
-
-
-class Footprints(Publisher[PredictedGeometries]):
-    """A stand-in vector publisher."""
-
-    def __call__(self, prediction, destination):
-        return []
-
-
-def test_a_publisher_of_another_representation_is_refused():
-    with pytest.raises(TypeError, match="Constant makes"):
-        Pipeline([Elevation()], Preprocessor([]), Constant(TopClass()), Footprints())
+    assert staged["s2"].B04.chunks == ((2,), (2, 2), (2, 2))
 
 
 def test_the_prediction_stacks_every_temporal_sample_along_time(tmp_path):
-    pipeline = create_pipeline(create_region_ingestor(tmp_path), time_freq="MS")
+    pipeline = create_pipeline(
+        Ingestor({"s2": create_region_product(tmp_path)}), freq="MS"
+    )
 
     prediction = predict(pipeline)
 
@@ -210,21 +233,21 @@ def test_the_prediction_stacks_every_temporal_sample_along_time(tmp_path):
 def test_a_staged_run_equals_the_run_in_memory(tmp_path):
     source = tmp_path / "source"
     source.mkdir()
-    expected = predict(create_pipeline(create_region_ingestor(source), time_freq="MS"))
+    expected = predict(
+        create_pipeline(Ingestor({"s2": create_region_product(source)}), freq="MS")
+    )
     pipeline = create_pipeline(
-        create_region_ingestor(source),
-        staging_folder=tmp_path / "ingest",
-        time_freq="MS",
+        Ingestor({"s2": create_region_product(source)}), freq="MS"
     )
 
-    prediction = predict(pipeline)
+    prediction = predict(pipeline, staging_folder=tmp_path / "ingest")
 
     xr.testing.assert_identical(prediction.compute(), expected)
     assert [path.name for path in (tmp_path / "ingest").iterdir()] == ["rasters.zarr"]
 
 
 def test_a_pipeline_without_temporal_samples_keeps_a_timeless_prediction():
-    pipeline = create_pipeline(Elevation())
+    pipeline = create_pipeline(Ingestor({"dem": Elevation(bands=["height"])}))
 
     prediction = predict(pipeline)
 
@@ -232,167 +255,105 @@ def test_a_pipeline_without_temporal_samples_keeps_a_timeless_prediction():
     assert prediction.gs.geobox == build_raster().gs.geobox
 
 
-def test_samples_without_a_time_axis_are_still_dated(tmp_path):
-    pipeline = create_pipeline(
-        create_region_ingestor(tmp_path), time_freq="D", time_axis=False
-    )
-
-    prediction = predict(pipeline)
-
-    assert prediction.class_id.dims == ("time", "y", "x")
-    assert prediction.time.dt.strftime("%Y-%m-%d").values.tolist() == [
-        "2024-12-31",
-        "2025-01-01",
-    ]
-
-
 def test_a_region_without_a_complete_temporal_sample_is_refused(tmp_path):
     pipeline = create_pipeline(
-        create_region_ingestor(tmp_path), time_freq="MS", time_window=3
+        Ingestor({"s2": create_region_product(tmp_path)}), freq="MS", size=3
     )
 
-    with pytest.raises(ValueError, match="no complete temporal window"):
+    with pytest.raises(ValueError, match="no complete temporal sample"):
         predict(pipeline)
 
 
-CONFIG = {
-    "ingestors": [
-        {
-            "class_path": "geosave.ml.Sentinel2L2AIngestor",
-            "init_args": {"name": "image", "bands": ["B04", "B08"]},
-        }
-    ],
-    "preprocessor": {
-        "steps": [{"class_path": "geosave.ml.MaskAndScale"}],
-        "time_freq": "MS",
-    },
-    "predictor": {
-        "class_path": "tests.ml.pipeline.test_pipeline.Constant",
-        "init_args": {"name": "classes"},
-    },
-    "publisher": {"class_path": "geosave.ml.CogPublisher"},
-}
+def test_without_ingestion_the_preprocessor_receives_the_supplied_mapping():
+    record = Record()
+    pipeline = Pipeline(TopClass(), Constant(), preprocessor=Preprocessor([record]))
+    scene = build_raster()
+    rasters = {"image": scene, "extra": scene}
+
+    pipeline(PipelineData(rasters))
+
+    assert record.received is rasters
 
 
-def test_from_config_builds_the_same_pipeline_from_a_mapping_or_a_file(tmp_path):
-    path = tmp_path / "pipeline.yaml"
-    path.write_text(yaml.safe_dump(CONFIG))
-
-    for config in (CONFIG, path):
-        pipeline = Pipeline.from_config(config, TopClass())
-        assert [ingestor.bands for ingestor in pipeline.ingestors] == [["B04", "B08"]]
-        assert pipeline.preprocessor.time_freq == "MS"
-        assert isinstance(pipeline.predictor, Constant)
-        assert pipeline.predictor.name == "classes"
-
-
-def test_from_config_refuses_a_stage_of_the_wrong_kind():
-    config = dict(CONFIG, predictor=CONFIG["publisher"])
-
-    with pytest.raises(Exception, match="predictor"):
-        Pipeline.from_config(config, TopClass())
-
-
-class Normalize(Step):
-    """A step whose arguments a config holds only as lists."""
-
-    def __init__(self, mean: list[float]) -> None:
-        self.mean = mean
-
-    def __call__(self, tree: xr.DataTree) -> xr.DataTree:
-        return tree
-
-
-def create_released_pipeline() -> Pipeline:
-    return Pipeline(
-        ingestors=[Sentinel2L2AIngestor("image", ["B04", "B08"], resolution=20.0)],
+def test_a_supplied_dataset_satisfies_its_ingestor_in_band_order():
+    s2 = gs.products.Sentinel2L2A(bands=["B04", "B08"])
+    record = Record()
+    pipeline = Pipeline(
+        TopClass(),
+        Constant(),
         preprocessor=Preprocessor(
-            [MaskAndScale(), Composite("MS", "median"), Normalize([0.1, 0.2])],
-            time_freq="MS",
+            [SelectBands(bands=s2.bands, targets=["image"]), record]
         ),
-        predictor=Constant(TopClass(0)),
+        ingestor=Ingestor({"image": s2}),
         publisher=CogPublisher(),
     )
+    scene = build_raster().rename(red="B08", nir="B04")
+    rasters = {"image": scene.assign(B02=scene.B04), "extra": scene}
+
+    pipeline(PipelineData(rasters))
+
+    assert list(record.received["image"].data_vars) == ["B04", "B08"]
+    with pytest.raises(KeyError, match="B08"):
+        pipeline(PipelineData({"image": scene[["B04"]]}))
 
 
-def test_a_pipeline_built_from_instances_rebuilds_from_its_config():
-    pipeline = create_released_pipeline()
+def test_an_ingestor_without_its_dataset_or_a_region_is_refused():
+    pipeline = create_pipeline(Ingestor({"dem": Elevation(bands=["height"])}))
 
-    config = pipeline.to_config()
-    rebuilt = Pipeline.from_config(config, pipeline.predictor.model)
-
-    assert rebuilt.to_config() == config
-    steps = config["preprocessor"]["init_args"]["steps"]
-    assert [step["class_path"] for step in steps] == [
-        "geosave.ml.MaskAndScale",
-        "geosave.ml.Composite",
-        "tests.ml.pipeline.test_pipeline.Normalize",
-    ]
-    assert config["ingestors"][0]["class_path"] == "geosave.ml.Sentinel2L2AIngestor"
-    assert config["ingestors"][0]["init_args"]["provider"] == "planetary_computer"
-    assert "model" not in config["predictor"]["init_args"]
+    with pytest.raises(KeyError, match="region"):
+        pipeline(PipelineData())
 
 
-def test_the_config_reads_attributes_changed_after_construction():
-    pipeline = create_released_pipeline()
-    predictor = pipeline.predictor
-    assert isinstance(predictor, Constant)
-    predictor.name = "classes"
+def test_the_publisher_catalogs_the_prediction_under_the_destination(tmp_path):
+    pipeline = create_pipeline(
+        Ingestor({"s2": create_region_product(tmp_path)}), freq="MS"
+    )
 
-    config = pipeline.to_config()
+    data = pipeline(PipelineData(metadata={"region": REGION}))
+    assert pipeline.publisher is not None
+    published = pipeline.publisher(data, destination=tmp_path / "maps")
 
-    assert config["predictor"]["init_args"]["name"] == "classes"
-
-
-def test_a_value_no_config_holds_is_refused():
-    pipeline = create_released_pipeline()
-    normalize = pipeline.preprocessor.steps[2]
-    assert isinstance(normalize, Normalize)
-    normalize.mean = np.array([0.1, 0.2])  # pyright: ignore[reportAttributeAccessIssue]
-
-    with pytest.raises(AttributeError, match="ndarray"):
-        pipeline.to_config()
+    assert published.metadata["catalog"].id.tolist() == ["20241231", "20250101"]
+    assert published.metadata["region"] is REGION
 
 
-def test_a_value_that_does_not_fit_its_type_hint_is_refused():
-    pipeline = create_released_pipeline()
-    normalize = pipeline.preprocessor.steps[2]
-    assert isinstance(normalize, Normalize)
-    normalize.mean = "0.1"  # pyright: ignore[reportAttributeAccessIssue]
+def test_hybrid_ingestion_keeps_the_supplied_auxiliary_array_lazy():
+    auxiliary = build_raster().red.chunk()
+    pipeline = Pipeline(
+        TopClass(), Unchanged(), ingestor=Ingestor({"dem": Elevation(bands=["height"])})
+    )
 
-    with pytest.raises(ArgumentError, match="mean"):
-        pipeline.to_config()
+    result = pipeline(PipelineData({"aux": auxiliary}, {"region": REGION}))
 
-
-def test_a_stage_defined_in_main_is_refused(monkeypatch):
-    pipeline = create_released_pipeline()
-    monkeypatch.setattr(Normalize, "__module__", "__main__")
-
-    with pytest.raises(ValueError, match="__main__"):
-        pipeline.to_config()
+    assert result.rasters["aux"] is auxiliary
+    assert isinstance(result.rasters["dem"].height.data, np.ndarray)
 
 
-def test_staging_folders_are_written_to_the_config_as_text(tmp_path):
-    pipeline = create_released_pipeline()
-    pipeline.staging_folder = tmp_path / "ingest"
-
-    config = pipeline.to_config()
-
-    assert config["staging_folder"] == str(tmp_path / "ingest")
-    assert Pipeline.from_config(config, TopClass()).to_config() == config
-
-
-def test_a_released_pipeline_loads_back_with_its_model(tmp_path):
-    pipeline = create_released_pipeline()
-
-    pipeline.save_pretrained(tmp_path)
-    loaded = Pipeline.from_pretrained(tmp_path)
-
-    assert sorted(path.name for path in tmp_path.iterdir()) == [
-        "README.md",
-        "config.json",
-        "pipeline.yaml",
-    ]
-    assert loaded.to_config() == pipeline.to_config()
-    assert isinstance(loaded.predictor.model, TopClass)
-    assert loaded.predictor.model.class_index == 0
+def test_staging_saves_raw_measurements_before_decoding_and_masking(tmp_path):
+    pipeline = Pipeline(
+        TopClass(),
+        Unchanged(),
+        ingestor=Ingestor(
+            {"s2": create_region_product(tmp_path, bands=["B04", "SCL"])}
+        ),
+        preprocessor=Preprocessor(
+            [
+                SCLCloudMask(source="s2", output="clouds"),
+                SelectBands(["B04"], targets=["s2"]),
+                MaskAndScale(targets=["s2"]),
+            ]
+        ),
+    )
+    result = pipeline(
+        PipelineData(metadata={"region": REGION}), staging_folder=tmp_path / "run"
+    )
+    staged = gs.open_raster_tree(tmp_path / "run" / "rasters.zarr")
+    assert list(staged.children) == ["s2"]
+    raw = staged.children["s2"].to_dataset(inherit=False)
+    assert raw.B04.dtype == np.uint16
+    assert raw.B04.gs.packing.add_offset == -0.1
+    assert raw.SCL.gs.flags.class_map == SCL_CLASS_MAP
+    np.testing.assert_array_equal(raw.B04, 2000)
+    np.testing.assert_allclose(result.rasters["s2"].B04, 0.1)
+    assert result.rasters["clouds"].dtype == bool
+    assert list(result.rasters["s2"].data_vars) == ["B04"]

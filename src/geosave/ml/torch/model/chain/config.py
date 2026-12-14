@@ -4,8 +4,8 @@
         │ ModuleConfig.complete   "dinov3" ──▶ DINOv3, every constructor argument written out
         ▼ ModuleConfig.build      DINOv3(in_channels=4, ...)
 
-Where the module sits in the chain, the names it reads and writes, is a
-`ModuleSpec`; `ModelChain.from_config` splits each configuration entry into
+Names overwriting those the class declares, `inputs` and `outputs`, belong to
+a `ModuleSpec`; `ModelChain.from_config` splits each configuration entry into
 the two.
 """
 
@@ -74,7 +74,11 @@ class ModuleConfig(BaseModel):
         assert self.name is not None
         return MODULES[self.name]
 
-    def complete(self, upstream: Sequence[Mapping[str, nn.Module]]) -> ModuleConfig:
+    def complete(
+        self,
+        upstream: Sequence[Mapping[str, nn.Module]],
+        standard_args: Mapping[str, object],
+    ) -> ModuleConfig:
         """Return this configuration with every constructor argument written out.
 
         Args:
@@ -82,10 +86,12 @@ class ModuleConfig(BaseModel):
                 the modules writing what it reads, then the modules writing
                 what those read, and so on. Their published values fill
                 omitted arguments.
+            standard_args: Standard arguments the task knows, such as
+                `num_classes`, filling parameters of their name still omitted.
 
         Returns:
             A copy whose `init_args` hold the explicit arguments, the
-            published ones, then the constructor's defaults.
+            published ones, the standard ones, then the constructor's defaults.
 
         Raises:
             TypeError: An argument does not fit the constructor, or a
@@ -93,9 +99,26 @@ class ModuleConfig(BaseModel):
         """
         cls = self.find_class()
         arguments = fill_published_arguments(cls, upstream, self.init_args)
+
+        parameters = inspect.signature(cls).parameters
+        for name, value in standard_args.items():
+            if name in parameters and name not in arguments:
+                arguments[name] = value
+
         bound = inspect.signature(cls).bind(**arguments)
         bound.apply_defaults()
-        return self.model_copy(update={"init_args": dict(bound.arguments)})
+
+        # A module without its own __init__ has nn.Module's (*args, **kwargs);
+        # their bound defaults are no arguments of their own.
+        init_args = {}
+        for name, value in bound.arguments.items():
+            kind = bound.signature.parameters[name].kind
+            if kind is inspect.Parameter.VAR_KEYWORD:
+                init_args.update(value)
+            elif kind is not inspect.Parameter.VAR_POSITIONAL:
+                init_args[name] = value
+
+        return self.model_copy(update={"init_args": init_args})
 
     def build(self) -> nn.Module:
         """Construct the selected class with this configuration's arguments."""

@@ -9,7 +9,7 @@ from typing import Any, Literal, Self, TypedDict
 
 from cql2 import Expr
 
-from geosave.geodata.core.region import GeoRegion
+from geosave.geodata.region.region import GeoRegion
 from geosave.geodata.utils.crs import validate_wgs84_bbox
 
 
@@ -46,7 +46,7 @@ class StacQuery:
         bbox: WGS84 bounding box `(min_lon, min_lat, max_lon, max_lat)`.
         intersects: GeoJSON geometry to intersect.
         datetime: Instant, ISO 8601 string, or `(start, end)` range.
-        filter: CQL2-JSON filter. Build it with `set_filter`.
+        filter: CQL2-JSON filter. Build it with `and_filter`.
         sortby: Sort keys in STAC POST form, each
             `{"field": <path>, "direction": "asc" | "desc"}`. Build it with
             `sort_by`. The API orders the items; the Planetary Computer does
@@ -126,22 +126,24 @@ class StacQuery:
             datetime=region.timespan,
         )
 
-    def set_filter(self, expr: str) -> Self:
-        """Add a CQL2 text expression to the filter.
+    def and_filter(self, expr: str | dict[str, Any]) -> Self:
+        """Return a new query requiring the CQL2 expression and any existing filter.
 
-        An existing filter is kept and joined with `and`.
+        The first expression becomes the filter. Each subsequent call combines
+        the existing filter and the new expression with `and`.
 
         Args:
-            expr: CQL2 text, e.g. `"eo:cloud_cover <= 10"`.
+            expr: A CQL2 expression in text or JSON form.
 
         Returns:
             New query carrying the merged filter.
 
         Raises:
-            ValueError: `expr` is not valid CQL2 text.
+            ValueError: `expr` is not a valid CQL2 expression.
 
         Examples:
-            >>> query = StacQuery(collections=["sentinel-2-l2a"]).set_filter("eo:cloud_cover <= 10")
+            >>> query = StacQuery(collections=["sentinel-2-l2a"])
+            >>> clear = query.and_filter("eo:cloud_cover <= 10")
         """
         parsed = Expr(expr).to_json()
         merged = (
@@ -149,6 +151,7 @@ class StacQuery:
             if self.filter is None
             else {"op": "and", "args": [self.filter, parsed]}
         )
+
         return dataclasses.replace(self, filter=merged)
 
     def sort_by(self, *fields: str) -> Self:

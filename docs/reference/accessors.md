@@ -1,58 +1,62 @@
 # Accessors
 
-GeoSave adds its methods to native objects through accessors. Importing
-`geosave` registers them.
+Import `geosave` once to register `.gs` and `.stac`. Pick a section by the
+object to the left of the dot. The same name can accept different arguments
+on a Dataset and a DataArray.
 
-| Object | Accessor | Holds |
+| Expression | Object | Methods |
 | --- | --- | --- |
-| `xr.DataArray` | `.gs` | one band, or bands stacked on `band` |
-| `xr.Dataset` | `.gs` | one variable per band |
-| `xr.DataTree` | `.gs` | a raster tree: raster leaves |
-| `GeoDataFrame` | `.gs` | any vector |
-| `GeoDataFrame` | `.stac` | a catalog: one STAC Item per row |
-| `pd.Series` | `.gs` | one vector row |
-| `pd.Series` | `.stac` | one STAC Item row |
+| `scene.gs` | xarray Dataset | [Composite, reproject or publish bands](#dataset-gs) |
+| `scene["red"].gs` | xarray DataArray | [Inspect nodata, flags and packing](#dataarray-gs) |
+| `tree.gs` | xarray DataTree | [Work with groups of rasters](#datatree-gs) |
+| `fields.gs` | GeoDataFrame | [Rasterize, summarize or write features](#geodataframe-gs) |
+| `fields.iloc[0].gs` | Series | [Get a feature’s region and dates](#row-gs) |
+| `catalog.stac` | GeoDataFrame with STAC Item columns | [Load assets or write a catalog](#geodataframe-stac) |
+| `catalog.iloc[0].stac` | Series with STAC Item fields | [Convert one row to an Item](#row-stac) |
+
+A table keeps its CRS. [Convert to WGS84 before selecting a row](../concepts/data-model.md#selecting-a-vector-row).
+Use [`gs.io.write_cog`](io.md#geosave.geodata.io.write_cog) to save a Dataset as a COG.
 
 ## DataArray `.gs`
 
-::: geosave.geodata.core.raster.dataarray.GeoDataArray
+::: geosave.geodata.raster.dataarray.GeoDataArray
     options:
       show_root_heading: false
       inherited_members: true
 
 ## Dataset `.gs`
 
-::: geosave.geodata.core.raster.dataset.GeoDataset
+::: geosave.geodata.raster.dataset.GeoDataset
     options:
       show_root_heading: false
       inherited_members: true
 
 ## DataTree `.gs`
 
-::: geosave.geodata.core.raster.datatree.GeoDataTree
+::: geosave.geodata.raster.datatree.GeoDataTree
     options:
       show_root_heading: false
 
 ## GeoDataFrame `.gs`
 
-::: geosave.geodata.core.vector.vector.GeoVector
+::: geosave.geodata.vector.vector.GeoVector
     options:
       show_root_heading: false
 
 ## GeoDataFrame `.stac`
 
-::: geosave.geodata.core.vector.catalog.GeoCatalog
+::: geosave.geodata.vector.catalog.GeoCatalog
     options:
       show_root_heading: false
 
 ## Row `.gs`
 
-::: geosave.geodata.core.vector.record.GeoRecord
+::: geosave.geodata.vector.record.GeoRecord
     options:
       show_root_heading: false
 
 ## Row `.stac`
 
-::: geosave.geodata.core.vector.item.GeoItem
+::: geosave.geodata.vector.item.GeoItem
     options:
       show_root_heading: false

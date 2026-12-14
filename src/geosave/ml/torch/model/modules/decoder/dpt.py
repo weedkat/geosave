@@ -1,11 +1,11 @@
+from typing import ClassVar, Literal
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from typing import Literal
-
-from geosave.ml.torch.model.chain.registry import MODULES
 from geosave.ml.torch.model.chain.published import Published
+from geosave.ml.torch.model.chain.registry import MODULES
 from geosave.ml.torch.typing import FeatureMap, PrefixTokens
 
 
@@ -201,12 +201,15 @@ class DPT(nn.Module):
     Args:
         pyramid_channels: List of channel dimensions for each encoder output scale.
         pyramid_strides: List of downsampling factors for each encoder output relative to the original image.
-        readout: Method to integrate the CLS token ('cat', 'add', or 'ignore').
+        readout: `cat` concatenates the CLS token with each patch and projects
+            the result. `add` adds the mean of all prefix tokens to each patch.
+            `ignore` uses only the spatial features.
         intermediate_channels: Intermediate projection channels for each reassemble block.
         fusion_channels: The unified channel dimension used throughout the fusion process.
     """
 
-    returns = ("feature_map",)
+    inputs: ClassVar[tuple[str, ...]] = ("pyramid", "prefix_tokens")
+    outputs: ClassVar[tuple[str, ...]] = ("feature_map",)
 
     feature_channels: Published[int]
 
@@ -263,31 +266,26 @@ class DPT(nn.Module):
             (B, fusion_channels, H_out, W_out) fused dense map, half the input
             resolution.
         """
-        processed = []
+        reassembled_levels = []
 
         # Readout and reassemble every level to one feature width.
-        for i, (feat, prefix) in enumerate(zip(pyramid, prefix_tokens)):
-            # CLS token integration
+        for level, (features, prefix) in enumerate(zip(pyramid, prefix_tokens)):
             if self.readout == "cat" and prefix is not None:
-                # (B, C_i, H_i, W_i) -> (B, C_i, H_i, W_i)
-                feat = self.readout_blocks[i](feat, prefix)
+                features = self.readout_blocks[level](features, prefix)
             elif self.readout == "add" and prefix is not None:
-                # (B, num_prefix, C_i) -> (B, C_i, 1, 1)
-                cls = prefix.mean(dim=1).view(prefix.shape[0], prefix.shape[2], 1, 1)
-                # (B, C_i, H_i, W_i) + (B, C_i, 1, 1) -> (B, C_i, H_i, W_i)
-                feat = feat + cls
+                mean_prefix = prefix.mean(dim=1).view(
+                    prefix.shape[0], prefix.shape[2], 1, 1
+                )
+                features = features + mean_prefix
 
-            # Reassemble every level to one feature width and target size.
-            feat = self.reassemble_blocks[i](
-                feat
-            )  # (B, fusion_channels, H_target, W_target)
-            processed.append(feat)
+            reassembled_levels.append(self.reassemble_blocks[level](features))
 
         # Fuse coarse to fine, so the deepest level enters first.
         feature_map: torch.Tensor | None = None
-        for fusion_block, feat in zip(self.fusion_blocks, reversed(processed)):
-            # (B, fusion_channels, H, W) -> (B, fusion_channels, 2H, 2W)
-            feature_map = fusion_block(feat, feature_map)
+        for fusion_block, features in zip(
+            self.fusion_blocks, reversed(reassembled_levels)
+        ):
+            feature_map = fusion_block(features, feature_map)
 
         assert feature_map is not None, "Fusion blocks should produce a fused output"
         return feature_map

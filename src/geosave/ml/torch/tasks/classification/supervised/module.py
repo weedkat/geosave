@@ -1,160 +1,167 @@
-from typing import Any, cast
+"""Supervised classification of whole spatial samples."""
+
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
 
 import torch
 from lightning import LightningModule
 from lightning.pytorch.cli import LRSchedulerCallable, OptimizerCallable
 from lightning.pytorch.utilities.types import OptimizerLRScheduler
 from torch import nn
-from torchmetrics import MetricCollection
 
-from geosave.ml.torch.optim.configure import configure_optimizers
 from geosave.ml.torch.metrics.classification import ClassificationMetrics
-from geosave.ml.torch import ModelChain
+from geosave.ml.torch.model.chain.chain import ModelChain
+from geosave.ml.torch.optim.param_groups import group_parameters
 
-from .dataset import Sample
 
-
-class Module(LightningModule):
-    """Train and evaluate a classification model chain on chip batches.
-
-    A batch is a collated `Sample` with one class code per chip. Every
-    split scores chips one by one.
+@dataclass
+class EncoderConfig:
+    """Build a classifier from an encoder and the pooled classification head.
 
     Args:
-        model_chain: Ordered stage construction specifications. The last
-            stage states the class count as `num_classes`.
-        criterion: Loss module.
-        optimizer: Optimizer class and arguments, built over the parameter groups.
-        param_groups: Optimizer options per chain stage, such as an
-            encoder's `lr`. None puts every parameter in one group.
-        lr_scheduler: Scheduler class and arguments. None disables scheduling.
-        lr_scheduler_config: Lightning's scheduler options, such as `interval`.
-        metrics: Metric names, such as ``["accuracy_macro"]``.
-
-    Examples:
-        # LightningCLI YAML:
-        model:
-          class_path: geosave.ml.torch.tasks.classification.supervised.Module
-          init_args:
-            model_chain:
-              encoder: {name: dinov3, init_args: {in_channels: 4}}
-              head: {name: classification, init_args: {num_classes: 3}}
-            metrics: [accuracy_macro, f1_macro]
+        encoder: Registered encoder name.
+        pretrained: Load the encoder's upstream weights.
+        in_channels: Number of image input bands.
+        input_size: Image side in pixels for encoders that require it.
+        encoder_weights: Encoder weight identifier.
+        encoder_args: Additional encoder arguments.
+        dropout: Dropout probability before the head's linear projection.
     """
 
-    model: ModelChain
-    num_classes: int
+    encoder: str
+    pretrained: bool = False
+    in_channels: int | None = None
+    input_size: int | None = None
+    encoder_weights: str | None = None
+    encoder_args: dict[str, Any] = field(default_factory=dict)
+    dropout: float = 0.0
+
+    def build(self, num_classes: int) -> ModelChain:
+        """Return a chain with one logit per class for each image."""
+        encoder_args = dict(self.encoder_args)
+        if self.encoder_weights is not None:
+            encoder_args["weights"] = self.encoder_weights
+        if self.pretrained:
+            encoder_args["pretrained"] = True
+        if self.in_channels is not None:
+            encoder_args["in_channels"] = self.in_channels
+
+        config = {
+            "encoder": {"name": self.encoder, "init_args": encoder_args},
+            "head": {"name": "classification", "init_args": {"dropout": self.dropout}},
+        }
+        return ModelChain.from_config(
+            config, num_classes=num_classes, input_size=self.input_size
+        )
+
+
+class ClassificationModule(LightningModule):
+    """Train and score one prediction for each labelled sample.
+
+    The model returns logits shaped `(batch, class)`. The target is an
+    int64 tensor shaped `(batch,)` with one class ID per sample.
+
+    Args:
+        model: Encoder settings or a model chain built in Python.
+        num_classes: Number of classes in the DataModule's class map.
+        criterion: Loss class applied to the logits and class IDs.
+        optimizer: Optimizer class and arguments.
+        param_groups: Per-parameter optimizer settings selected by glob.
+        lr_scheduler: Optional learning rate scheduler class and arguments.
+        metrics: Names supported by ClassificationMetrics. Defaults to micro
+            and macro accuracy, macro F1 and Cohen's kappa.
+
+    Examples:
+        >>> config = EncoderConfig("small_cnn", in_channels=4, input_size=64)
+        >>> module = ClassificationModule(config, num_classes=2)
+        >>> trainer.fit(module, datamodule=data)
+    """
 
     def __init__(
         self,
+        model: EncoderConfig | ModelChain,
+        num_classes: int,
         *,
-        model_chain: dict[str, dict[str, Any]],
-        criterion: nn.Module,
-        optimizer: OptimizerCallable,
-        param_groups: dict[str, dict[str, Any]] | None,
-        lr_scheduler: LRSchedulerCallable | None,
-        lr_scheduler_config: dict[str, Any] | None,
-        metrics: list[str],
+        criterion: Callable[..., nn.Module] = nn.CrossEntropyLoss,
+        optimizer: OptimizerCallable = torch.optim.AdamW,
+        param_groups: list[dict[str, Any]] | None = None,
+        lr_scheduler: LRSchedulerCallable | None = None,
+        metrics: list[str] | None = None,
     ) -> None:
         super().__init__()
         self.save_hyperparameters()
-        self.model_chain = model_chain
+
+        if isinstance(model, EncoderConfig):
+            model = model.build(num_classes)
+
+        self.model = model
+        self.num_classes = num_classes
+        self.criterion = criterion()
         self.optimizer = optimizer
         self.param_groups = param_groups
         self.lr_scheduler = lr_scheduler
-        self.lr_scheduler_config = lr_scheduler_config
-        self.metrics_config = metrics
-        self.criterion = criterion
 
-    def configure_model(self) -> None:
-        """Construct the model, then the metrics its classes size."""
-        if hasattr(self, "model"):
-            return
-        self.model = ModelChain.from_config(self.model_chain)
-        last = list(self.model_chain)[-1]
-        # The head states it; nn.Module types its attributes as Tensor | Module.
-        self.num_classes = cast(int, self.model.get_submodule(last).num_classes)
+        task_metrics = ClassificationMetrics(num_classes, metrics=metrics)
+        self.train_metrics = task_metrics.clone(prefix="train_")
+        self.val_metrics = task_metrics.clone(prefix="val_")
+        self.test_metrics = task_metrics.clone(prefix="test_")
 
-        metrics = ClassificationMetrics(
-            num_classes=self.num_classes, metrics=self.metrics_config
-        )
-        self.train_metrics = metrics.clone(prefix="train_")
-        self.val_metrics = metrics.clone(prefix="val_")
-        self.test_metrics = metrics.clone(prefix="test_")
+    def forward(self, **inputs: torch.Tensor) -> torch.Tensor:
+        """Return one vector of class logits for each sample in the batch."""
+        logits = self.model(**inputs)
+        if not isinstance(logits, torch.Tensor) or not logits.is_floating_point():
+            raise TypeError("classification requires one floating tensor of logits")
 
-    def configure_optimizers(self) -> OptimizerLRScheduler:
-        """Build optimization for the configured chain's trainable parameters.
+        pixels = inputs[self.model.pixel_inputs[0]]
+        expected = (pixels.shape[0], self.num_classes)
+        if logits.shape != expected:
+            raise ValueError(
+                f"expected logits shaped {expected}, got {tuple(logits.shape)}"
+            )
+        return logits
 
-        Returns:
-            The optimizer alone when scheduling is disabled, otherwise a
-            Lightning dictionary with `optimizer` and `lr_scheduler` entries.
-        """
-        return configure_optimizers(
-            self.model,
-            self.optimizer,
-            self.param_groups,
-            self.lr_scheduler,
-            self.lr_scheduler_config,
-        )
+    def training_step(self, batch, batch_idx):
+        pixels, context, target = batch
 
-    def forward(self, **model_inputs: Any) -> torch.Tensor:
-        """Return raw ``(B, classes)`` logits for prepared model inputs.
-
-        Args:
-            **model_inputs: Named, batched tensors and context required by the
-                configured chain. Pixel preparation is the caller's job.
-
-        Returns:
-            `(batch, num_classes)` raw class scores in the head's class order.
-        """
-        return self.model(**model_inputs)
-
-    def _score(
-        self, batch: Sample, metrics: MetricCollection, name: str, *, on_step: bool
-    ) -> torch.Tensor:
-        """Score one batch, update `metrics`, and log the loss under `name`."""
-        target = batch["target"]
-        logits = self(**batch["inputs"])
+        logits = self(**pixels, **context)
         loss = self.criterion(logits, target)
-        metrics.update(logits, target)
-        self.log(
-            name,
-            loss,
-            on_step=on_step,
-            on_epoch=True,
-            prog_bar=True,
-            batch_size=len(target),
-        )
-        self.log_dict(metrics, on_step=False, on_epoch=True, batch_size=len(target))
+
+        self.train_metrics.update(logits, target)
+        self.log("train_loss", loss, prog_bar=True)
         return loss
 
-    def training_step(self, batch: Sample, batch_idx: int) -> torch.Tensor:
-        """Score one classification batch and log training loss and metrics.
+    def on_train_epoch_end(self):
+        self.log_dict(self.train_metrics.compute())
+        self.train_metrics.reset()
 
-        Args:
-            batch: Collated `Sample` with named inputs and `(batch,)` int64
-                class targets, already prepared by the DataModule.
-            batch_idx: Lightning's batch position; unused by this task.
+    def validation_step(self, batch, batch_idx):
+        pixels, context, target = batch
 
-        Returns:
-            Scalar criterion loss used by Lightning for backpropagation.
-        """
-        return self._score(batch, self.train_metrics, "train_loss", on_step=True)
+        logits = self(**pixels, **context)
+        loss = self.criterion(logits, target)
 
-    def validation_step(self, batch: Sample, batch_idx: int) -> None:
-        """Update and log classification validation loss and metrics.
+        self.val_metrics.update(logits, target)
+        self.log("val_loss", loss)
 
-        Args:
-            batch: Prepared, collated `Sample` with one class target per chip.
-            batch_idx: Lightning's batch position; unused by this task.
-        """
-        self._score(batch, self.val_metrics, "val_loss", on_step=False)
+    def on_validation_epoch_end(self):
+        self.log_dict(self.val_metrics.compute())
+        self.val_metrics.reset()
 
-    def test_step(self, batch: Sample, batch_idx: int) -> None:
-        """Update and log classification test loss and metrics.
+    def test_step(self, batch, batch_idx):
+        pixels, context, target = batch
+        logits = self(**pixels, **context)
+        self.test_metrics.update(logits, target)
 
-        Args:
-            batch: Prepared, collated `Sample` with one class target per chip.
-            batch_idx: Lightning's batch position; unused by this task.
-        """
-        self._score(batch, self.test_metrics, "test_loss", on_step=False)
+    def on_test_epoch_end(self):
+        self.log_dict(self.test_metrics.compute())
+        self.test_metrics.reset()
+
+    def configure_optimizers(self) -> OptimizerLRScheduler:
+        params = group_parameters(self.model, self.param_groups)
+        optimizer = self.optimizer(params)
+
+        if self.lr_scheduler is None:
+            return optimizer
+
+        return {"optimizer": optimizer, "lr_scheduler": self.lr_scheduler(optimizer)}

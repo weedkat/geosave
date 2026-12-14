@@ -2,85 +2,76 @@
 
 import xarray as xr
 
-from geosave.geodata.io.storage import Location
-from geosave.geodata.sampling.layout import ChipMode
-from geosave.geodata.sampling.merger import MergeWindow
-
-from geosave.ml.torch.model.chain.chain import ModelChain
+from geosave.geodata.raster.sampling.typing import Chipping, Sampling
 from geosave.ml.pipeline.prediction.torch.dense import DensePredictor
 
 
 class RegressionPredictor(DensePredictor):
-    """Predict quantities per pixel: each output pixel is the model's merged logits.
+    """Predict quantities per pixel.
 
     ```text
-    merged logits       (variable, y, x) float32
-    prediction          Dataset <variable> (y, x) float32 per band, NaN where no chip reached
+    input      data.rasters: named model arrays
+    estimates  (variable, y, x) per temporal sample, merged as in DensePredictor
+    output     data.prediction: one float32 variable per band ((time,) y, x) at the root
     ```
 
     Args:
-        model: The model chain; its last module returns one band per variable.
-        variables: Variable name of each output band, in band order, such as ["biomass"].
-        units: Unit of each variable, in the same order; None writes none.
-        size: Chip height and width in pixels.
-        overlap: Pixels neighbouring chips share, or a fraction of `size` in [0, 1).
-        mode: Edge policy, as in `DensePredictor`.
-        constant_value: Fill of "constant" padding.
-        window: Taper weighting overlapping logits.
-        batch_size: Chips per model call.
-        context: Model input names mapped to the context readers of each chip,
-            names in `CONTEXT_READERS` such as `{"centroid": "centroid"}`;
-            None reads no context.
-        staging_folder: Folder to merge logits in as Zarr; None merges in memory.
+        variables: Name of each output band, in band order, such as ["biomass"].
+        chipping: Chip size, overlap, edge policy and merge window.
+        sampling: Temporal buckets and samples of dated inputs; None keeps
+            `Sampling`'s defaults, as timeless inputs need.
+        units: One unit per variable, in band order. Repeat a shared unit
+            for each variable. None leaves units unspecified.
+        invalid_mask: Name of a boolean raster. Pixels flagged in every
+            selected observation receive NaN. None disables masking.
+
+    Raises:
+        TypeError: `units` is a single string.
+        ValueError: Variable names are missing or repeated, or the number
+            of units differs from the number of variables.
 
     Examples:
-        >>> predictor = RegressionPredictor(model, variables=["biomass"], units=["t/ha"], size=224)
-        >>> predictor(temporal_samples).biomass.dims
-        ('time', 'y', 'x')
+        >>> predictor = RegressionPredictor(["biomass"], gs.Chipping(224), gs.Sampling("YS"))
+        >>> pipeline = Pipeline(model, predictor, preprocessor=preprocessor)
     """
+
+    _merge_folder = "estimates"
 
     def __init__(
         self,
-        model: ModelChain,
-        *,
         variables: list[str],
+        chipping: Chipping,
+        sampling: Sampling | None = None,
+        *,
         units: list[str] | None = None,
-        size: int,
-        overlap: int | float = 0,
-        mode: ChipMode = "reflect",
-        constant_value: int | float = 0,
-        window: MergeWindow = "boxcar",
-        batch_size: int = 8,
-        context: dict[str, str] | None = None,
-        staging_folder: Location | None = None,
+        invalid_mask: str | None = None,
     ) -> None:
-        super().__init__(
-            model,
-            size=size,
-            overlap=overlap,
-            mode=mode,
-            constant_value=constant_value,
-            window=window,
-            batch_size=batch_size,
-            context=context,
-            staging_folder=staging_folder,
-        )
+        if not variables or len(set(variables)) != len(variables):
+            raise ValueError("regression needs one distinct name per variable")
+        if isinstance(units, str):
+            raise TypeError("units must be a list with one entry per variable")
+        if units is not None and len(units) != len(variables):
+            raise ValueError("units must have one entry per variable")
+
+        super().__init__(chipping, sampling, invalid_mask=invalid_mask)
+
         self.variables = variables
         self.units = units
 
-    def postprocess(self, logits: xr.DataArray) -> xr.Dataset:
-        """Return one float32 variable per band of one sample's merged logits.
+    def postprocess(self, estimates: xr.DataArray) -> xr.Dataset:
+        """Name each band of the merged estimates and attach its unit.
 
         Raises:
-            ValueError: The model returns another number of bands than `variables` names.
+            ValueError: The number of bands differs from the number of variables.
         """
-        if logits.sizes["band"] != len(self.variables):
+        if estimates.sizes["band"] != len(self.variables):
             raise ValueError(
-                f"the model returns {logits.sizes['band']} bands, "
-                f"but variables names {len(self.variables)}"
+                f"the model returns {estimates.sizes['band']} bands, "
+                f"but the predictor names {len(self.variables)} variables"
             )
 
-        quantities = logits.assign_coords(band=self.variables).to_dataset("band")
+        quantities = estimates.assign_coords(band=self.variables).to_dataset("band")
+
         if self.units is None:
             return quantities
 

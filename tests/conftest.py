@@ -9,7 +9,7 @@ from dotenv import load_dotenv
 from odc.geo.geobox import GeoBox
 from odc.geo.xr import xr_coords
 
-from geosave.geodata.core.region import GeoRegion
+from geosave.geodata.region.region import GeoRegion
 
 
 def place(raster, geobox):
@@ -56,8 +56,8 @@ def write_cogs(raster, root, format_paths, **options):
     """
     import pandas as pd
 
-    from geosave.geodata.io import storage
-    from geosave.geodata.io.raster.geotiff import write_files
+    from geosave.geodata.raster.io.geotiff import write_files
+    from geosave.geodata.utils import storage
 
     folder = storage.create_upath(root, options.pop("storage_options", None))
     observations = [raster]
