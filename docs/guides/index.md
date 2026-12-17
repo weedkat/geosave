@@ -23,27 +23,28 @@ with the bundled image. For signatures, defaults and return types, use the
 
 ## Train or develop
 
+[Models and training](../concepts/training.md) explains which components
+you can reuse. [Notebook 00](../examples/00_quickstart.md) shows the complete
+workflow with saved outputs.
+
 1. [Run one training batch on the CPU](train.md#train-on-the-sample-pair)
    with the sample image and labels, then reload the pipeline.
 2. For your own project, [create a workspace](train.md#create-a-workspace),
    [prepare the split table](training-data.md#build-the-table) and
    [check an image and target](training-data.md#check-a-pair).
-3. Choose [supervised segmentation](train.md#the-config),
-   [FixMatch](train.md#train-with-fixmatch), [regression](train.md#train-a-regression-model)
-   [image classification](train.md#train-an-image-classifier) or
-   [masked image modelling](train.md#pretrain-an-encoder),
+3. [Choose a method and download its configuration](train.md#choose-a-task-and-method),
    [fit and test](train.md#fit-and-test),
    then [release the pipeline](release.md).
 
 To customize the data flow, [preprocess model inputs](preprocessing.md),
 [write a step](preprocessing.md#write-a-custom-step),
 [cut and merge chips](training-data.md#work-with-chips-directly),
-[compose a model](models.md#compose-a-chain) or
+[compose a model](models.md#compose-a-model) or
 [develop a training method](develop.md#develop-a-training-method).
 
 ## Publish and share
 
-- [Compare imagery](explore.md#compare-two-rasters), [summarize pixels by polygon](explore.md#statistics-over-features)
+- [Explore imagery](explore.md#work-with-multiple-layers), [summarize pixels by polygon](explore.md#statistics-over-features)
   or [save a figure](explore.md#static-figures).
 - [Publish a dated image](catalogs.md#publish-one-observation),
   [index an existing GeoTIFF](catalogs.md#index-an-existing-cog) or

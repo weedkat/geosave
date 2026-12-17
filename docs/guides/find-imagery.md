@@ -92,9 +92,9 @@ loading pixels. You can run it independently of the product example.
 import geosave as gs
 
 region = gs.GeoRegion.from_bbox((-121.82, 38.52, -121.79, 38.55), timespan="2025-06")
-client = gs.StacClient.element84()
+client = gs.stac.StacClient.element84()
 
-query = gs.StacQuery(collections=["sentinel-2-c1-l2a"], max_items=20).set_region(region)
+query = gs.stac.StacQuery(collections=["sentinel-2-c1-l2a"], max_items=20).set_region(region)
 query = query.and_filter("eo:cloud_cover <= 10")
 ```
 
@@ -118,10 +118,10 @@ asset names. Both can differ between catalogs.
 
 | Provider | Client |
 | --- | --- |
-| Microsoft Planetary Computer | `gs.StacClient.planetary_computer()` |
-| Element 84 Earth Search | `gs.StacClient.element84()` |
-| Copernicus Data Space | `gs.StacClient.cdse()` |
-| Any other STAC API | `gs.StacClient("https://example.org/stac/v1")` |
+| Microsoft Planetary Computer | `gs.stac.StacClient.planetary_computer()` |
+| Element 84 Earth Search | `gs.stac.StacClient.element84()` |
+| Copernicus Data Space | `gs.stac.StacClient.cdse()` |
+| Any other STAC API | `gs.stac.StacClient("https://example.org/stac/v1")` |
 
 ## Load onto a grid
 
@@ -209,7 +209,7 @@ up its Item by ID. This search reads the local STAC GeoParquet index.
 ```python title="Uses catalog/items.parquet from Publish data as STAC"
 import geosave as gs
 
-table = gs.StacTable("catalog/items.parquet")
+table = gs.stac.StacTable("catalog/items.parquet")
 found = table.search({"ids": ["davis-20250627"]})
 found["id"].tolist()
 ```
@@ -219,5 +219,5 @@ found["id"].tolist()
 ```
 
 For a table with named collections, check `table.collections()` and pass a
-matching `gs.StacQuery` to `table.search`. To load a selection, use
+matching `gs.stac.StacQuery` to `table.search`. To load a selection, use
 [`found.stac.to_dataset(...)`](catalogs.md#reopen-and-check-the-data).

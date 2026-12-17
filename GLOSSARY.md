@@ -24,7 +24,7 @@ _Avoid_: sources, inputs
 **Named rasters**:
 A flat mapping from source or model input names to native Datasets or
 DataArrays. Training reads file paths from `raster_columns` in the table.
-Each column name becomes a key in `PipelineData.rasters`. A step selects
+Each column name becomes a key in `NamedRasters`. A step selects
 rasters by key and bands by their names within a raster.
 
 **Leaf**:
@@ -130,18 +130,25 @@ observation along a dimension such as `time`. When several Items form one
 observation, ODC combines their values. The coordinate's `stac_property`
 attribute records the original key even when the local name changes.
 
-### Sampling
+### Temporal grouping and spatial chipping
 
 **Bucket**:
-One calendar interval of temporal sampling, keeping at most one observation.
-_Avoid_: slot, bin
+One interval on a shared calendar, such as a day or a month.
 
-**Temporal sample**:
-The named rasters over consecutive buckets that every dated raster shares.
-Timeless rasters alone form one sample. In supervised training, each
-table row pairs one temporal sample with one target. The predictor can
-process several samples per run.
-_Avoid_: window, slice
+**Temporal window**:
+Consecutive buckets considered together. `size` counts buckets in a
+window and `stride` counts buckets between successive starts.
+
+**Temporal group**:
+The rasters `gs.iter_temporal` selects for one complete window. Each dated
+input contributes one observation per bucket and keeps its actual dates.
+Static inputs pass through unchanged. Entirely static inputs yield one group.
+Grouping preserves the input container, spatial extent and lazy pixel data.
+
+**Dataset sample**:
+One item returned by a Dataset. In segmentation and regression, a training
+sample is a random crop of one row with its matching target pixels.
+An evaluation sample is an input chip with its index for spatial merging.
 
 **Composite**:
 One observation reduced from several dates, such as the first complete
@@ -159,11 +166,12 @@ _Avoid_: tile, patch
 **Chip location**:
 Where a chip sits: its source raster and pixel offset.
 
-**Context inputs**:
+**Model context**:
 Spatial and temporal features that a model uses alongside pixels, such as
-the chip's centroid or each frame's day of year. A type annotation such as
-`Centroid[torch.Tensor]` selects the reader. `model.context_inputs` maps input
-names to these readers. The batch holds the resulting tensors as `context`.
+the chip's centroid or each frame's day of year. A module declares its readers in
+`context`. The model exposes external tensor names in `model.in_keys`
+and readers for derived inputs in `model.context`.
+Training and prediction derive model context from the input rasters.
 _Avoid_: metadata, extras
 
 **Merge window**:
@@ -179,14 +187,24 @@ together in a catalog so someone else can find and open the data.
 Dataset variable or named DataTree leaf supplies one asset per Item.
 
 **Publication version**:
-One set of asset files written by a run of `CogPublisher`.
+One set of asset files written by one raster `output.publish(...)` call.
 Publishing a replacement creates a new asset folder. The catalog path and
 the Item IDs for the same observations can stay the same.
 
-**Explorer**:
-An interactive map of rasters, vectors and catalogs. View Item footprints
-from the catalog. To display their raster assets, [load the selected bands
-and explore the Dataset](docs/guides/explore.md#browse-a-published-catalog).
+**Explorer**
+An interactive map of rasters, vectors and catalogs. View Item footprints,
+[open their assets](docs/guides/explore.md#browse-a-published-catalog)
+or inspect the selected rasters on one timeline.
+
+**Raster group**
+A virtual datacube of compatible catalog tiles. Each observation is a
+mosaic. The group shares a style and an optional polygon clip across dates.
+Explorer can show each observation or composite them by day, week, month or year.
+
+**Observed coverage**
+The fraction of a polygon with valid measurements on a given observation.
+The [biomass analysis](docs/guides/explore.md#biomass-over-time) reports
+the mean density over that observed area.
 
 **Serve a map**:
 Run an Explorer as a web application with `.serve()`. People open the map
@@ -195,23 +213,34 @@ in a browser while the server reads the data.
 ### Pipeline
 
 **Pipeline**:
-The interface for using a trained model. It can obtain the imagery for a
-region using its ingestor or work with supplied rasters. It prepares the
-inputs, predicts and offers a publisher when configured.
+A deployable workflow defined by a `BasePipeline` subclass. Its author
+defines the components and execution order. `AutoPipeline` builds a workflow
+from a training task (`from_training`), a recipe (`from_config`) or a
+release with saved weights (`from_pretrained`).
 
-To [predict over a region](docs/guides/pipeline.md#predict-over-a-region),
-call `pipeline(PipelineData(metadata={"region": region}))`.
+Use `pipeline(rasters=rasters)` for loaded inputs or
+[`pipeline(region=region)`](docs/guides/pipeline.md#predict-over-a-region)
+to acquire missing inputs. Both forms return the task output.
 _Avoid_: processor, runner
 
 **Stage**:
-One responsibility in a pipeline, such as ingesting, preprocessing, predicting
-or publishing. A stage can also run on its own.
+One responsibility in a pipeline, such as ingesting, preprocessing or predicting.
+A stage can also run on its own.
 _Avoid_: role, processor
 
-**PipelineData**:
-The value stages exchange. It carries named rasters, a prediction Dataset
-or GeoDataFrame when available, and run metadata such as a region or a
-published catalog.
+**PipelineInput**:
+The base class for a pipeline's application input. Concrete classes declare
+the fields accepted by each workflow.
+
+**NamedRasters**:
+A mapping of names to xarray Datasets or DataArrays. Raster steps declare
+`in_keys` and `out_keys`. Inspect `pipeline.raster_sources` for source keys,
+bands and fallback sources.
+
+**PipelineOutput**:
+A pipeline's task-specific result. For example, `SegmentationOutput`
+holds merged logits and derives class IDs, confidence and probabilities on demand. Each
+built-in output implements `publish` for its data.
 
 **Raster product**:
 A collection of named measurements that can supply raw observations for
@@ -219,60 +248,57 @@ a region. Each band retains its storage units, nodata and metadata.
 
 **Mask**:
 A boolean raster. A named invalidity mask flags pixels with True. A
-composite can exclude flagged observations and a predictor can withhold
-outputs where all sampled observations are invalid.
+composite can exclude flagged observations. Inspect masks with `preprocessor(rasters, return_all=True)`.
 
-**Ingestor**:
+**RasterIngestor**:
 The stage that supplies missing rasters by name from configured products.
 Existing inputs pass through unchanged.
 _Avoid_: loader, source
 
-**Preprocessor**:
+**Materialization**:
+Evaluating deferred raster operations and retaining the values in memory
+or storage. `RasterIngestorOutput.materialize()` loads only pending acquisitions.
+Staged rasters can still be read lazily from Zarr.
+
+**RasterPreprocessor**:
 The pipeline stage that prepares named raster inputs for the model. The
-DataModule builds one `Preprocessor` from its ordered `preprocessing_steps`.
+DataModule builds one `RasterPreprocessor` from its ordered `preprocessing` steps.
+Its `preprocessing_outputs` select and optionally rename the final raster keys.
 Training and prediction share it so band order and pixel values agree.
 
-**Step**:
-One operation on the mapping of named rasters. A `RasterStep` processes
+**RasterStep**:
+One operation on the mapping of named rasters. A `SingleRasterStep` processes
 each entry in `targets` independently. By default its result replaces the
 selected entry. With one target, `output` adds a new key and keeps the original.
 `Stack` combines its ordered `inputs` into one DataArray. It writes only
 the required `output` key, which may name one of those inputs.
 _Avoid_: transform
 
-**Predictor**:
-The stage that selects temporal samples, runs the model and turns its
-outputs into predictions. Dense predictors cut chips and merge their
-outputs on the sample grid. Classification uses the complete sample.
-Object detection locates chip boxes on that grid and removes duplicates
-within each class and temporal sample.
-_Avoid_: runner, postprocessor
-
 **Raw outputs**:
 Values a model produces before task-specific postprocessing. The dense
-predictor merges chip outputs on each temporal sample's grid.
+pipeline merges chip outputs on each temporal group's grid.
 
 **Logits**:
-Raw class scores. Segmentation produces one score per class and pixel.
-Image classification produces one score per class and sample.
+The output name `logits` on dense and classification models. For
+regression the values are continuous estimates. For classification and
+segmentation they are raw class scores. Segmentation produces one score per class and pixel.
+Image classification produces one score per class and temporal group.
+
+**Confidence threshold**:
+The minimum winning probability for a segmentation class. A pixel below
+its winning class's threshold receives nodata. `ThresholdCalibrator` selects
+per-class thresholds by maximizing IoU across labelled validation pixels.
 
 **Estimates**:
 Regression outputs, one channel per predicted quantity, such as biomass.
-The regression predictor gives each channel a variable name and optional unit.
+The regression pipeline gives each channel a variable name and optional unit.
 
 **Prediction**:
-The postprocessed model output. For the dense predictors this is an xarray
-Dataset on the output grid, with a time axis for dated samples.
-Image classification and object detection return GeoDataFrames.
-Classification assigns a class and confidence to a sample's footprint.
-Detection assigns a class and score to each retained box polygon.
+The task output. Segmentation returns merged logits and regression returns
+named estimates, with a time axis for dated groups.
+Classification returns a GeoDataFrame with a class and confidence for each
+temporal group's footprint.
 _Avoid_: product, result
-
-**Publisher**:
-The optional stage that writes a prediction to a destination. `CogPublisher`
-writes the COGs and STAC GeoParquet file and puts the catalog in the
-returned stage metadata.
-_Avoid_: persistor, exporter
 
 **Staging**:
 Writing the ingested rasters to grouped storage once, so later stages read it lazily.
@@ -281,20 +307,21 @@ _Avoid_: cache
 ### Model
 
 **Module**:
-An `nn.Module` a model chain composes: an encoder, decoder, head or monolith.
+An encoder, decoder, head or complete architecture. Built-in modules
+inherit `Module` and read and write keys in a shared TensorDict.
 _Avoid_: component, block, stage
 
-**Model chain**:
-Modules run in written order, connected by named values.
-_Avoid_: model graph, network
+**Model**:
+A `Model` is a named `TensorDictSequential` with release support.
 
 **Named value**:
-A value inside a model chain, read and written by name. A module's class declares
-the names it reads, `inputs`, and writes, `outputs`.
+An entry in the TensorDict. A module reads `in_keys` and writes `out_keys`.
 _Avoid_: port, tensor spec
 
 **Published value**:
-A constructor value a module offers the modules built after it, such as its channel counts.
+An attribute such as a channel count that a module offers to later
+constructors. `ModelBuilder` fills omitted arguments with the most recent
+published value of the same name, including arguments without defaults.
 
 **Component**:
 A torch building block shared across tasks: a metric, transform or criterion.
@@ -304,7 +331,7 @@ _Avoid_: module
 What a model learns to predict. Segmentation targets contain a class ID per
 pixel, with nodata for unknown classes. Regression targets contain a measured
 value per variable and pixel, with NaN for missing measurements.
-Classification targets are integer class IDs in the sample table.
+Classification targets are integer class IDs in the training table.
 Masked image modelling uses the prepared pixel values before masking.
 _Avoid_: label, ground truth, mask (except as Kornia's data key)
 
@@ -327,18 +354,18 @@ augmented view.
 
 **DataModule**:
 The Lightning class that defines how a method reads training data, splits it
-and serves batches. For supervised tasks, FixMatch and MIM it also builds the pipeline
-around the trained model with `create_pipeline(model)`.
+and serves batches. Supervised and FixMatch DataModules expose the stages
+used by `AutoPipeline.from_training(module, data)`.
 
 **Checkpoint**:
-A saved training state. Supervised, FixMatch and MIM checkpoints can restore
-the LightningModule and DataModule to resume work or build a release.
+A saved training state. Restore a checkpoint to resume training, transfer
+a pretrained encoder or release a fine-tuned model.
 
 **Release**:
 A model and its inference stages saved together locally or on the Hugging
-Face Hub. A pipeline release holds the stage configuration in `config.json`
-and the independently loadable model under `model/`. A model chain can
-also be saved on its own.
+Face Hub. A pipeline release stores the model and stage settings together
+in `config.json` alongside the trained weights. Access the network through
+`pipeline.model` or save a Torch model on its own.
 _Avoid_: export, artifact
 
 ### Workspace

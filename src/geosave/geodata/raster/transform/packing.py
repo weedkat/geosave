@@ -295,9 +295,11 @@ def decode_band(band: xr.DataArray) -> xr.DataArray:
 
 def decode_pixels(raster: xr.Dataset, *, decode_coords: bool = False) -> xr.Dataset:
     """Decode stored pixels, respecting a file reader's existing coordinate choices."""
-    raw = raster.copy(deep=False)
-    for name, band in raster.data_vars.items():
-        raw[name] = _prepare_for_decode(band).variable
+    bands = {
+        name: _prepare_for_decode(band).variable
+        for name, band in raster.data_vars.items()
+    }
+    raw = raster.assign(bands)
 
     if decode_coords:
         return xr.decode_cf(raw, decode_coords="all")

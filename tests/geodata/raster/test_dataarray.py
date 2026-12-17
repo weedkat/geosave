@@ -9,9 +9,6 @@ from odc.geo.geobox import GeoBox
 
 from geosave.geodata.raster import attrs
 from geosave.geodata.io.openers import open_raster
-from geosave.geodata.raster.context.readers import CONTEXT_READERS
-from geosave.geodata.raster.context.spatial import read_transform
-from geosave.geodata.raster.context.typing import EPSGCode
 from tests.conftest import build_dataarray, build_dataset
 from tests.geodata.conftest import build_raster, geobox
 from tests.geodata.raster.conftest import optical
@@ -39,12 +36,7 @@ def test_a_band_carrying_no_band_axis_reads_without_one() -> None:
 
 
 def test_a_band_converts_without_gaining_a_band_axis(torch) -> None:
-    tensor, context = optical().B04.gs.to_tensor(
-        context={"transform": read_transform, "crs": CONTEXT_READERS[EPSGCode]}
-    )
-
-    assert list(context) == ["transform", "crs"]
-    assert context["crs"].item() == 32633
+    tensor = optical().B04.gs.to_tensor()
 
     assert tensor.dtype is torch.uint16
     assert tuple(tensor.shape) == (2, 8, 8)

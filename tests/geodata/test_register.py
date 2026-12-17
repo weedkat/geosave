@@ -49,9 +49,33 @@ def test_import_registers_native_accessors_without_loading_ml_or_visualization()
         assert isinstance(rows.iloc[:0].gs, GeoVector)
         assert isinstance(rows.iloc[:0].stac, GeoCatalog)
 
-        assert set(gs.__all__) <= set(dir(gs))
-        assert gs.StacTable is gs.stac.StacTable
+        assert dir(gs) == sorted(gs.__all__)
+        assert callable(gs.stac.StacTable)
         assert callable(gs.io.write_stac_geoparquet)
     """)
 
     subprocess.run([sys.executable, "-c", code], check=True, timeout=60)
+
+
+def test_typed_preserves_native_objects_and_infers_accessor_types():
+    from typing import assert_type
+
+    import geopandas as gpd
+    import xarray as xr
+
+    import geosave as gs
+    from geosave.typing import DataArray, Dataset, DataTree, GeoDataFrame
+
+    band = xr.DataArray([1], dims="x")
+    scene = band.to_dataset(name="red")
+    tree = xr.DataTree.from_dict({"image": scene})
+    fields = gpd.GeoDataFrame()
+
+    for obj in (band, scene, tree, fields):
+        assert gs.typed(obj) is obj
+
+    assert_type(gs.typed(band), DataArray)
+    assert_type(gs.typed(scene), Dataset)
+    assert_type(gs.typed(scene)["red"], DataArray)
+    assert_type(gs.typed(tree), DataTree)
+    assert_type(gs.typed(fields), GeoDataFrame)

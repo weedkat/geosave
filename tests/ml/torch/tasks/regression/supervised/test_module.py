@@ -6,38 +6,42 @@ import torch
 import xarray as xr
 from lightning.pytorch.cli import LightningCLI
 from odc.geo.geobox import GeoBox
+from tensordict import TensorDictBase
+from tensordict.nn import dispatch
 from torch import nn
 
-import geosave as gs
-from geosave.ml import Pipeline, PipelineData
-from geosave.ml.torch import ModelChain
+from geosave.ml import AutoPipeline, RegressionOutput
+from geosave.ml.torch import Model, Module
 from geosave.ml.torch.tasks.regression.supervised import (
     RegressionDataModule,
     RegressionModule,
 )
-from geosave.ml.torch.typing import Image
 from tests.conftest import build_dataset
 
 
-class Scale(nn.Module):
-    outputs = ("estimates",)
+class Scale(Module):
+    in_keys = ["image"]
+    out_keys = ["estimates"]
 
     def __init__(self):
         super().__init__()
         self.factor = nn.Parameter(torch.tensor(1.0))
 
-    def forward(self, image: Image) -> torch.Tensor:
-        return image * self.factor
+    @dispatch(auto_batch_size=False)
+    def forward(self, tensordict: TensorDictBase) -> TensorDictBase:
+        image = tensordict[self.in_keys[0]]
+        tensordict[self.out_keys[0]] = image * self.factor
+        return tensordict
 
 
 def test_measurements_are_selected_independently_for_each_variable():
     scale = Scale()
-    model = ModelChain(scale=scale)
+    model = Model({"model": scale})
     module = RegressionModule(model, variables=["low", "high"])
     image = torch.tensor([[[[1.0, 8.0]], [[2.0, 3.0]]]])
     target = torch.tensor([[[[0.0, torch.nan]], [[torch.inf, 1.0]]]])
 
-    loss = module.training_step(({"image": image}, {}, target, torch.tensor([0])), 0)
+    loss = module.training_step(({"image": image}, {}, target), 0)
 
     # Only 1 vs 0 and 3 vs 1 are measured.
     assert loss.item() == pytest.approx(2.5)
@@ -57,11 +61,11 @@ def test_cli_fit_checkpoint_and_release_preserve_named_outputs(tmp_path):
         {"shoot_mass": (("y", "x"), nir * 3), "root_mass": (("y", "x"), red * 2)},
         grid,
     )
-    gs.io.write_cog(image, tmp_path / "image.tif")
-    gs.io.write_cog(target, tmp_path / "mass.tif")
+    image.gs.to_cog(tmp_path / "image.tif")
+    target.gs.to_cog(tmp_path / "mass.tif")
     table = tmp_path / "measurements.csv"
     table.write_text(
-        "image,target,split\nimage.tif,mass.tif,train\nimage.tif,mass.tif,val\n"
+        "image,target,split\nimage.tif,mass.tif,train\nimage.tif,mass.tif,train\nimage.tif,mass.tif,val\n"
     )
 
     method = "geosave.ml.torch.tasks.regression.supervised"
@@ -78,10 +82,15 @@ def test_cli_fit_checkpoint_and_release_preserve_named_outputs(tmp_path):
                 "class_path": f"{method}.RegressionModule",
                 "init_args": {
                     "model": {
-                        "encoder": "small_cnn",
-                        "decoder": "unet",
-                        "in_channels": 2,
-                        "input_size": 32,
+                        "class_path": "geosave.create_torch_model",
+                        "init_args": {
+                            "task": "regression",
+                            "out_channels": len(variables),
+                            "encoder": "small_cnn",
+                            "decoder": "unet",
+                            "in_channels": 2,
+                            "input_size": 32,
+                        },
                     },
                     "variables": variables,
                 },
@@ -93,7 +102,8 @@ def test_cli_fit_checkpoint_and_release_preserve_named_outputs(tmp_path):
                     "raster_columns": ["image"],
                     "variables": variables,
                     "units": ["kg", "kg"],
-                    "chipping": {"size": 32, "overlap": 8},
+                    "chip_size": 32,
+                    "chip_overlap": 8,
                     "batch_size": 2,
                 },
             },
@@ -111,12 +121,20 @@ def test_cli_fit_checkpoint_and_release_preserve_named_outputs(tmp_path):
     cli.trainer.fit(cli.model, datamodule=cli.datamodule)
 
     assert cli.trainer.global_step == 1
-    for name in ("train_loss", "val_loss", "val_mae", "val_rmse", "val_r2"):
+    for name in (
+        "train_loss_step",
+        "train_loss_epoch",
+        "val_loss",
+        "val_mae",
+        "val_rmse",
+        "val_r2",
+    ):
         assert torch.isfinite(cli.trainer.callback_metrics[name])
 
-    _, _, measurements, _ = cli.datamodule.train_dataset[0]
-    np.testing.assert_allclose(measurements[0], red[:, :32] * 2)
-    np.testing.assert_allclose(measurements[1], nir[:, :32] * 3)
+    pixels, _, measurements = cli.datamodule.train_dataset[0]
+    assert len(cli.datamodule.train_dataset) == 2
+    np.testing.assert_allclose(measurements[0], pixels["image"][0] * 2)
+    np.testing.assert_allclose(measurements[1], pixels["image"][1] * 3)
 
     checkpoint = tmp_path / "mass.ckpt"
     cli.trainer.save_checkpoint(checkpoint)
@@ -124,13 +142,15 @@ def test_cli_fit_checkpoint_and_release_preserve_named_outputs(tmp_path):
     module = RegressionModule.load_from_checkpoint(checkpoint, weights_only=False)
     data = RegressionDataModule.load_from_checkpoint(checkpoint, weights_only=False)
 
-    pipeline = data.create_pipeline(module.model)
+    pipeline = AutoPipeline.from_training(module, data)
     release = tmp_path / "release"
     pipeline.save_pretrained(release)
-    reloaded = Pipeline.from_pretrained(release, local_files_only=True)
-    rasters = PipelineData({"image": image})
-    expected = pipeline(rasters, device="cpu").prediction
-    prediction = reloaded(rasters, device="cpu").prediction
+    reloaded = AutoPipeline.from_pretrained(release, local_files_only=True)
+    rasters = {"image": image}
+    expected = pipeline(rasters=rasters, device="cpu").estimates
+    output = reloaded(rasters=rasters, device="cpu")
+    assert isinstance(output, RegressionOutput)
+    prediction = output.estimates
 
     assert prediction is not None and expected is not None
     xr.testing.assert_identical(prediction, expected)

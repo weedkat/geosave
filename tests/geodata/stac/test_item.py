@@ -6,7 +6,6 @@ import dask.config
 import pystac
 import pytest
 
-import geosave as gs
 from geosave.geodata.region.region import GeoRegion
 from geosave.geodata.stac import StacItem
 from tests.geodata.conftest import _refuse, build_raster
@@ -68,8 +67,8 @@ def test_item_links_existing_rasters_from_file_metadata(tmp_path):
     raster["red"].attrs["long_name"] = "Red reflectance"
     red = tmp_path / "red.tif"
     nir = tmp_path / "nir.tif"
-    gs.io.write_cog(raster[["red"]], red)
-    gs.io.write_geotiff(raster[["nir"]], nir)
+    raster[["red"]].gs.to_cog(red)
+    raster[["nir"]].gs.to_geotiff(nir)
     item = StacItem.from_region(raster.gs.region, id="scene")
     item.add_asset("metadata", pystac.Asset("metadata.json"))
     item.stac_extensions = [EO]

@@ -13,7 +13,6 @@ import shapely
 from odc.geo.geom import BoundingBox, Geometry, bbox_union
 from panel.viewable import Viewer
 
-from .comparison import Comparison
 from .layers.layer import Layer
 from .layers.raster import RasterLayer
 from .layers.vector import VectorLayer
@@ -28,8 +27,8 @@ class Explorer(Viewer):
     """Explore rasters, vectors and catalogs on an interactive map.
 
     The Explorer tracks which layers are present, selected and visible.
-    Each raster owns its date and display settings. Tables own their row
-    selections and opened rasters.
+    Each raster owns its date and display settings. The catalog commits a
+    layer per checked collection. Inspecting an Item leaves those layers alone.
 
     A map is created on first use. Displaying the Explorer also builds its
     sidebar and footer. Each browser session gets an independent copy.
@@ -39,6 +38,7 @@ class Explorer(Viewer):
     added_layers = param.List(default=[], item_type=Layer, precedence=-1)
     layers = param.List(default=[], item_type=Layer, precedence=-1)
     active_layer = param.ClassSelector(class_=Layer, allow_None=True, precedence=-1)
+    inspected_row = param.Tuple(default=None, length=2, allow_None=True, precedence=-1)
     basemap = param.Selector(default="Light", objects=list(BASEMAPS))
 
     def __init__(
@@ -48,7 +48,7 @@ class Explorer(Viewer):
         tables: Mapping[str, gpd.GeoDataFrame] | None = None,
         catalogs: Mapping[str, gpd.GeoDataFrame] | None = None,
         basemap: str | None = None,
-        height: int = 720,
+        height: float = 1.0,
     ) -> None:
         """Show configured layers and independently browsable tables.
 
@@ -56,11 +56,13 @@ class Explorer(Viewer):
             layers: RasterLayer or VectorLayer objects displayed immediately.
             tables: Named GeoDataFrames. No rows are selected initially;
                 selecting rows displays their footprints.
-            catalogs: Named STAC Item tables, browsed like `tables`; the
-                Raster control requests a row's raster assets.
+            catalogs: Named STAC Item tables. Checked rows in each table form
+                one raster group per collection. The group starts with daily
+                composites. Use `tables` for Item footprints.
             basemap: Basemap name; None uses Light.
-            height: Starting notebook page height in pixels; dragging the page's
-                bottom edge resizes it. Served pages fill the browser.
+            height: Fraction of the notebook output height, up to 1 (default).
+                Larger values specify pixels. Drag the bottom edge to resize.
+                Served pages fill the browser.
 
         Raises:
             ValueError: Nothing is given to show, or two tables share a name.
@@ -81,23 +83,22 @@ class Explorer(Viewer):
             raise TypeError("layers must contain RasterLayer or VectorLayer objects")
 
         super().__init__(basemap=basemap or "Light", added_layers=list(layers))
-        self.comparison = Comparison()
         self.tables: dict[str, AttributeTable] = {}
 
+        if height <= 0:
+            raise ValueError("height must be positive")
         self.height = height
         self._map: Map | None = None
         self._page: ExplorerPage | None = None
-        self._initial_tab = 0
+        self._initial_tab = len(tables) if catalogs else 0
 
         self.server = None
         self.port: int | None = None
         self.is_closed = False
         self._sessions: list[Explorer] = []
 
-        self._layer_watchers: dict[Layer, param.parameterized.Watcher] = {}
         self._subscriptions = [
             self.param.watch(self._sync_layers, "added_layers"),
-            self.param.watch(self._update_comparison, "layers"),
         ]
 
         for name, frame in {**tables, **catalogs}.items():
@@ -105,18 +106,25 @@ class Explorer(Viewer):
                 frame, name=name, explorer=self, is_catalog=name in catalogs
             )
             self.tables[name] = table
-            self._subscriptions.append(
-                table.param.watch(self._sync_layers, ["selection", "rasters"])
-            )
+            if table.catalog is not None:
+                watcher = table.catalog.param.watch(self._sync_layers, "groups")
+            else:
+                watcher = table.param.watch(self._sync_layers, "selection")
+            self._subscriptions.append(watcher)
 
         # Remember the extent even if every layer is removed before display.
         bounds = [layer.bbox for layer in self.added_layers]
-        bounds.extend(table.footprints.bbox for table in self.tables.values())
+        bounds.extend(table.bbox for table in self.tables.values())
         self._initial_bounds = bbox_union(bounds)
 
         self._sync_layers()
 
     # Display and navigation
+
+    @property
+    def pixel_height(self) -> int:
+        """Use the standard export height when there is no fixed pixel size."""
+        return round(self.height) if self.height > 1 else 720
 
     def __panel__(self) -> pn.viewable.Viewable:
         return self.page.view
@@ -150,8 +158,7 @@ class Explorer(Viewer):
     def snapshot(self) -> hv.Overlay:
         """Capture the current map as a standalone HoloViews overlay.
 
-        Captures each visible layer's date, style and viewport. A comparison
-        freezes the divider at the current map coordinate. Reading
+        Captures each visible layer's date, style and viewport. Reading
         uncached pixels computes them. Pan and zoom remain available after
         HTML export, but cannot load new pixels. Basemap tiles need network
         access; sidebar controls, tables and region drawings are not included.
@@ -215,7 +222,7 @@ class Explorer(Viewer):
         self.added_layers = [*self.added_layers, *layers]
 
     def remove(self, layer: Layer) -> None:
-        """Remove a layer; removing a catalog's raster unchecks its row."""
+        """Remove a layer; removing a group unchecks its catalog rows."""
         if layer in self.added_layers:
             self.added_layers = [
                 source for source in self.added_layers if source is not layer
@@ -224,12 +231,51 @@ class Explorer(Viewer):
 
         for table in self.tables.values():
             if layer is table.footprints:
-                table.selection = []
+                table.replace_checks([])
                 return
 
-            if isinstance(layer, RasterLayer) and layer in table.rasters.values():
-                table.uncheck_row_of(layer)
-                return
+            if table.catalog is not None:
+                for group in table.catalog.groups.values():
+                    if group.layer is layer:
+                        table.replace_checks(
+                            [row for row in table.selection if row not in group.rows]
+                        )
+                        return
+
+    def inspect_row(self, table: str, row: int) -> None:
+        """Inspect a feature or STAC Item without loading pixels or moving the map.
+
+        Args:
+            table: Name of a table in this Explorer.
+            row: Position in the original table before sorting or filtering.
+
+        Raises:
+            ValueError: The named table does not exist.
+            IndexError: The position is outside the table.
+        """
+        source = self.tables.get(table)
+        if source is None:
+            raise ValueError(f"Unknown table: {table!r}")
+        if row not in source.source_frame.index:
+            raise IndexError(f"No row {row} in {table!r}")
+        target = (table, row)
+        if self.inspected_row == target:
+            self.param.trigger("inspected_row")
+        else:
+            self.inspected_row = target
+
+    def select_layer(self, layer: Layer) -> None:
+        """Make a workspace layer the target of both settings and inspection.
+
+        Args:
+            layer: A layer currently in the workspace.
+
+        Raises:
+            ValueError: The layer is not in this Explorer.
+        """
+        if layer not in self.layers:
+            raise ValueError("Select a layer in this Explorer.")
+        self.param.update(inspected_row=None, active_layer=layer)
 
     @property
     def layers_by_label(self) -> dict[str, Layer]:
@@ -245,44 +291,36 @@ class Explorer(Viewer):
 
         return layers_by_label
 
-    def _sync_layers(self, *_) -> None:
+    def _sync_layers(self, event=None) -> None:
         """Reconcile explicit layers and table selections in display order."""
         layers = list(self.added_layers)
         for table in self.tables.values():
-            if table.selection:
+            if table.footprints is not None and table.selection:
                 layers.append(table.footprints)
-            layers.extend(table.rasters.values())
+            if table.catalog is not None:
+                layers.extend(group.layer for group in table.catalog.groups.values())
 
-        for layer in self._layer_watchers.keys() - set(layers):
-            self._release_layer(layer)
+        for layer in set(self.layers) - set(layers):
+            if isinstance(layer, RasterLayer):
+                layer.clear_cache()
 
-        for layer in layers:
-            if layer in self._layer_watchers:
-                continue
+        active = self.active_layer
+        if event is not None and event.name == "groups":
+            # Follow the last newly checked Item, or the replacement for the
+            # current collection when the user only unchecked Items.
+            previous_rows = set()
+            for key, previous in event.old.items():
+                previous_rows.update(previous.rows)
+                if previous.layer is active and key in event.new:
+                    active = event.new[key].layer
+            for row in reversed(event.obj.rows):
+                if row not in previous_rows:
+                    active = next(g.layer for g in event.new.values() if row in g.rows)
+                    break
 
-            names = ["name", "visible"] if isinstance(layer, RasterLayer) else ["name"]
-            self._layer_watchers[layer] = layer.param.watch(
-                self._update_comparison, names
-            )
-
-        self.layers = layers
-        if self.active_layer not in layers:
-            self.active_layer = layers[0] if layers else None
-
-    def _release_layer(self, layer: Layer) -> None:
-        """Detach a removed layer and drop its cached viewport pixels."""
-        layer.param.unwatch(self._layer_watchers.pop(layer))
-
-        if isinstance(layer, RasterLayer):
-            layer.clear_cache()
-
-    def _update_comparison(self, *_) -> None:
-        """Keep the raster choices in sync with the sidebar labels."""
-        self.comparison.rasters = {
-            label: layer
-            for label, layer in self.layers_by_label.items()
-            if isinstance(layer, RasterLayer) and layer.visible
-        }
+        if active not in layers:
+            active = layers[0] if layers else None
+        self.param.update(layers=layers, active_layer=active)
 
     @property
     def active_raster(self) -> RasterLayer | None:
@@ -293,28 +331,13 @@ class Explorer(Viewer):
 
         return None
 
-    def compare_with(self, other: RasterLayer) -> None:
-        """Pin the active raster on the left and another raster on the right.
-
-        Args:
-            other: A second visible raster from this Explorer.
-
-        Raises:
-            ValueError: Either layer is hidden, missing or the same as the other.
-        """
-        active = self.active_layer
-        visible = self.comparison.rasters.values()
-        if active is other or active not in visible or other not in visible:
-            raise ValueError("comparison requires two distinct visible rasters")
-
-        self.comparison.pair = (active, other)
-
     def visible_rasters(self) -> list[RasterLayer]:
-        """Return the compared pair in left-to-right order, or all visible rasters."""
-        if self.comparison.pair is not None:
-            return list(self.comparison.pair)
-
-        return list(self.comparison.rasters.values())
+        """Return visible rasters in drawing order."""
+        return [
+            layer
+            for layer in self.layers
+            if isinstance(layer, RasterLayer) and layer.visible
+        ]
 
     # Composition and independent copies
 
@@ -371,15 +394,8 @@ class Explorer(Viewer):
         if self.active_layer is not None:
             copied.active_layer = copies[self.active_layer]
 
-        if self.comparison.pair is not None:
-            left, right = self.comparison.pair
-            copied.comparison.pair = (copies[left], copies[right])
-
-        copied.comparison.position = self.comparison.position
         copied._initial_tab = (
-            self._page.footer.tabs.active
-            if self._page is not None
-            else self._initial_tab
+            self._page.footer.active if self._page is not None else self._initial_tab
         )
 
         return copied
@@ -472,9 +488,9 @@ class Explorer(Viewer):
 
         # Only the live display can still be updated. Panel has already
         # destroyed the widgets when a browser session ends.
-        self.active_layer = None
+        self.param.update(inspected_row=None, active_layer=None)
         if self._page is not None:
-            self._page.footer.tabs.clear()
+            self._page.footer.clear()
 
         self._release()
 
@@ -482,7 +498,6 @@ class Explorer(Viewer):
             self._map.pane.object = None
             self._map = None
 
-        self.comparison.rasters = {}
         self.added_layers = []
         self.layers = []
 
@@ -507,5 +522,6 @@ class Explorer(Viewer):
             table.release()
         self.tables.clear()
 
-        for layer in list(self._layer_watchers):
-            self._release_layer(layer)
+        for layer in self.layers:
+            if isinstance(layer, RasterLayer):
+                layer.clear_cache()

@@ -1,13 +1,13 @@
 """Open and write GeoJSON and GeoPackage through GeoPandas' OGR engine.
 
-Both formats are one pyogrio read and one pyogrio write. A GeoPackage layer
-keeps the frame's own CRS and carries its `attrs` as layer metadata; GeoJSON
-is WGS84 by specification and has no slot for `attrs`.
+A GeoPackage keeps the frame's CRS and stores its `attrs` as layer metadata.
+GeoJSON writes WGS84 coordinates and omits frame metadata.
 """
 
 from __future__ import annotations
 
-from typing import IO, TYPE_CHECKING, Any, Literal, TypedDict, Unpack, cast
+from pathlib import Path
+from typing import IO, TYPE_CHECKING, Any, TypedDict, Unpack, cast
 
 import geopandas as gpd
 import orjson
@@ -97,15 +97,16 @@ def open_geojson(
 
     Raises:
         TypeError: An option is unsupported or supplied twice.
-        ValueError: An engine option selects an engine or disables geometry.
+        ValueError: The result lacks geometry or an engine option sets the engine.
 
     Examples:
         >>> open_geojson("plots.geojson", bbox=(110.0, -8.0, 111.0, -7.0))
     """
     options = merge_engine_options(**open_options)
-    with storage.create_upath(source, storage_options).open("rb") as handle:
-        frame = gpd.read_file(handle, engine="pyogrio", **options)
-    return cast("GeoDataFrame", frame)
+    path = storage.create_upath(source, storage_options)
+
+    with path.open("rb") as handle:
+        return _open_features(handle, **options)
 
 
 def write_geojson(
@@ -118,9 +119,8 @@ def write_geojson(
 ) -> UPath:
     """Write one GeoDataFrame as a GeoJSON file.
 
-    GeoJSON states coordinates in WGS84, so the frame is reprojected. Its
-    `attrs` are not stored; a GeoPackage or GeoParquet keeps the CRS, and a
-    GeoPackage the attrs.
+    The writer reprojects the geometry to WGS84 and omits frame `attrs`.
+    Use GeoPackage to preserve both the CRS and the frame's `attrs`.
 
     Args:
         gdf: Frame to write.
@@ -144,7 +144,12 @@ def write_geojson(
     options = merge_engine_options(**write_options)
     destination = storage.create_upath(path, storage_options)
     storage.check_destination(destination, GEOJSON_SUFFIXES, overwrite=overwrite)
-    return _write_layer(gdf.to_crs("EPSG:4326"), destination, "GeoJSON", **options)
+
+    features = gdf.to_crs("EPSG:4326")
+    with storage.stage_replacement(destination, overwrite=overwrite) as local:
+        features.to_file(local, driver="GeoJSON", engine="pyogrio", **options)
+
+    return destination
 
 
 def open_geopackage(
@@ -155,6 +160,9 @@ def open_geopackage(
     **open_options: Unpack[OGROpenOptions],
 ) -> GeoDataFrame:
     """Open one GeoPackage layer as a GeoDataFrame.
+
+    GDAL reads local files directly. A remote file is downloaded once for
+    layer selection, feature filtering and metadata access.
 
     Args:
         source: Local path, URL, or UPath, read through its filesystem.
@@ -168,8 +176,8 @@ def open_geopackage(
 
     Raises:
         TypeError: An option is unsupported or supplied twice.
-        ValueError: `layer` is ambiguous, or an engine option selects an
-            engine or disables geometry.
+        ValueError: `layer` is ambiguous, the result lacks geometry or an
+            engine option sets the engine.
 
     Examples:
         >>> open_geopackage("survey.gpkg", layer="plots").attrs
@@ -177,14 +185,15 @@ def open_geopackage(
     """
     options = merge_engine_options(**open_options)
     path = storage.create_upath(source, storage_options)
-    with path.open("rb") as handle:
+
+    with storage.local_read_path(path) as local:
         if layer is None:
-            layer = select_layer(handle, path.name)
-        handle.seek(0)
-        frame = gpd.read_file(handle, layer=layer, engine="pyogrio", **options)
-        handle.seek(0)
-        frame.attrs.update(open_layer_attrs(handle, layer))
-    return cast("GeoDataFrame", frame)
+            layer = select_only_layer(local)
+
+        frame = _open_features(local, layer=layer, **options)
+        frame.attrs.update(open_layer_attrs(local, layer))
+
+    return frame
 
 
 def write_geopackage(
@@ -196,7 +205,7 @@ def write_geopackage(
     storage_options: StorageOptions | None = None,
     **write_options: Unpack[OGRWriteOptions],
 ) -> UPath:
-    """Write one GeoDataFrame as a layer in a GeoPackage.
+    """Write a GeoPackage containing one layer.
 
     A GeoPackage holds the frame in its own CRS, so nothing is reprojected.
     The frame's `attrs` are stored as layer metadata and read back by
@@ -206,7 +215,7 @@ def write_geopackage(
         gdf: Frame to write.
         path: Output path or fsspec URL ending in `.gpkg`.
         layer: Layer name. None names the layer after the file stem.
-        overwrite: Replace an existing file when true.
+        overwrite: Replace the entire file, including all existing layers.
         storage_options: Options for the filesystem a URL names.
         **write_options: Supported GeoPandas and pyogrio write options.
 
@@ -215,8 +224,8 @@ def write_geopackage(
 
     Raises:
         FileExistsError: The path exists and `overwrite` is false.
-        TypeError: An option is unsupported or supplied twice, or an attr
-            cannot be spelled as JSON.
+        TypeError: An option is unsupported or supplied twice, or a frame
+            attribute cannot be serialized as JSON.
         ValueError: The suffix is wrong, or `engine_options` names an engine.
 
     Examples:
@@ -226,29 +235,31 @@ def write_geopackage(
     options = merge_engine_options(**write_options)
     destination = storage.create_upath(path, storage_options)
     storage.check_destination(destination, GEOPACKAGE_SUFFIXES, overwrite=overwrite)
+
     options["metadata"] = format_layer_metadata(gdf, options.get("metadata"))
     options["layer"] = layer if layer is not None else destination.stem
-    return _write_layer(gdf, destination, "GPKG", **options)
 
+    # Writing directly into an existing GeoPackage would retain unrelated layers.
+    with storage.stage_replacement(destination, overwrite=overwrite) as local:
+        gdf.to_file(local, driver="GPKG", engine="pyogrio", **options)
 
-def _write_layer(
-    gdf: gpd.GeoDataFrame,
-    destination: UPath,
-    driver: Literal["GeoJSON", "GPKG"],
-    **options: Any,
-) -> UPath:
-    """Write one layer through pyogrio; GDAL and SQLite need a local file."""
-    with storage.stage_file(destination) as local:
-        gdf.to_file(local, driver=driver, engine="pyogrio", **options)
     return destination
 
 
-def select_layer(handle: IO[bytes], filename: str) -> str:
-    """Name the one layer a GeoPackage holds.
+def _open_features(source: Path | IO[bytes], **options: Any) -> GeoDataFrame:
+    """Open spatial features and reject nonspatial layers or disabled geometry."""
+    frame = gpd.read_file(source, engine="pyogrio", **options)
+    if not isinstance(frame, gpd.GeoDataFrame):
+        raise ValueError("A vector read requires a layer with geometry enabled")
+
+    return cast("GeoDataFrame", frame)
+
+
+def select_only_layer(path: Path) -> str:
+    """Get a GeoPackage layer name when it is unambiguous.
 
     Args:
-        handle: The open GeoPackage.
-        filename: File name, for the error message.
+        path: Local GeoPackage file.
 
     Returns:
         The layer's name.
@@ -256,11 +267,12 @@ def select_layer(handle: IO[bytes], filename: str) -> str:
     Raises:
         ValueError: The file holds no layer, or several.
     """
-    names = [str(name) for name in gpd.list_layers(handle)["name"]]
+    names = [str(name) for name in gpd.list_layers(path)["name"]]
     if len(names) != 1:
         raise ValueError(
-            f"GeoPackage {filename!r} contains layers {names}; select one with layer="
+            f"GeoPackage {path.name!r} contains layers {names}; select one with layer="
         )
+
     return names[0]
 
 
@@ -278,27 +290,29 @@ def format_layer_metadata(
         metadata unchanged for a frame without attrs.
 
     Raises:
-        TypeError: An attr cannot be spelled as JSON.
+        TypeError: A frame attribute cannot be serialized as JSON.
     """
     if not gdf.attrs:
         return metadata
+
     text = orjson.dumps(gdf.attrs, option=orjson.OPT_SERIALIZE_NUMPY).decode()
     return {**(metadata or {}), ATTRS_ITEM: text}
 
 
-def open_layer_attrs(handle: IO[bytes], layer: str) -> dict[str, Any]:
+def open_layer_attrs(path: Path, layer: str) -> dict[str, Any]:
     """Read the frame attrs `format_layer_metadata` stored on a layer.
 
     Args:
-        handle: The open GeoPackage.
+        path: Local GeoPackage file.
         layer: The layer read.
 
     Returns:
         The stored attrs, empty for a layer that states none.
     """
-    metadata = pyogrio.read_info(handle, layer=layer)["layer_metadata"] or {}
+    metadata = pyogrio.read_info(path, layer=layer)["layer_metadata"] or {}
     if ATTRS_ITEM not in metadata:
         return {}
+
     return orjson.loads(metadata[ATTRS_ITEM])
 
 
@@ -324,8 +338,10 @@ def merge_engine_options(**options: Any) -> dict[str, Any]:
     for managed in ("engine", "ignore_geometry"):
         if managed in engine_options:
             raise ValueError(f"engine_options must not contain {managed}")
+
     if repeated := sorted(options.keys() & engine_options.keys()):
         raise TypeError(
             f"{repeated} given both directly and in engine_options; pass each once"
         )
+
     return {**options, **engine_options}

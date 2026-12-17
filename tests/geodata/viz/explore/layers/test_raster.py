@@ -86,10 +86,32 @@ def test_changing_the_date_loads_only_the_selected_observation(monthly):
     np.testing.assert_allclose(second, 2 * first)
 
 
+def test_rgb_playback_reuses_recent_dates_within_the_pixel_budget(monthly):
+    layer = RasterLayer(monthly.chunk(time=1), rgb=("B04", "B03", "B02"))
+    first = layer.draw(None).values()[0]
+    layer.time = layer.times[1]
+    layer.draw(None)
+
+    with Callback(pretask=lambda *_: pytest.fail("revisited date read pixels")):
+        layer.time = layer.times[0]
+        returned = layer.draw(None).values()[0]
+    np.testing.assert_array_equal(
+        returned.dimension_values("R"), first.dimension_values("R")
+    )
+
+    layer.cache_bytes = 0
+    tasks = []
+    with Callback(pretask=lambda key, *_: tasks.append(key)):
+        layer.time = layer.times[1]
+        layer.draw(None)
+    assert tasks
+
+
 def test_row_layer_displays_the_selected_band(catalog):
     viewer = catalog.stac.explore(basemap="None")
     try:
-        layer = viewer.tables["Items"].open_row_raster(1)
+        viewer.tables["Items"].selection = [1]
+        (layer,) = viewer.visible_rasters()
         image = layer.draw(create_layer_view(layer)).values()[0]
     finally:
         viewer.close()
@@ -242,7 +264,8 @@ def test_multiband_item_viewport_uses_the_loaded_band_names(tmp_path):
     catalog = create_catalog([entry])
     viewer = catalog.stac.explore(basemap="None")
     try:
-        layer = viewer.tables["Items"].open_row_raster(0)
+        viewer.tables["Items"].selection = [0]
+        (layer,) = viewer.visible_rasters()
         name = layer.bands[1]
         layer.band = name
         pixels = layer.read_view_pixels(create_layer_view(layer))
@@ -275,23 +298,9 @@ def test_dataset_viewport_keeps_calculations_on_file_pixels(tmp_path):
     np.testing.assert_array_equal(pixels[np.isfinite(pixels)], 6)
 
 
-def test_time_series_reads_the_shown_band_at_a_point_on_every_date(monthly):
-    layer = RasterLayer(monthly, band="B04")
-    box = layer.bbox
-    x, y = (box.left + box.right) / 2, (box.bottom + box.top) / 2
-
-    series = layer.read_time_series(x, y)
-
-    assert series is not None
-    assert list(series.data_vars) == ["B04"]
-    assert series.time.values.tolist() == monthly.time.values.tolist()
-    first, second, third = series.B04.values
-    assert second == pytest.approx(2 * first)
-    assert third == pytest.approx(3 * first)
-
-    monthly.B04.attrs.update(valid_max=second, scale_factor=0.1)
-    shown = RasterLayer(monthly, band="B04").read_time_series(x, y)
-
-    assert shown is not None
-    np.testing.assert_allclose(shown.B04, [first, second, np.nan])
-    assert layer.read_time_series(box.right + 1e5, y) is None
+def test_looking_beyond_a_layer_extent_leaves_the_map_transparent():
+    layer = RasterLayer(create_mercator_data())
+    outside = create_view((60000, 61000), (60000, 61000), (128, 128))
+    with Callback(pretask=lambda *_: pytest.fail("read an off-screen raster")):
+        pixels = layer.read_view_pixels(outside)
+    assert np.isnan(pixels["value"]).all()

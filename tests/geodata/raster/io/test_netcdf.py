@@ -97,7 +97,7 @@ def test_a_tree_round_trips_through_one_netcdf_file(tmp_path):
     from geosave.geodata.io.openers import open_raster_tree
     from tests.geodata.raster.test_datatree import build_stac_catalog
 
-    tree = build_stac_catalog()["s2"].copy()
+    tree = build_stac_catalog().children["s2"].copy()
 
     path = tree.gs.to_netcdf(tmp_path / "scene.nc")
 
@@ -106,9 +106,33 @@ def test_a_tree_round_trips_through_one_netcdf_file(tmp_path):
         assert restored.isomorphic(tree)
         for leaf in tree.leaves:
             raster = leaf.to_dataset(inherit="all_coords")
-            loaded = restored[leaf.relative_to(tree)].to_dataset(inherit="all_coords")
+            restored_leaf = restored[leaf.relative_to(tree)]
+            assert isinstance(restored_leaf, xr.DataTree)
+            loaded = restored_leaf.to_dataset(inherit="all_coords")
             assert loaded.gs.geobox == raster.gs.geobox
             np.testing.assert_array_equal(loaded.time.values, raster.time.values)
+
+
+def test_tree_applies_encoding_by_stored_name_and_unlimited_dims_by_group(tmp_path):
+    import netCDF4
+
+    from tests.geodata.conftest import build_dated_raster
+
+    raster = build_dated_raster()
+    tree = xr.DataTree.from_dict({"/a": raster, "/b": raster})
+
+    path = tree.gs.to_netcdf(
+        tmp_path / "observations.nc",
+        encoding={"time_bounds": {"zlib": True}},
+        unlimited_dims={"/a": ["time"]},
+    )
+
+    with netCDF4.Dataset(str(path)) as stored:
+        assert stored["a"].dimensions["time"].isunlimited()
+        assert not stored["b"].dimensions["time"].isunlimited()
+        for group in stored.groups.values():
+            assert group["time_bounds"].filters()["zlib"]
+            assert group["time"].bounds == "time_bounds"
 
 
 def test_netcdf_stores_cells_as_cf_bounds_and_reads_them_back(tmp_path):
@@ -119,7 +143,7 @@ def test_netcdf_stores_cells_as_cf_bounds_and_reads_them_back(tmp_path):
     raster = build_dated_raster()
     path = netcdf.write_netcdf(raster, tmp_path / "a.nc")
 
-    with netCDF4.Dataset(path) as raw:
+    with netCDF4.Dataset(str(path)) as raw:
         assert raw["time"].bounds == "time_bounds"
         assert "start_datetime" not in raw.variables
         bounds_units = getattr(raw["time_bounds"], "units", raw["time"].units)

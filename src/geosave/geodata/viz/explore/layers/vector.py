@@ -1,4 +1,4 @@
-"""A vector on the map: features in one colour, filtered by dates, read on hover."""
+"""Draw checked features from one vector table in a shared style."""
 
 from __future__ import annotations
 
@@ -13,8 +13,6 @@ from holoviews.operation.datashader import datashade
 from matplotlib.colors import to_hex
 from odc.geo.geom import BoundingBox
 
-from geosave.geodata.utils.datetime import find_overlapping
-from geosave.geodata.vector.utils.time import parse_timespans
 from geosave.geodata.viz.geometry import split_by_geometry_type
 
 from ..mercator import is_known_range, to_web_mercator
@@ -37,6 +35,24 @@ RASTERIZATION_THRESHOLDS = {"Point": 50_000, "LineString": 5_000, "Polygon": 5_0
 HOVER_COLUMNS = 4
 
 
+def table_columns(frame) -> list[str]:
+    """Return the columns a table and hover show: numbers, dates and text."""
+    columns = []
+    for key in frame.columns:
+        if key == frame.geometry.name:
+            continue
+        values = frame[key]
+        # Python's all(), since an empty pyarrow timestamp column has no `all` reduction.
+        holds_text = all(isinstance(value, str) for value in values.dropna())
+        if (
+            pd.api.types.is_numeric_dtype(values)
+            or pd.api.types.is_datetime64_any_dtype(values)
+            or holds_text
+        ):
+            columns.append(str(key))
+    return columns
+
+
 class VectorLayer(Layer):
     """One vector on the map: its features in one colour, their attributes on hover.
 
@@ -48,12 +64,12 @@ class VectorLayer(Layer):
 
     draw_params = (*Layer.draw_params, "color", "shown_rows", "footprint_rows")
     legend_params = ("name", "color")
+    summary_params = (*Layer.summary_params, "shown_rows", "footprint_rows")
 
     alpha = param.Number(0.3, bounds=(0.0, 1.0), label="Opacity")
     color = param.Color(FEATURE_COLOR, label="Color")
     shown_rows = param.List(default=[], item_type=int)
     footprint_rows = param.List(default=[], item_type=int)
-    period = param.CalendarDateRange(default=None, label="Dates")
 
     def __init__(self, frame, *, name=None, color=FEATURE_COLOR, alpha=0.3):
         """Show a frame's features in one colour.
@@ -73,7 +89,7 @@ class VectorLayer(Layer):
             raise ValueError("a map needs a CRS; use set_crs first")
 
         self.source_frame = frame.reset_index(drop=True)
-        self.columns = self._list_shown_columns()
+        self.columns = table_columns(self.source_frame)
 
         # The map's extent of these features, in Web Mercator metres.
         self.bbox = to_web_mercator(
@@ -101,40 +117,29 @@ class VectorLayer(Layer):
             footprint_rows=list(range(len(self.source_frame))),
         )
 
-        # 2. Every row shown, and the date filter spanning the rows' dates
+        # 2. Every row shown until a table filters it
         self.shown_rows = list(range(len(self.source_frame)))
-        self._spans = self.get_dates()
-        dates = pd.concat(self._spans).dropna()
-        if not dates.empty:
-            span = (dates.min().date(), dates.max().date())
-            self.param.period.bounds = span
-            self.period = span
         # The last drawn element, and the settings and view it was drawn for.
         self._drawn_element = None
         self._drawn_settings = None
 
-    def _list_shown_columns(self) -> list[str]:
-        """Return the columns a table and hover show: numbers, dates and text."""
-        columns = []
-        for key in self.source_frame.columns:
-            if key == self.source_frame.geometry.name:
-                continue
-            values = self.source_frame[key]
-            # Python's all(), since an empty pyarrow timestamp column has no `all` reduction.
-            holds_text = all(isinstance(value, str) for value in values.dropna())
-            if (
-                pd.api.types.is_numeric_dtype(values)
-                or pd.api.types.is_datetime64_any_dtype(values)
-                or holds_text
-            ):
-                columns.append(str(key))
-        return columns
+    def feature_name(self, position: int) -> str:
+        """Name a feature consistently in the workspace and polygon picker."""
+        row = self.source_frame.iloc[position]
+        for key in ("name", "NAME", "district", "label", "id", *self.columns):
+            value = row.get(key)
+            if isinstance(value, str) and value.strip():
+                return value
+        return f"Feature {position + 1}"
 
     @property
     def summary(self) -> str:
         """Return the feature count."""
-        plural = "" if len(self.source_frame) == 1 else "s"
-        return f"{len(self.source_frame):,} feature{plural}"
+        total = len(self.source_frame)
+        visible = len(set(self.shown_rows).intersection(self.footprint_rows))
+        if visible != total:
+            return f"{visible:,} of {total:,} shown"
+        return "1 feature" if total == 1 else f"{total:,} features"
 
     @property
     def swatches(self) -> dict[str, str]:
@@ -152,23 +157,6 @@ class VectorLayer(Layer):
                 return True
 
         return False
-
-    def get_dates(self):
-        """Read each row's first and last instant, to whole days."""
-        starts, ends = parse_timespans(self.source_frame)
-        return starts.dt.normalize(), ends.dt.normalize()
-
-    def filter_dates(self, table, period):
-        """Keep rows overlapping the chosen dates, including undated rows."""
-        if period is None:
-            return table
-
-        starts, ends = self._spans
-        mask = find_overlapping(starts, ends, period)
-
-        return table.loc[
-            pd.Series(mask, index=self.source_frame.index).reindex(table.index)
-        ]
 
     def draw(self, view):
         """Return the shown features, drawn again only when a setting or a dense view changes."""
@@ -221,6 +209,8 @@ class VectorLayer(Layer):
             "color": self.color,
             "tools": ["hover"],
             "hover_tooltips": self.columns[:HOVER_COLUMNS],
+            # Dynamic raster renderers can be appended after existing vectors.
+            "backend_opts": {"glyph_renderer.level": "annotation"},
             "visible": self.visible,
         }
 
@@ -253,14 +243,19 @@ class VectorLayer(Layer):
 
         return cast(
             "hv.Element",
-            shaded.opts(visible=self.visible, alpha=self.alpha, backend="bokeh"),
+            shaded.opts(
+                visible=self.visible,
+                alpha=self.alpha,
+                backend_opts={"glyph_renderer.level": "annotation"},
+                backend="bokeh",
+            ),
         )
 
     def get_info(self):
         """Return feature count, CRS and source metadata."""
         return {
             "Rows": len(self.source_frame),
-            "CRS": str(self.source_frame.crs),
+            "CRS": self.source_frame.crs.to_string(),
             "Geometry": self.source_frame.geom_type.value_counts().to_dict(),
             "Attributes": dict(self.source_frame.attrs),
         }

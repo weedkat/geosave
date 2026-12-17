@@ -97,13 +97,14 @@ class GeoRecord:
             return None
         return starts.iloc[0], ends.iloc[0]
 
-    def explore(self, *, basemap: str | None = None) -> Explorer:
+    def explore(self, *, basemap: str | None = None, height: float = 1.0) -> Explorer:
         """Display the row on a map, its columns shown on hover.
 
         The geometry reads as WGS84, as for `region`.
 
         Args:
             basemap: Explorer basemap name. Defaults to the light basemap.
+            height: Fraction of notebook output height (0 to 1, default 1) or pixels.
 
         Returns:
             Explorer, shown by a notebook or started with `.serve()`.
@@ -123,7 +124,9 @@ class GeoRecord:
         row = self._to_table().set_crs("EPSG:4326")
 
         return Explorer(
-            layers=[VectorLayer(row, name=str(self._row.name))], basemap=basemap
+            layers=[VectorLayer(row, name=str(self._row.name))],
+            basemap=basemap,
+            height=height,
         )
 
     @property

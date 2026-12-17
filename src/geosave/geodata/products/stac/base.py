@@ -7,7 +7,6 @@ from functools import cached_property
 from typing import Any, ClassVar
 
 import pystac
-import xarray as xr
 from odc.geo import CRS
 from odc.geo.geobox import GeoBox
 from odc.stac import ConversionConfig
@@ -21,6 +20,7 @@ from geosave.geodata.products.stac.stamps import Stamp
 from geosave.geodata.region.region import GeoRegion
 from geosave.geodata.stac.search.api import StacClient
 from geosave.geodata.stac.search.query import StacQuery
+from geosave.typing import Dataset, DataTree
 
 from ..base import RasterProduct
 
@@ -167,7 +167,7 @@ class StacProduct(RasterProduct):
         *,
         geobox: GeoBox | None = None,
         items: list[pystac.Item] | None = None,
-    ) -> xr.Dataset:
+    ) -> Dataset:
         """Load selected Items onto one grid without decoding stored values.
 
         Args:
@@ -202,7 +202,7 @@ class StacProduct(RasterProduct):
         region: GeoRegion,
         *,
         items: list[pystac.Item] | None = None,
-    ) -> xr.DataTree:
+    ) -> DataTree:
         """Load a regional mosaic at each native resolution.
 
         Args:

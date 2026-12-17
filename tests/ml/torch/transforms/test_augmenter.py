@@ -1,44 +1,59 @@
+import kornia.augmentation as K
 import pytest
 import torch
+from jsonargparse import ArgumentParser
 
-from geosave.ml.torch.transforms.augmenter import ImageAugmenter
+from geosave.ml.torch import ImageAugmenter
 
 
-def test_yaml_configuration_builds_native_joint_augmentation():
-    config = [{"name": "RandomHorizontalFlip", "init_args": {"p": 1.0}}]
-    augmentation = ImageAugmenter(config)
+def test_nested_sequence_from_yaml_applies_only_one_of_two_flips():
+    parser = ArgumentParser()
+    parser.add_class_arguments(ImageAugmenter, "augmenter")
+    config = parser.parse_string("""
+augmenter:
+  augmentations:
+    - class_path: geosave.ml.torch.create_augmentation_sequence
+      init_args:
+        random_apply: 1
+        augmentations:
+          - class_path: kornia.augmentation.RandomHorizontalFlip
+            init_args: {p: 1.0}
+          - class_path: kornia.augmentation.RandomVerticalFlip
+            init_args: {p: 1.0}
+""")
+    augment = parser.instantiate_classes(config).augmenter
     image = torch.arange(16, dtype=torch.float32).reshape(1, 1, 4, 4)
-    pixels, labels = augmentation(image, image.clone(), data_keys=["input", "mask"])
-    torch.testing.assert_close(pixels, image.flip(-1))
-    torch.testing.assert_close(labels, image.flip(-1))
-    assert config == [{"name": "RandomHorizontalFlip", "init_args": {"p": 1.0}}]
+    pixels, labels = augment(image, image[:, 0].long(), data_keys=["input", "mask"])
+
+    assert torch.equal(pixels, image.flip(-1)) or torch.equal(pixels, image.flip(-2))
+    assert torch.equal(labels, pixels[:, 0].long())
 
 
-def test_nested_yaml_configuration_builds_each_transform_from_its_arguments():
-    augmentation = ImageAugmenter(
-        [
-            {
-                "name": "AugmentationSequential",
-                "augmentations": [
-                    {"name": "RandomCrop", "init_args": {"size": (4, 4)}}
-                ],
-            }
-        ],
-    )
-    (image,) = augmentation(torch.ones(1, 2, 6, 6), data_keys=["input"])
-    assert image.shape == (1, 2, 4, 4)
-
-
-def test_native_boxes_flip_with_the_image():
-    augmentation = ImageAugmenter(
-        [{"name": "RandomHorizontalFlip", "init_args": {"p": 1.0}}],
-    )
-    image = torch.zeros(1, 1, 4, 8)
+def test_data_keys_keep_boxes_keypoints_and_classes_aligned_with_the_image():
+    augment = ImageAugmenter([K.RandomHorizontalFlip(p=1.0)])
+    image = torch.arange(32, dtype=torch.float32).reshape(1, 1, 4, 8)
+    corners = torch.tensor([[[[1.0, 1.0], [3.0, 1.0], [3.0, 3.0], [1.0, 3.0]]]])
     xyxy = torch.tensor([[[1.0, 1.0, 3.0, 3.0]]])
+    xywh = torch.tensor([[[1.0, 1.0, 3.0, 3.0]]])
+    points = torch.tensor([[[1.0, 2.0]]])
+    classes = torch.tensor([4])
 
-    _, boxes = augmentation(image, xyxy, data_keys=["input", "bbox_xyxy"])
+    pixels, boxes, bounds, sizes, landmarks, labels = augment(
+        image,
+        corners,
+        xyxy,
+        xywh,
+        points,
+        classes,
+        data_keys=["input", "bbox", "bbox_xyxy", "bbox_xywh", "keypoints", "class"],
+    )
 
-    torch.testing.assert_close(boxes, torch.tensor([[[4.0, 1.0, 6.0, 3.0]]]))
+    torch.testing.assert_close(pixels, image.flip(-1))
+    torch.testing.assert_close(boxes, corners + torch.tensor([3.0, 0.0]))
+    torch.testing.assert_close(bounds, torch.tensor([[[4.0, 1.0, 6.0, 3.0]]]))
+    torch.testing.assert_close(sizes, torch.tensor([[[4.0, 1.0, 3.0, 3.0]]]))
+    torch.testing.assert_close(landmarks, torch.tensor([[[6.0, 2.0]]]))
+    torch.testing.assert_close(labels, classes)
 
 
 def test_the_first_tensor_must_be_an_image():
@@ -49,9 +64,7 @@ def test_the_first_tensor_must_be_an_image():
 
 
 def test_temporal_inputs_and_labels_keep_their_axes_after_a_joint_crop():
-    augmentation = ImageAugmenter(
-        [{"name": "CenterCrop", "init_args": {"size": (4, 4)}}]
-    )
+    augmentation = ImageAugmenter([K.CenterCrop(size=(4, 4))])
     image = torch.arange(2 * 3 * 2 * 8 * 8, dtype=torch.float32).reshape(2, 3, 2, 8, 8)
     dem = torch.arange(2 * 8 * 8, dtype=torch.float32).reshape(2, 1, 8, 8)
     labels = dem[:, 0].long()
@@ -68,9 +81,9 @@ def test_temporal_inputs_and_labels_keep_their_axes_after_a_joint_crop():
 @pytest.mark.parametrize(
     "augmentation",
     [
-        {"name": "RandomRotation", "init_args": {"degrees": (45, 45), "p": 1.0}},
-        {"name": "RandomPerspective", "init_args": {"distortion_scale": 0.8, "p": 1.0}},
-        {"name": "RandomAffine", "init_args": {"degrees": (45, 45), "p": 1.0}},
+        K.RandomRotation(degrees=(45, 45), p=1.0),
+        K.RandomPerspective(distortion_scale=0.8, p=1.0),
+        K.RandomAffine(degrees=(45, 45), p=1.0),
     ],
 )
 def test_label_pixels_a_spatial_transform_invents_take_the_mask_fill(augmentation):

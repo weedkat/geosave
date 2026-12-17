@@ -1,302 +1,305 @@
-"""The explorer's attribute tables: one tab per vector layer, below the map."""
+"""The Explorer's selectable attribute tables and column filters."""
 
 from __future__ import annotations
 
-import asyncio
 from copy import deepcopy
-from functools import partial
 from typing import TYPE_CHECKING
 
 import pandas as pd
 import panel as pn
-import param
 from odc.geo.geom import BoundingBox
 
-from ..layers.raster import RasterLayer
-from ..layers.vector import VectorLayer
+from geosave.geodata.vector.utils.time import parse_instants
+
+from ..catalog import Catalog
+from ..layers.vector import VectorLayer, table_columns
+from ..mercator import to_web_mercator
 from ..subscriptions import unwatch_all
 
 if TYPE_CHECKING:
     from ..explorer import Explorer
 
 
-# The sidebar's type sizes. Headers keep their case: upper case turns "Mg"
-# (megagrams) into "MG".
-# Selectors carry the theme's own prefix, which its later stylesheet would
-# otherwise win with.
 TABLE_STYLESHEET = """
 :host .pnx-tabulator.tabulator { font-size: 12px; }
-:host .pnx-tabulator.tabulator .tabulator-header .tabulator-col .tabulator-col-title {
-  font-size: 11px; font-weight: 600; text-transform: none !important;
+/* Tabulator measures these heights once, including the filter inputs.
+   Size the row from its visible contents so hiding them leaves no gap. */
+:host .tabulator-headers,
+:host .tabulator-headers > * { height: auto !important; }
+:host .tabulator .tabulator-header .tabulator-header-contents .tabulator-headers {
+  display: inline-flex;
 }
-:host .pnx-tabulator.tabulator .tabulator-header-filter input { font-size: 12px; }
-:host .pnx-tabulator.tabulator .tabulator-footer .tabulator-page {
-  font-size: 12px; padding: 2px 10px;
+:host(.hide-filters) .tabulator-header-filter { display: none; }
+/* Limit the rows only. Headers and pagination take their natural height. */
+:host .pnx-tabulator.tabulator .tabulator-tableholder {
+  height: auto !important;
+  max-height: var(--geosave-table-height, 7rem);
 }
+:host .pnx-tabulator.tabulator .tabulator-header .tabulator-col .tabulator-col-content {
+  padding: 6px 10px;
+}
+/* Preserve the case of identifiers and units, e.g. Mg. */
+:host .tabulator-col-title { text-transform: none !important; }
 """
 
 
+ID_LINKS = """
+:host .pnx-tabulator .tabulator-row .tabulator-cell[tabulator-field="id"] {
+  color: var(--mui-palette-primary-main);
+  cursor: pointer;
+}
+:host .pnx-tabulator .tabulator-cell[tabulator-field="id"]:hover {
+  text-decoration: underline;
+}
+"""
+
+CATALOG_TITLES = {
+    "datetime": "Acquired (UTC)",
+    "start_datetime": "Start (UTC)",
+    "end_datetime": "End (UTC)",
+    "id": "Item ID",
+    "collection": "Collection",
+}
+
+
 class AttributeTable(pn.ui.Tabulator):
-    """Browse records and own their selected footprints and opened rasters."""
-
-    _rename = {
-        **pn.ui.Tabulator._rename,
-        "raster_rows": None,
-        "rasters": None,
-        "error": None,
-    }
-
-    raster_rows = param.List(default=[], item_type=int)
-    rasters = param.Dict(default={})
-    error = param.String(default="")
+    """Browse records and forward check changes to the catalog or vector layer."""
 
     def __init__(
         self, frame, *, name: str, explorer: Explorer, is_catalog: bool
     ) -> None:
         self._explorer = explorer
-        self._load_generation = 0
         self._released = False
         # A table without a CRS has no place on the map; reading it raises.
         _ = frame.gs.crs
-        self.is_catalog = is_catalog
+        self.catalog: Catalog | None = None
+        self.footprints = None
+        self.metadata_columns = []
+
         if is_catalog:
             frame.stac.validate()
+            self.source_frame = frame.reset_index(drop=True)
+            self.catalog = Catalog(self.source_frame, name)
+            self.bbox = to_web_mercator(
+                BoundingBox(*frame.total_bounds, crs=frame.crs).polygon
+            )
+            columns = [
+                key
+                for key in CATALOG_TITLES
+                if key in frame and frame[key].notna().any()
+            ]
+            for key in table_columns(self.source_frame):
+                if key not in CATALOG_TITLES:
+                    columns.append(key)
+            self.metadata_columns = [
+                key for key in ("stac_version", "type") if key in columns
+            ]
+        else:
+            self.footprints = VectorLayer(frame, name=name)
+            self.source_frame = self.footprints.source_frame
+            self.bbox = self.footprints.bbox
+            columns = self.footprints.columns
 
-        layer = VectorLayer(frame, name=name)
-        self.footprints = layer
-        self.source_frame = layer.source_frame
+        frame = pd.DataFrame(self.source_frame[columns])
+        if is_catalog:
+            # Arrow timestamps are not recognized by Tabulator's date formatter.
+            for key in ("datetime", "start_datetime", "end_datetime"):
+                if key in frame:
+                    frame[key] = (
+                        parse_instants(self.source_frame[key])
+                        .astype("string")
+                        .fillna("")
+                    )
 
-        frame = pd.DataFrame(self.source_frame[layer.columns])
-        self._raster_column = "raster"
-        while self._raster_column in frame.columns:
-            self._raster_column += "_"
         formatters = {}
-        titles = {}
         text_align = {}
         # Whole numbers are mostly identifiers, such as osm_id: no digit grouping.
         for column in frame.columns:
             if pd.api.types.is_integer_dtype(frame[column]):
                 formatters[column] = {"type": "plaintext"}
                 text_align[column] = "left"
-        if self.is_catalog:
-            frame.insert(0, self._raster_column, frame.index.isin(self.raster_rows))
-            formatters[self._raster_column] = {"type": "tickCross"}
-            titles[self._raster_column] = "Raster"
+
+        # Tabulator initializes header inputs from configuration. Without this
+        # initial state its first browser update clears a served copy's filters.
+        self._initial_filters: list[dict] = []
         super().__init__(
             frame,
+            label=name,
             selectable="checkbox",
             formatters=formatters,
-            titles=titles,
+            hidden_columns=self.metadata_columns,
+            header_filters=True,
+            titles=CATALOG_TITLES if is_catalog else {},
             text_align=text_align,
-            header_tooltips={
-                self._raster_column: "Show or hide this row's raster. The left checkbox controls its footprint."
-            }
-            if self.is_catalog
-            else {},
             disabled=True,
             show_index=False,
-            header_filters=True,
-            pagination="local",
+            pagination="local" if len(frame) > 8 else None,
             page_size=8,
             row_height=30,
-            height=280,
-            layout="fit_data_stretch",
+            configuration={
+                "columnDefaults": {"titleFormatterParams": {"rowRange": "active"}},
+                "initialHeaderFilter": self._initial_filters,
+            },
+            margin=0,
+            layout="fit_columns",
             sizing_mode="stretch_width",
-            stylesheets=[TABLE_STYLESHEET],
+            stylesheets=[TABLE_STYLESHEET, ID_LINKS]
+            if "id" in columns
+            else [TABLE_STYLESHEET],
         )
-        self._subscriptions = [
-            self.param.watch(self._select_footprints, "selection"),
-            self.param.watch(self._show_filtered_rows, ["filters", "value"]),
-            layer.param.watch(self._filter_period, "period"),
-        ]
-        self.on_click(self._zoom_to_row)
-        if self.is_catalog:
-            self.on_click(self._toggle_raster, column=self._raster_column)
+
+        self.on_click(self._click_row)
+        self._replacing_checks = False
+        self._subscriptions = [self.param.watch(self._check_rows, "selection")]
+        if self.catalog is not None:
             self._subscriptions.append(
-                self.param.watch(self._tick_rasters, "raster_rows")
+                self.catalog.param.watch(self._restore_checks, "error")
             )
-        # A plain filter keeps the period subscription here. Panel's bound
-        # filters install a watcher that remove_filter does not detach.
-        self.add_filter(self._filter_dates)
-        self._select_footprints()
-        self._show_filtered_rows()
+        else:
+            assert self.footprints is not None
+            self.footprints.footprint_rows = []
+            self._subscriptions.append(
+                self.param.watch(self._show_filtered_rows, ["filters", "value"])
+            )
+            self._show_filtered_rows()
+
+    @property
+    def is_catalog(self) -> bool:
+        """Whether checked rows load rasters."""
+        return self.catalog is not None
 
     def copy_from(self, source: AttributeTable) -> None:
         """Copy another table's presentation and selections without reopening assets."""
-        self.footprints.param.update(
-            name=source.footprints.name,
-            color=source.footprints.color,
-            alpha=source.footprints.alpha,
-            visible=source.footprints.visible,
-            period=source.footprints.period,
-        )
+        if self.footprints is not None and source.footprints is not None:
+            self.footprints.param.update(
+                name=source.footprints.name,
+                color=source.footprints.color,
+                alpha=source.footprints.alpha,
+                visible=source.footprints.visible,
+            )
+        self.hidden_columns = list(source.hidden_columns)
         self.filters = deepcopy(source.filters)
         self.sorters = deepcopy(source.sorters)
         self.page_size = source.page_size
         self.page = source.page
-        self.selection = list(source.selection)
 
-        # Restore only completed loads, before their ticks can start another read.
-        self.rasters = {
-            position: raster.copy() for position, raster in source.rasters.items()
-        }
-        self.raster_rows = list(self.rasters)
+        if self.catalog is not None and source.catalog is not None:
+            self.catalog.copy_from(source.catalog)
+            self.replace_checks(list(self.catalog.rows))
+        else:
+            self.replace_checks(list(source.selection))
 
-    def _select_footprints(self, *_):
-        self.footprints.footprint_rows = list(self.selection)
+    def replace_checks(self, rows: list[int]) -> None:
+        """Replace the complete selection, including rows hidden by filters."""
+        self._replacing_checks = True
+        try:
+            self.selection = rows
+        finally:
+            self._replacing_checks = False
 
-    def _zoom_to_row(self, event):
-        """Frame the clicked row's feature; the raster tick only opens its raster."""
-        if self._released or event.column == self._raster_column:
+    def _restore_checks(self, event):
+        if event.new:
+            self.replace_checks(list(event.obj.rows))
+
+    def _check_rows(self, event):
+        # A header click applies to the visible rows only. Tabulator sends a
+        # global clear whenever any rows are checked, even if all are hidden.
+        if self.filters and not self._replacing_checks:
+            visible = self.current_view.index
+            checked = set(event.new)
+            hidden = [
+                row for row in event.old if row not in visible and row not in checked
+            ]
+            if hidden and not event.new and len(hidden) == len(event.old):
+                self.replace_checks([*hidden, *visible])
+                return
+            if hidden:
+                self.replace_checks([*hidden, *event.new])
+                return
+        if self.catalog is not None:
+            self.catalog.open_rows(event.new)
+        else:
+            assert self.footprints is not None
+            self.footprints.footprint_rows = list(event.new)
+
+    def _click_row(self, event):
+        """Inspect an ID or frame another cell without changing checks."""
+        if self._released:
             return
 
-        geometry = self.footprints.display_frame.geometry.iloc[event.row]
+        if event.column == "id":
+            self._explorer.inspect_row(self.label, event.row)
+            return
+        self.zoom_to_row(event.row)
+
+    def zoom_to_row(self, position: int) -> None:
+        """Frame a source row without changing its visibility or inspection.
+
+        Args:
+            position: Row position in the original table.
+        """
+        geometry = self.source_frame.geometry.iloc[position]
         if geometry is None or geometry.is_empty:
             return
 
-        self._explorer.zoom(BoundingBox(*geometry.bounds, crs="EPSG:3857"))
-
-    def _toggle_raster(self, event):
-        if self._released:
-            return
-        rows = list(self.raster_rows)
-        if event.row in rows:
-            rows.remove(event.row)
-        else:
-            rows.append(int(event.row))
-        self.raster_rows = rows
-
-    def _tick_rasters(self, *_):
-        # A failed load may have rolled back the ticks during event dispatch.
-        ticked = self.value.index.isin(self.raster_rows)
-        if not (self.value[self._raster_column].to_numpy(dtype=bool) == ticked).all():
-            value = self.value.copy()
-            value[self._raster_column] = ticked
-            self.value = value
-
-    def _filter_dates(self, frame):
-        return self.footprints.filter_dates(frame, self.footprints.period)
-
-    def _filter_period(self, *_):
-        self.param.trigger("value")
+        bounds = BoundingBox(*geometry.bounds, crs=self.source_frame.crs)
+        self._explorer.zoom(bounds.to_crs("EPSG:3857"))
 
     def _show_filtered_rows(self, *_):
+        assert self.footprints is not None
         self.footprints.shown_rows = list(self.current_view.index)
 
-    def open_row_raster(self, position: int) -> RasterLayer:
-        """Open one catalog row lazily, titled by its collection and date."""
-        import odc.stac
-
-        from geosave.geodata.products.stac.load import load_dataset
-
-        row = self.source_frame.iloc[position]
-        title = str(row.get("collection") or row.get("id", position))
-        date = row.get("datetime", row.get("start_datetime"))
-        if pd.notna(date) and hasattr(date, "strftime"):
-            title += f" · {date:%Y-%m-%d}"
-
-        # Keep the finest detail and limit zoomed-in reads to nearby chunks.
-        items = self.source_frame.iloc[[position]].stac.to_items()
-        (parsed,) = odc.stac.parse_items(items)
-        finest = parsed.geoboxes()[0]
-        raster = load_dataset(
-            items,
-            geobox=finest,
-            chunks={dim: 1024 for dim in finest.dimensions},
-            stamps=["classification", "rgb"],
+    def toolbar_controls(self) -> list[pn.ui.Checkbox]:
+        """Show or hide the native header inputs, preserving each column's filter."""
+        self._initial_filters[:] = self.filters
+        filters = pn.ui.Checkbox(
+            label=pn.bind(
+                lambda items: f"Filters ({len(items)})" if items else "Filters",
+                self.param.filters,
+            ),
+            value=bool(self.filters),
+            disabled=self.value.columns.empty,
+            align="center",
+            size="small",
+            margin=0,
         )
-
-        return RasterLayer(raster, name=title)
-
-    @param.depends("raster_rows", watch=True)
-    def open_checked_rows(self) -> None:
-        """Open the rasters of newly checked rows, and drop the unchecked rows'."""
-        self._load_generation += 1
-        generation = self._load_generation
-        checked_rows = list(self.raster_rows)
-        new_rows = []
-        for position in checked_rows:
-            if position not in self.rasters:
-                new_rows.append(position)
-        if not new_rows:
-            self._keep_rasters(checked_rows, {})
-            return
-        # Metadata reads can wait on remote files; a running page stays live.
-        pn.state.execute(
-            partial(self._open_new_rows, checked_rows, new_rows, generation)
+        self.param.update(
+            css_classes=pn.bind(
+                lambda visible: [] if visible else ["hide-filters"], filters.param.value
+            )
         )
+        controls = [filters]
 
-    async def _open_new_rows(
-        self, checked_rows: list[int], new_rows: list[int], generation: int
-    ) -> None:
-        if generation != self._load_generation:
-            return
-        try:
-            rasters_by_row = await asyncio.to_thread(self._open_rows, new_rows)
-        except (OSError, ValueError, KeyError, TypeError, NotImplementedError) as error:
-            if generation != self._load_generation:
-                return
-            # Preserve already open rows when this request fails.
-            self.error = str(error)
-            self.raster_rows = sorted(self.rasters)
-            return
-        # A later check superseded this one while its rows opened.
-        if generation != self._load_generation:
-            return
-        self.error = ""
-        self._keep_rasters(checked_rows, rasters_by_row)
+        if self.is_catalog:
+            show_metadata = pn.ui.Checkbox(
+                label="STAC metadata",
+                value=bool(self.metadata_columns)
+                and set(self.metadata_columns).isdisjoint(self.hidden_columns),
+                disabled=not self.metadata_columns,
+                align="center",
+                size="small",
+                margin=0,
+            )
 
-    def cancel_loads(self) -> None:
-        """Invalidate pending reads and keep only successfully opened rows checked."""
-        self._load_generation += 1
-        self.raster_rows = list(self.rasters)
+            def toggle_metadata(event):
+                hidden = [
+                    key
+                    for key in self.hidden_columns
+                    if key not in self.metadata_columns
+                ]
+                self.hidden_columns = (
+                    hidden if event.new else [*hidden, *self.metadata_columns]
+                )
 
-    def _open_rows(self, positions: list[int]) -> dict[int, RasterLayer]:
-        rasters_by_row = {}
-        for position in positions:
-            rasters_by_row[position] = self.open_row_raster(position)
-        return rasters_by_row
+            show_metadata.param.watch(toggle_metadata, "value")
+            controls.append(show_metadata)
 
-    def _keep_rasters(
-        self, checked_rows: list[int], rasters_by_row: dict[int, RasterLayer]
-    ) -> None:
-        # The checked rows' rasters already open, then the newly opened ones.
-        rasters = {}
-        for position, raster in self.rasters.items():
-            if position in checked_rows:
-                rasters[position] = raster
-        rasters.update(rasters_by_row)
-        if rasters.keys() != self.rasters.keys():
-            self.rasters = rasters
-
-    def uncheck_row_of(self, raster: RasterLayer) -> None:
-        """Uncheck the row that opened `raster`, closing its raster."""
-        for position, opened_raster in self.rasters.items():
-            if opened_raster is raster:
-                remaining = []
-                for row in self.raster_rows:
-                    if row != position:
-                        remaining.append(row)
-                self.raster_rows = remaining
-                return
+        return controls
 
     def release(self) -> None:
         """Detach this table from its layer; later clicks have no effect."""
         self._released = True
-        self._load_generation += 1
+        if self.catalog is not None:
+            self.catalog.release()
 
         unwatch_all(self._subscriptions)
-
-
-def create_table_view(table: AttributeTable) -> pn.ui.Column:
-    """Return a table under its date filter, when its rows have dates."""
-    controls = []
-    if table.footprints.period is not None:
-        controls.append(
-            pn.ui.DateRangePicker.from_param(
-                table.footprints.param.period, size="small", width=300
-            )
-        )
-    controls.append(table)
-
-    return pn.ui.Column(*controls, sizing_mode="stretch_width")

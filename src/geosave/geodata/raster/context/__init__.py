@@ -1,9 +1,15 @@
-"""Context: non-pixel model inputs read from a raster beside its pixels.
+"""Read spatial and temporal model inputs from raster metadata."""
 
-```text
-typing.py     the context types, generic over the array: Centroid[np.ndarray], Centroid[torch.Tensor]
-spatial.py    readers of the grid: transform, epsg_code, centroid
-temporal.py   readers of the dates: time, year, day_of_year, week, hour
-readers.py    CONTEXT_READERS, each context type's reader; read_context
-```
-"""
+from .spatial import read_centroid, read_epsg_code, read_transform
+from .temporal import read_day_of_year, read_hour, read_time, read_week, read_year
+
+__all__ = [
+    "read_centroid",
+    "read_day_of_year",
+    "read_epsg_code",
+    "read_hour",
+    "read_time",
+    "read_transform",
+    "read_week",
+    "read_year",
+]

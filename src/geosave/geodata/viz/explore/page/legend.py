@@ -1,32 +1,14 @@
-"""HTML the sidebar shows: legends from a layer's values, and metadata."""
+"""HTML legends shared by the inspector and exported map."""
 
 from __future__ import annotations
 
 import html
-import json
 from typing import TYPE_CHECKING, Any
 
 from holoviews.plotting.util import process_cmap
 
 if TYPE_CHECKING:
     from ..layers.layer import Layer
-
-
-def format_info(values: dict[str, Any]) -> str:
-    """Return names and values as HTML; nested values fold into expandable JSON."""
-    rows = []
-    for name, value in values.items():
-        title = html.escape(str(name))
-        if isinstance(value, dict | list | tuple):
-            text = html.escape(json.dumps(value, indent=2, default=str))
-            rows.append(
-                f'<details><summary>{title}</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:280px;overflow:auto">{text}</pre></details>'
-            )
-        else:
-            rows.append(
-                f'<div style="margin-bottom:8px"><div style="font-size:11px;color:var(--mui-palette-text-secondary)">{title}</div>{html.escape(str(value))}</div>'
-            )
-    return '<div style="overflow-wrap:anywhere">' + "".join(rows) + "</div>"
 
 
 def format_swatches(colors: dict[Any, str]) -> str:
@@ -37,7 +19,11 @@ def format_swatches(colors: dict[Any, str]) -> str:
         rows.append(
             f'<div style="display:flex;align-items:center;gap:8px"><span style="flex:none;width:14px;height:14px;border:1px solid #8888;border-radius:2px;background:{html.escape(color)}"></span><span>{label}</span></div>'
         )
-    return '<div style="display:grid;gap:5px">' + "".join(rows) + "</div>"
+    return (
+        '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(122px,1fr));gap:6px 10px">'
+        + "".join(rows)
+        + "</div>"
+    )
 
 
 def format_ramp(title: str, cmap: str, limits: tuple[float, float] | None) -> str:

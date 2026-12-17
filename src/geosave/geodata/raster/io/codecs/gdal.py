@@ -1,12 +1,8 @@
-"""GDAL codec: a Dataset as one band stack with GDAL properties, and back.
+"""Convert a Dataset to a rioxarray band stack and restore it from GDAL metadata.
 
-A GeoTIFF holds one band stack, as `Dataset.gs.to_array` builds it: shared
-pixel meaning and Dataset attrs in the stack's attrs, each band's own attrs as
-coords along `band`. rioxarray writes and reads pixels, grid, nodata, packing,
-descriptions and tags; `encode_dataset` spells the stack in those slots and
-`decode_dataset` reads them back. What rioxarray has no slot for is written
-by `write_extras`, one writer per property: band units, RGB roles and class
-colour tables. `read_properties` snapshots all of it from an open file.
+`dataset_to_band_stack` prepares the pixels and tags for `DataArray.rio.to_raster`.
+`read_raster_properties` collects the native metadata that `band_stack_to_dataset` needs
+to restore each band as a named variable.
 
     stack attrs          <-> file tags (and TIFFTAG_* with tiff_tags)
     scalar time coords   <-> TIFFTAG_DATETIME, ACDD coverage tags
@@ -20,21 +16,20 @@ colour tables. `read_properties` snapshots all of it from an open file.
 from __future__ import annotations
 
 import warnings
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path, PurePath
+from pathlib import PurePath
 from typing import Any
 
 import numpy as np
 import orjson
-import rasterio
 import xarray as xr
 from odc.geo.geobox import GeoBox
 from odc.geo.xr import xr_coords
 from rasterio.dtypes import check_dtype
 from rasterio.enums import ColorInterp, MaskFlags
-from rasterio.io import DatasetWriter
+from rasterio.io import DatasetReader, DatasetWriter
 from xarray.core.utils import equivalent
 
 import geosave.geodata.raster.attrs as attrs
@@ -52,7 +47,6 @@ from geosave.geodata.raster.transform.packing import (
     prepare_for_storage,
     storage_dtype,
 )
-from geosave.geodata.raster.utils.bands import assign_band_attrs
 from geosave.geodata.raster.utils.palette import parse_color
 from geosave.geodata.utils.datetime import parse_stem_dates
 
@@ -86,19 +80,11 @@ class BandProperties:
 
 @dataclass(frozen=True)
 class RasterProperties:
-    """Grid, tags, block layout and band properties without pixels or open handles."""
+    """Grid, tags and band metadata needed to restore a Dataset."""
 
     tags: dict[str, str]
     bands: tuple[BandProperties, ...]
     geobox: GeoBox
-    block_height: int
-    block_width: int
-    is_cog: bool
-
-    @property
-    def has_multiple_blocks_per_row(self) -> bool:
-        """Return whether each raster row spans more than one block."""
-        return self.block_width < self.geobox.width
 
 
 @dataclass(frozen=True)
@@ -113,31 +99,44 @@ class ObservationTime:
 # A Dataset as one band stack, and back
 
 
-def encode_dataset(ds: xr.Dataset, *, tiff_tags: bool = False) -> xr.DataArray:
+def dataset_to_band_stack(ds: xr.Dataset, *, tiff_tags: bool = False) -> xr.DataArray:
     """Stack one observation as the band array rioxarray writes.
 
-    `ds.gs.to_array` stacks the bands with one pixel meaning; their metadata
-    moves into the attrs `DataArray.rio.to_raster` translates: packing as
-    nodata, scales and offsets, `long_name` as descriptions, `band_tags` and
-    file tags. Pixels stay lazy.
+    `ds.gs.to_array` keeps shared packing, flags and units on the stack.
+    Band names and descriptive attributes become GDAL tags. Dask pixels
+    stay lazy until rioxarray writes the stack.
 
     Args:
-        ds: Raster with at most one instant along `time`.
+        ds: Raster with two spatial dimensions per band and at most one
+            instant along `time`.
         tiff_tags: Write ACDD attrs as baseline TIFF tags.
 
     Returns:
         Array shaped `(band, y, x)`.
 
     Raises:
-        ValueError: The raster holds several instants, incompatible dtypes,
+        ValueError: The raster has incompatible dimensions or dtypes,
             several missing codes or an unsupported storage representation.
         RasterValidationError: Variables differ in pixel meaning or encoding.
 
     Examples:
-        >>> encode_dataset(ds).attrs["band_tags"]
+        >>> dataset_to_band_stack(ds).attrs["band_tags"]
         [{'variable_name': 'red'}, {'variable_name': 'nir'}]
     """
-    # Stacking can promote dtypes and discard conflicting storage encodings.
+    if TIME_COORDINATE in ds.dims:
+        if ds.sizes[TIME_COORDINATE] != 1:
+            raise ValueError("one GeoTIFF holds one instant; select one observation")
+        ds = ds.squeeze(TIME_COORDINATE)
+
+    # Native stacking broadcasts dimensions and promotes mixed dtypes.
+    spatial_dims = set(ds.gs.spatial_dims or ())
+    for name, band in ds.data_vars.items():
+        if set(band.dims) != spatial_dims:
+            raise ValueError(
+                f"GeoTIFF band {name!r} must span only the two spatial dimensions. "
+                f"Got {band.dims}."
+            )
+
     dataset_rules.same_encoding(ds)
     if len(set(ds.dtypes.values())) > 1:
         raise ValueError(
@@ -145,11 +144,6 @@ def encode_dataset(ds: xr.Dataset, *, tiff_tags: bool = False) -> xr.DataArray:
         )
 
     raster = ds.gs.to_array()
-    if TIME_COORDINATE in raster.dims:
-        if raster.sizes[TIME_COORDINATE] != 1:
-            raise ValueError("one GeoTIFF holds one instant; select one observation")
-        raster = raster.squeeze(TIME_COORDINATE)
-
     encoded = prepare_for_storage(raster)
     dtype = storage_dtype(encoded)
     if not check_dtype(dtype):
@@ -181,10 +175,10 @@ def encode_dataset(ds: xr.Dataset, *, tiff_tags: bool = False) -> xr.DataArray:
     return encoded
 
 
-def decode_dataset(
+def band_stack_to_dataset(
     raster: xr.DataArray, properties: RasterProperties, *, filename: str
 ) -> xr.Dataset:
-    """Split a band array rioxarray read into the Dataset `encode_dataset` stacked.
+    """Split stored pixels by band label and restore each variable's metadata.
 
     Args:
         raster: Stored pixels shaped `(band, y, x)`, as rioxarray opens them.
@@ -198,13 +192,40 @@ def decode_dataset(
         ValueError: Two bands carry the same `variable_name` tag, or a band
             tag would replace a coordinate.
     """
-    raster = assign_band_coords(raster, properties)
-    raster.attrs = read_file_tags(properties.tags)
-    ds = raster.gs.to_dataset()
-    ds = restore_packing(ds, properties)
+    labels = read_labels(properties)
+    stack = raster.assign_coords({BAND_DIMENSION: labels})
+    ds = stack.to_dataset(dim=BAND_DIMENSION)
+    ds.attrs, shared_attrs = read_file_tags(properties.tags)
+
+    # Splitting creates new variables. Setting their attributes directly
+    # avoids rebuilding and aligning the Dataset once per band.
+    reserved = set(stack.coords) | set(stack.dims)
+    for label, band in zip(labels, properties.bands, strict=True):
+        band_attrs = read_band_attrs(band, label)
+        for name in reserved.intersection(band_attrs):
+            raise ValueError(
+                f"Band attribute {name!r} would replace a raster coordinate."
+            )
+
+        variable = ds[label]
+        variable.attrs = {**shared_attrs, **band_attrs}
+        variable.encoding = {"dtype": variable.dtype}
+
     ds = restore_display(ds, properties)
     ds = restore_observation(ds, read_observation(properties.tags, filename))
+
     return restore_grid(ds, properties.geobox)
+
+
+def write_transform(dst: DatasetWriter, raster: xr.DataArray) -> None:
+    """Keep the selected affine when rioxarray reduces it to axis scales.
+
+    A quarter turn with unequal pixel sizes can have two zero diagonal
+    entries. The off-diagonal entries carry the pixel sizes in that case.
+    """
+    transform = raster.odc.transform
+    if transform is not None and dst.transform != transform:
+        dst.transform = transform
 
 
 def restore_grid(ds: xr.Dataset, geobox: GeoBox) -> xr.Dataset:
@@ -273,37 +294,45 @@ def format_file_tags(raster: xr.DataArray, *, tiff_tags: bool) -> dict[str, Any]
     return {**native, **format_text(root)}
 
 
-def read_file_tags(tags: Mapping[str, str]) -> dict[str, str]:
-    """Map baseline TIFF labels back to ACDD names, retaining arbitrary tags."""
+def read_file_tags(tags: Mapping[str, str]) -> tuple[dict[str, str], dict[str, Any]]:
+    """Separate Dataset attributes from the units and flags shared by all bands."""
     root = dict(tags)
     for key, tag in TIFF_TAGS.items():
         if tag in root and key not in root:
             root[key] = root.pop(tag)
     root.pop("TIFFTAG_SOFTWARE", None)
-    return root
+
+    flags = attrs.CFFlags.from_attrs(root)
+    shared = flags.to_attrs() if flags is not None else {}
+    if "units" in root:
+        shared["units"] = root.pop("units")
+
+    # Each band's native packing already includes the file-wide validity limits.
+    for key in (*attrs.CFPacking.KEYS, *attrs.CFFlags.KEYS):
+        root.pop(key, None)
+
+    return root, shared
 
 
 # Band labels, band coords and descriptions
 
 
-def band_coords(raster: xr.DataArray) -> list[str]:
-    """Name the stack's coords along `band`, other than its labels."""
-    names = []
-    for name, coord in raster.coords.items():
-        if coord.dims == (BAND_DIMENSION,) and name != BAND_DIMENSION:
-            names.append(str(name))
-    return names
-
-
 def format_band_tags(raster: xr.DataArray) -> list[dict[str, str]]:
-    """Spell each band's label and band coords as its tags; `long_name` is its description."""
-    names = band_coords(raster)
+    """Map each band's name and descriptive coordinates to GDAL tags."""
+    fields = {}
+    for name, coord in raster.coords.items():
+        if coord.dims == (BAND_DIMENSION,) and name not in (
+            BAND_DIMENSION,
+            "long_name",
+        ):
+            fields[str(name)] = coord.values
+
     tags = []
     for index, label in enumerate(raster[BAND_DIMENSION].values):
         band = {LABEL_TAG: str(label)}
-        for name in names:
-            value = raster[name].values[index]
-            if name == "long_name" or value is None:
+        for name, values in fields.items():
+            value = values[index]
+            if value is None:
                 continue
 
             if name == LABEL_TAG and value != str(label):
@@ -315,95 +344,62 @@ def format_band_tags(raster: xr.DataArray) -> list[dict[str, str]]:
             band[name] = value
 
         tags.append(format_text(band))
+
     return tags
 
 
 def format_descriptions(raster: xr.DataArray) -> list[str]:
     """Describe each band by its `long_name` coord, else by its label."""
     labels = raster[BAND_DIMENSION].values
+    if "long_name" not in raster.coords:
+        return [str(label) for label in labels]
+
     descriptions = []
-    for index, label in enumerate(labels):
-        description = str(label)
-        if "long_name" in raster.coords:
-            long_name = raster["long_name"].values[index]
-            if long_name is not None:
-                description = str(long_name)
-        descriptions.append(description)
+    for label, name in zip(labels, raster["long_name"].values, strict=True):
+        descriptions.append(str(label if name is None else name))
+
     return descriptions
 
 
 def read_labels(properties: RasterProperties) -> list[str]:
     """Label each band by its `variable_name` tag, else as `band_<index>`."""
-    labels = []
-    for band in properties.bands:
-        labels.append(band.tags.get(LABEL_TAG) or f"band_{band.index}")
+    labels = [
+        band.tags.get(LABEL_TAG) or f"band_{band.index}" for band in properties.bands
+    ]
     if len(set(labels)) != len(labels):
         raise ValueError("one file names each band once; duplicate variable_name tags")
+
     return labels
 
 
-def assign_band_coords(
-    raster: xr.DataArray, properties: RasterProperties
-) -> xr.DataArray:
-    """Label the bands and attach their tags, descriptions and units as coords.
-
-    A description repeating the band's label states no `long_name`. GDAL's
-    own statistics tags are left out. A band lacking a tag another band has
-    holds None there.
-
-    Args:
-        raster: Stored pixels shaped `(band, y, x)`.
-        properties: The file's GDAL properties.
-
-    Returns:
-        The array labelled along `band`, with one coord per band property.
-    """
-    labels = read_labels(properties)
-    labelled = raster.assign_coords({BAND_DIMENSION: labels})
-    band_attrs = (
-        read_band_attrs(band, label)
-        for band, label in zip(properties.bands, labels, strict=True)
-    )
-
-    return assign_band_attrs(labelled, band_attrs)
-
-
-def read_band_attrs(band: BandProperties, label: str) -> dict[str, str]:
-    """Gather what one band states about itself, as the attrs it had."""
-    stated = {}
+def read_band_attrs(band: BandProperties, label: str) -> dict[str, Any]:
+    """Restore a band's native packing, descriptive tags, name and unit."""
+    stated = band.packing.to_attrs()
     for key, value in band.tags.items():
-        if key != LABEL_TAG and not key.startswith("STATISTICS_"):
-            stated[key] = value
+        if (
+            key == LABEL_TAG
+            or key in attrs.CFPacking.KEYS
+            or key.startswith("STATISTICS_")
+        ):
+            continue
+        stated[key] = value
+
     if band.description is not None and band.description != label:
         stated["long_name"] = band.description
     if band.unit is not None:
         stated["units"] = band.unit
+
     return stated
 
 
 # Snapshot
 
 
-def read_band_properties(
-    src: rasterio.DatasetReader, index: int, file_tags: Mapping[str, str]
-) -> BandProperties:
-    """Snapshot one band's tags, labels, packing and colour interpretation."""
-    return BandProperties(
-        index=index,
-        tags=src.tags(index),
-        description=src.descriptions[index - 1],
-        unit=src.units[index - 1],
-        packing=read_packing(src, index, file_tags),
-        interpretation=src.colorinterp[index - 1],
-    )
-
-
-def read_properties(address: str, **open_options: Any) -> RasterProperties:
-    """Snapshot a file's grid, tags, block layout and band properties.
+def read_raster_properties(src: DatasetReader) -> RasterProperties:
+    """Read the grid and metadata without loading pixels or retaining the file.
 
     Args:
-        address: Path or URL Rasterio opens.
-        **open_options: Rasterio open options, such as `opener`.
+        src: Open Rasterio reader.
 
     Returns:
         The properties, readable after the file has closed.
@@ -411,24 +407,44 @@ def read_properties(address: str, **open_options: Any) -> RasterProperties:
     Warns:
         UnreadMaskWarning: A band marks absent pixels in a mask band.
     """
-    with rasterio.open(address, **open_options) as src:
-        warn_unread_masks(src)
-        tags = src.tags()
-        bands = []
-        for index in src.indexes:
-            bands.append(read_band_properties(src, index, tags))
-        block_height, block_width = src.block_shapes[0]
-        return RasterProperties(
-            tags=tags,
-            bands=tuple(bands),
-            geobox=GeoBox.from_rio(src),
-            block_height=block_height,
-            block_width=block_width,
-            is_cog=src.tags(ns="IMAGE_STRUCTURE").get("LAYOUT") == "COG",
+    warn_unread_masks(src)
+    tags = src.tags()
+    limits = {key: tags[key] for key in VALIDITY_KEYS if key in tags}
+
+    # Rasterio reads each of these properties for all bands at once.
+    descriptions = src.descriptions
+    units = src.units
+    scales = src.scales
+    offsets = src.offsets
+    nodata = src.nodatavals
+    dtypes = src.dtypes
+    roles = src.colorinterp
+
+    bands = []
+    for position, index in enumerate(src.indexes):
+        packing = attrs.CFPacking.model_validate(
+            {
+                **limits,
+                "scale_factor": scales[position],
+                "add_offset": offsets[position],
+                "_FillValue": nodata[position],
+            }
+        )
+        bands.append(
+            BandProperties(
+                index=index,
+                tags=src.tags(index),
+                description=descriptions[position],
+                unit=units[position],
+                packing=packing.for_dtype(np.dtype(dtypes[position])),
+                interpretation=roles[position],
+            )
         )
 
+    return RasterProperties(tags=tags, bands=tuple(bands), geobox=GeoBox.from_rio(src))
 
-def warn_unread_masks(src: rasterio.DatasetReader) -> None:
+
+def warn_unread_masks(src: DatasetReader) -> None:
     """Report dataset masks that the stored-value reader does not apply."""
     indexes = []
     for index, flags in zip(src.indexes, src.mask_flag_enums, strict=True):
@@ -462,31 +478,6 @@ def encode_nodata(fields: dict[str, Any]) -> None:
         )
 
     fields["_FillValue"] = missing[0]
-
-
-def read_packing(
-    src: rasterio.DatasetReader, index: int, file_tags: Mapping[str, str]
-) -> attrs.CFPacking:
-    """Translate native band properties and CF limit tags into stored units."""
-    limits = {key: file_tags[key] for key in VALIDITY_KEYS if key in file_tags}
-    packing = attrs.CFPacking.model_validate(
-        {
-            **limits,
-            "scale_factor": src.scales[index - 1],
-            "add_offset": src.offsets[index - 1],
-            "_FillValue": src.nodatavals[index - 1],
-        }
-    )
-
-    return packing.for_dtype(np.dtype(src.dtypes[index - 1]))
-
-
-def restore_packing(ds: xr.Dataset, properties: RasterProperties) -> xr.Dataset:
-    """State each band's stored packing in its attrs; a file may scale bands apart."""
-    ds = ds.copy(deep=False)
-    for name, band in zip(ds.data_vars, properties.bands, strict=True):
-        ds[name] = attrs.stamp_attrs(ds[name], band.packing)
-    return ds
 
 
 # Units
@@ -644,35 +635,5 @@ def restore_observation(ds: xr.Dataset, observation: ObservationTime) -> xr.Data
         )
     for key in ("TIFFTAG_DATETIME", "time_coverage_start", "time_coverage_end"):
         ds.attrs.pop(key, None)
+
     return ds
-
-
-def write_transform(dst: DatasetWriter, raster: xr.DataArray) -> None:
-    """Keep the selected affine when rioxarray reduces it to axis scales.
-
-    A quarter turn with unequal pixel sizes can have two zero diagonal
-    entries. The off-diagonal entries carry the pixel sizes in that case.
-    """
-    transform = raster.odc.transform
-    if transform is not None and dst.transform != transform:
-        dst.transform = transform
-
-
-EXTRA_WRITERS: tuple[Callable[[DatasetWriter, xr.DataArray], None], ...] = (
-    write_transform,
-    write_units,
-    write_colorinterp,
-    write_colormaps,
-)
-
-
-def write_extras(local: Path, raster: xr.DataArray) -> None:
-    """Add the properties rioxarray does not write to a finished GeoTIFF.
-
-    Args:
-        local: The GeoTIFF rioxarray wrote, on the local filesystem.
-        raster: The stack `encode_dataset` built for it.
-    """
-    with rasterio.open(local, "r+") as dst:
-        for write in EXTRA_WRITERS:
-            write(dst, raster)

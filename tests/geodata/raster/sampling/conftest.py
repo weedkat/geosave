@@ -45,14 +45,21 @@ def build_scene(
     return scene.chunk()
 
 
-def build_tree(
+def build_pair(
     grid: GeoBox = GRID, times: pd.DatetimeIndex | None = DATES
-) -> xr.DataTree:
-    """Build an `image` node of two bands and a timeless `label` node on `grid`."""
+) -> dict[str, xr.Dataset]:
+    """Pair a two-band image with a timeless label on the same grid."""
     cover = np.arange(np.prod(grid.shape), dtype="uint8").reshape(tuple(grid.shape))
     coords = dict(xr_coords(grid, always_yx=True))
     label = xr.Dataset({"cover": (("y", "x"), cover)}, coords=coords).chunk()
-    return xr.DataTree.from_dict({"image": build_scene(grid, times), "label": label})
+    return {"image": build_scene(grid, times), "label": label}
+
+
+def build_tree(
+    grid: GeoBox = GRID, times: pd.DatetimeIndex | None = DATES
+) -> xr.DataTree:
+    """Put the image and label in separate nodes for temporal grouping."""
+    return xr.DataTree.from_dict(build_pair(grid, times))
 
 
 def format_times(raster) -> str | list[str]:

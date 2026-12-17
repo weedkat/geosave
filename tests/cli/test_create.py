@@ -1,5 +1,6 @@
 """Create a workspace, then train, release and map in it with the Train guide's configs."""
 
+import shutil
 import subprocess
 import sys
 import textwrap
@@ -10,22 +11,24 @@ import pandas as pd
 import pytest
 import xarray as xr
 import yaml
-from typer.testing import CliRunner
 from jsonargparse import ArgumentParser
 from odc.geo.geobox import GeoBox
+from typer.testing import CliRunner
 
 import geosave as gs
 from geosave.cli.create import create_workspace
 from geosave.cli.main import app
-from geosave.geodata.io import write_cog
-from geosave.ml import Pipeline, PipelineData
+from geosave.ml import AutoPipeline
+from geosave.ml.torch import SegmentationPipeline
 from geosave.ml.torch.tasks.segmentation.supervised import (
     SemSegDataModule,
     SemSegModule,
 )
 from tests.conftest import build_dataset
 
-TRAIN_GUIDE = Path(__file__).parents[2] / "docs/guides/train.md"
+ROOT = Path(__file__).parents[2]
+TRAIN_GUIDE = ROOT / "docs/guides/train.md"
+CONFIGS = ROOT / "examples/configs"
 
 
 def read_guide_block(title: str) -> str:
@@ -49,9 +52,7 @@ def write_guide_workspace(root: Path, config: str) -> None:
     create_workspace(root)
 
     (root / "data/table.csv").write_text(read_guide_block("data/table.csv"))
-    (root / f"configs/{config}.yaml").write_text(
-        read_guide_block(f"configs/{config}.yaml")
-    )
+    shutil.copy(CONFIGS / f"{config}.yaml", root / "configs")
 
 
 def test_create_writes_the_launcher_readme_and_run_folders(tmp_path):
@@ -98,7 +99,7 @@ def test_force_reports_all_conflicts_before_copying(tmp_path):
 
 
 def test_segmentation_reflectance_keeps_the_ingestors_dates():
-    config = yaml.safe_load(read_guide_block("configs/supervised.yaml"))
+    config = yaml.safe_load((CONFIGS / "supervised.yaml").read_text())
     parser = ArgumentParser()
     parser.add_argument("--data", type=SemSegDataModule)
     parsed = parser.parse_object({"data": config["data"]})
@@ -112,8 +113,8 @@ def test_segmentation_reflectance_keeps_the_ingestors_dates():
     for band in acquisitions.data_vars.values():
         band.attrs["scale_factor"] = 0.0001
 
-    observations = data.ingestor(PipelineData({"image": acquisitions}))
-    image = data.preprocessor(observations).rasters["image"]
+    observations = data.ingestor(rasters={"image": acquisitions})
+    image = data.preprocessor(observations.rasters)["image"]
 
     assert isinstance(image, xr.DataArray)
     assert image.dims == ("time", "band", "y", "x")
@@ -157,16 +158,17 @@ def test_a_segmentation_workspace_trains_releases_and_maps(tmp_path):
 
         # The table's paths are relative to the table.
         (tmp_path / "data" / image_path).parent.mkdir(parents=True, exist_ok=True)
-        write_cog(image, tmp_path / "data" / image_path)
-        write_cog(target, tmp_path / "data" / target_path)
+        image.gs.to_cog(tmp_path / "data" / image_path)
+        target.gs.to_cog(tmp_path / "data" / target_path)
 
     overrides = {
-        "model": {"init_args": {"model": FAST_MODEL}},
+        "model": {"init_args": {"model": {"init_args": FAST_MODEL}}},
         "data": {
             "init_args": {
-                "chipping": {"size": 32, "overlap": 0.25, "window": "hann"},
+                "chip_size": 32,
+                "chip_overlap": 0.25,
+                "merge_window": "hann",
                 "num_workers": 0,
-                "publisher": {"class_path": "geosave.ml.CogPublisher"},
             }
         },
         "trainer": {"max_steps": 2, "max_epochs": 1, "accelerator": "cpu"},
@@ -195,22 +197,21 @@ def test_a_segmentation_workspace_trains_releases_and_maps(tmp_path):
     module = SemSegModule.load_from_checkpoint(checkpoint, weights_only=False)
     data = SemSegDataModule.load_from_checkpoint(checkpoint, weights_only=False)
 
-    pipeline = data.create_pipeline(module.model)
+    pipeline = AutoPipeline.from_training(module, data)
     pipeline.save_pretrained(tmp_path / "release")
-    released = Pipeline.from_pretrained(tmp_path / "release", local_files_only=True)
+    released = AutoPipeline.from_pretrained(tmp_path / "release", local_files_only=True)
+    assert isinstance(released, SegmentationPipeline)
 
     # Ingested imagery is dated; a published Item needs the date.
     date = np.array(["2025-06-01"], dtype="datetime64[ns]")
     scene = gs.open_raster(tmp_path / "data/test/scene_d.tif").expand_dims(time=date)
-    mapped = released(PipelineData({"image": scene}))
-
-    assert released.publisher is not None
-    published = released.publisher(mapped, destination=tmp_path / "maps")
+    assert list(released.raster_sources) == ["image"]
+    output = released(rasters=scene)
+    catalog = output.publish(tmp_path / "maps")
 
     assert type(released.model) is type(module.model)
-    assert mapped.prediction is not None
-    assert mapped.prediction.class_id.gs.flags.class_map == {
+    assert output.class_ids.gs.flags.class_map == {
         0: "background",
         1: "target",
     }
-    assert len(published.metadata["catalog"]) == 1
+    assert len(catalog) == 1

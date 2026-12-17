@@ -1,9 +1,7 @@
-"""Runnable native explorer proof, independent of remote data services.
+"""Serve a local map with lazy RGB, class labels, fields and a COG catalog.
 
-    panel serve scripts/smoke_explorer.py
-
-In a notebook, import `create_explorer` and display its return value. Set
-GEOSAVE_PROOF_SIZE=8192 for the larger raster-work measurement fixture.
+Run `uv run panel serve scripts/smoke_explorer.py`. Set GEOSAVE_PROOF_SIZE
+to change the raster width and height in pixels (default 2048).
 """
 
 import os
@@ -13,21 +11,19 @@ from tempfile import TemporaryDirectory
 
 import dask.array as da
 import geopandas as gpd
+import numpy as np
 import panel as pn
 import xarray as xr
-import numpy as np
-from geosave.geodata import stac
 from odc.geo.geobox import GeoBox
 from odc.geo.xr import xr_coords
 from shapely.geometry import Point, box
 
-import geosave  # noqa: F401
-from geosave.geodata.viz.explore.explorer import Explorer
+import geosave as gs
 from geosave.geodata.viz.explore.layers.raster import RasterLayer
 
 
-def create_explorer() -> Explorer:
-    """Build a selectable COG catalog, vector and computed lazy RGB raster."""
+def create_explorer() -> gs.Explorer:
+    """Build an offline Explorer with a temporary COG for catalog selection."""
     directory = TemporaryDirectory(prefix="geosave-holoviz-")
     size = int(os.environ.get("GEOSAVE_PROOF_SIZE", "2048"))
     grid = GeoBox.from_bbox(
@@ -37,44 +33,35 @@ def create_explorer() -> Explorer:
     y, x = indices[0], indices[1]
     raster = xr.Dataset(
         {
-            "red": xr.DataArray(
-                (da.sin(x / 80) + 1).astype("float32"),
-                dims=("y", "x"),
-                coords=xr_coords(grid),
-            ),
-            "green": xr.DataArray(
-                (da.cos(y / 90) + 1).astype("float32"),
-                dims=("y", "x"),
-                coords=xr_coords(grid),
-            ),
-            "blue": xr.DataArray(
-                ((x + y) / size).astype("float32"),
-                dims=("y", "x"),
-                coords=xr_coords(grid),
-            ),
-        }
-    ).gs.write_rgb("red", "green", "blue")
-    # File creation is explicit fixture work, outside display measurements.
+            "red": (("y", "x"), da.sin(x / 80) + 1),
+            "green": (("y", "x"), da.cos(y / 90) + 1),
+            "blue": (("y", "x"), (x + y) / size),
+        },
+        coords=xr_coords(grid),
+    ).astype("float32")
+    raster = raster.gs.write_rgb("red", "green", "blue")
+
     raster = raster.assign_coords(time=np.datetime64("2024-01-01"))
     items = (
         raster.gs.to_array()
         .rename("image")
         .gs.publish_items(Path(directory.name), id_template="COG")
     )
-    catalog = stac.create_catalog(items)
+    catalog = gs.stac.create_catalog(items)
     catalog["quality"] = 90
     fields = gpd.GeoDataFrame(
         {"crop": ["rice", "palm"], "area": [2.0, 5.0]},
         geometry=[box(-990000, 5010000, -970000, 5030000), Point(-940000, 5060000)],
         crs=3857,
     )
-    viewer = Explorer(
+    viewer = gs.Explorer(
         catalogs={"Imagery": catalog},
         tables={"Fields": fields},
         layers=[RasterLayer(raster, name="Lazy xarray")],
         basemap="None",
         height=430,
     )
+
     cover = (((x // 128) + (y // 128)) % 3).astype("uint8")
     labels = xr.DataArray(cover, dims=("y", "x"), coords=xr_coords(grid), name="cover")
     labels = labels.gs.write_flags(
@@ -84,6 +71,7 @@ def create_explorer() -> Explorer:
     classified = RasterLayer(labels, name="Land cover", alpha=0.8)
     classified.visible = False
     viewer.add(classified)
+
     weakref.finalize(viewer, directory.cleanup)
     if pn.state.served:
         pn.state.on_session_destroyed(lambda context: directory.cleanup())

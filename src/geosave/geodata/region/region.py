@@ -88,11 +88,12 @@ class GeoRegion:
         longitude, latitude = self.lonlat
         return mgrs.MGRS().toMGRS(latitude, longitude, MGRSPrecision=0)
 
-    def explore(self, *, basemap: str | None = None) -> Explorer:
+    def explore(self, *, basemap: str | None = None, height: float = 1.0) -> Explorer:
         """Display the region geometry as a layer in GeoSave's Explorer.
 
         Args:
             basemap: Explorer basemap name. Defaults to the light basemap.
+            height: Fraction of notebook output height (0 to 1, default 1) or pixels.
 
         Returns:
             An interactive map centered on the region.
@@ -102,7 +103,9 @@ class GeoRegion:
         from geosave.geodata.viz.explore.layers.vector import VectorLayer
 
         frame = gpd.GeoDataFrame(geometry=[self.extent.geom], crs=self.crs.wkt)
-        return Explorer(layers=[VectorLayer(frame, name="Region")], basemap=basemap)
+        return Explorer(
+            layers=[VectorLayer(frame, name="Region")], basemap=basemap, height=height
+        )
 
     def locate(self) -> Place | None:
         """Reverse geocode the centroid through Nominatim.

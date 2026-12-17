@@ -15,7 +15,6 @@ import geosave.geodata.raster.attrs as attrs
 from geosave.geodata.conventions import BAND_DIMENSION, DEFAULT_ITEM_ID_TEMPLATE
 from geosave.geodata.raster.utils.tensor import (
     as_tensor,
-    as_tensors,
     find_numpy_dtype,
     resolve_torch_dtype,
 )
@@ -35,7 +34,6 @@ if TYPE_CHECKING:
     from odc.geo import SomeCRS, SomeResolution
     from upath import UPath
 
-    from geosave.geodata.raster.context.typing import ContextReader, ContextTensors
     from geosave.geodata.raster.io.geotiff import COGWriteOptions
     from geosave.geodata.raster.io.netcdf import NetCDFWriteOptions
     from geosave.geodata.raster.io.zarr import ZarrWriteOptions
@@ -522,114 +520,50 @@ class GeoDataArray(GeoRaster["DataArray"]):
             return attrs.clear_attrs(self._data, attrs.EOBand)
         return attrs.stamp_attrs(self._data, attrs.EOBand(**fields))
 
-    @overload
-    def to_numpy(
-        self, *, dtype: DTypeLike | None = None, context: None = None
-    ) -> np.ndarray: ...
-
-    @overload
-    def to_numpy(
-        self,
-        *,
-        dtype: DTypeLike | None = None,
-        context: Mapping[str, ContextReader[xr.DataArray]],
-    ) -> tuple[np.ndarray, dict[str, np.ndarray]]: ...
-
-    def to_numpy(
-        self,
-        *,
-        dtype: DTypeLike | None = None,
-        context: Mapping[str, ContextReader[xr.DataArray]] | None = None,
-    ) -> np.ndarray | tuple[np.ndarray, dict[str, np.ndarray]]:
-        """Read the pixels with the grid pair last, and the requested context.
-
-        Context is read before any pixel.
+    def to_numpy(self, *, dtype: DTypeLike | None = None) -> np.ndarray:
+        """Read the pixels with the grid pair last.
 
         Args:
             dtype: Cast applied to the pixels. None keeps their own dtype.
-            context: Model input names mapped to the readers of their arrays.
-                A reader is a function of this DataArray, such as
-                `CONTEXT_READERS[Centroid]`.
-                None reads no context.
 
         Returns:
-            Pixels shaped `(*axes, y, x)`, other axes in this array's order;
-            with `context`, the pixels and the context arrays keyed as `context`.
+            Pixels shaped `(*axes, y, x)` with leading axes in input order.
 
         Raises:
             RasterValidationError: The raster has no grid.
-            ValueError: A reader refuses the raster.
 
         Examples:
             >>> ds["ndvi"].gs.to_numpy().shape
             (2, 256, 256)
-            >>> context_inputs = {"epsg_code": read_epsg_code}
-            >>> pixels, context = ds["ndvi"].gs.to_numpy(context=context_inputs)
         """
-        from geosave.geodata.raster.context.readers import read_context
-
         self.validate()
-        context_arrays = None if context is None else read_context(self._data, context)
 
         # Models read the grid pair last, as torch's [..., H, W].
         spatial = cast("tuple[str, str]", self.spatial_dims)
         raster = self._data if dtype is None else self._data.astype(dtype)
-        pixels = raster.transpose(..., *spatial).values
+        return raster.transpose(..., *spatial).values
 
-        if context_arrays is None:
-            return pixels
-
-        return pixels, context_arrays
-
-    @overload
-    def to_tensor(
-        self, *, dtype: str | torch.dtype | None = None, context: None = None
-    ) -> torch.Tensor: ...
-
-    @overload
-    def to_tensor(
-        self,
-        *,
-        dtype: str | torch.dtype | None = None,
-        context: Mapping[str, ContextReader[xr.DataArray]],
-    ) -> tuple[torch.Tensor, ContextTensors]: ...
-
-    def to_tensor(
-        self,
-        *,
-        dtype: str | torch.dtype | None = None,
-        context: Mapping[str, ContextReader[xr.DataArray]] | None = None,
-    ) -> torch.Tensor | tuple[torch.Tensor, ContextTensors]:
-        """Read the pixels and the requested context as `to_numpy` does, as tensors.
+    def to_tensor(self, *, dtype: str | torch.dtype | None = None) -> torch.Tensor:
+        """Read the pixels as a tensor in the same axis order as `to_numpy`.
 
         Args:
             dtype: Torch dtype or its string name. None keeps the pixel dtype.
                 A dtype NumPy cannot hold, such as bfloat16, reads as float32.
-            context: Model input names mapped to readers, as for `to_numpy`.
 
         Returns:
-            Pixel tensor shaped `(*axes, y, x)`; with `context`, the pixel
-            tensor and the context tensors keyed as `context`.
+            A tensor shaped `(*axes, y, x)`.
 
         Raises:
             RasterValidationError: As for `to_numpy`.
-            KeyError: As for `to_numpy`.
-            ValueError: A dtype name is unknown, or as for `to_numpy`.
-            TypeError: The dtype is invalid or an array has no tensor equivalent.
+            ValueError: A dtype name is unknown.
+            TypeError: The dtype is invalid or has no tensor equivalent.
 
         Examples:
             >>> pixels = raster.gs.to_tensor(dtype="float32")
-            >>> context_inputs = {"centroid": read_centroid}
-            >>> pixels, context = raster.gs.to_tensor(context=context_inputs)
         """
         target = resolve_torch_dtype(dtype)
         numpy_dtype = find_numpy_dtype(target)
-        if context is None:
-            return as_tensor(self.to_numpy(dtype=numpy_dtype), target)
-
-        pixels, context_arrays = self.to_numpy(dtype=numpy_dtype, context=context)
-
-        return as_tensor(pixels, target), as_tensors(context_arrays)
+        return as_tensor(self.to_numpy(dtype=numpy_dtype), target)
 
     def mask_and_scale(self) -> DataArray:
         """Decode CF packing with xarray, keeping coordinates and lazy pixels.
@@ -831,10 +765,14 @@ class GeoDataArray(GeoRaster["DataArray"]):
         mask: xr.DataArray | np.ndarray | None = None,
         connectivity: Connectivity = 4,
     ) -> GeoDataFrame:
-        """Polygonize contiguous values of this flag plane.
+        """Trace connected regions of equal value on one two-dimensional grid.
 
-        This reads the flag values to build geometry. Missing codes and
-        values outside the stored limits are excluded without scaling IDs.
+        Use class IDs, region IDs or boolean masks. CF flags are optional.
+        Continuous measurements can produce one polygon per pixel. To
+        summarize them inside existing polygons, use `fields.gs.zonal_stats()`.
+
+        This reads the pixels and excludes missing values and values outside
+        the stored limits without scaling IDs.
 
         Args:
             value_name: Property column receiving each region's value.
@@ -1002,6 +940,7 @@ class GeoDataArray(GeoRaster["DataArray"]):
         self,
         *,
         basemap: str | None = None,
+        height: float = 1.0,
         cmap: str | None = None,
         alpha: float = 0.8,
     ) -> Explorer:
@@ -1012,6 +951,7 @@ class GeoDataArray(GeoRaster["DataArray"]):
         Args:
             basemap: Basemap under the layers, as `viz.explore.page.map.BASEMAPS` names it.
                 None uses the light basemap.
+            height: Fraction of notebook output height (0 to 1, default 1) or pixels.
             cmap: Colormap, unless the band lists classes.
             alpha: Opacity of this band over the basemap.
 
@@ -1026,16 +966,18 @@ class GeoDataArray(GeoRaster["DataArray"]):
         from geosave.geodata.viz.explore.layers.raster import RasterLayer
 
         layer = RasterLayer(self._data, cmap=cmap, alpha=alpha)
-        return Explorer(layers=[layer], basemap=basemap)
+        return Explorer(layers=[layer], basemap=basemap, height=height)
 
     def plot(
         self,
         *,
         cmap: str | Sequence[str] | None = None,
         clim: tuple[float, float] | None = None,
+        nodata_color: str = "black",
         cols: int = 4,
         title: str | None = None,
         xlabel: str | None = None,
+        show_location: bool = True,
     ) -> hv.Element | hv.Layout:
         """Draw this band through a colormap, or its classes in their colours.
 
@@ -1048,11 +990,16 @@ class GeoDataArray(GeoRaster["DataArray"]):
             cmap: Colormap. Refused for a band listing classes, whose palette
                 is `CFFlags.color_hints`.
             clim: Colour limits. Refused for a band listing classes.
+            nodata_color: Colour name or hex code for declared nodata pixels
+                and their legend entry in a class map. Defaults to black.
             cols: Columns a `time` axis lays panels into. Ignored otherwise.
             title: Panel title above the axes. None suppresses automatic
                 titles.
-            xlabel: Caption below the axes. None uses the band's
-                reverse-geocoded location; an empty string suppresses it.
+            xlabel: Caption below the timestamp. Any string replaces the
+                automatic location caption and skips the lookup.
+            show_location: Show the WGS84 centroid and, when available,
+                its place name from OpenStreetMap Nominatim. Set to False
+                to skip the lookup and hide the location.
 
         Returns:
             Image, or RGB with a legend for classes, over this band's grid; or
@@ -1075,7 +1022,9 @@ class GeoDataArray(GeoRaster["DataArray"]):
             name,
             cmap=cmap,
             clim=clim,
+            nodata_color=nodata_color,
             cols=cols,
             title=title,
             xlabel=xlabel,
+            show_location=show_location,
         )

@@ -2,6 +2,7 @@
 
 from types import SimpleNamespace
 
+import kornia.augmentation as K
 import pytest
 import torch
 
@@ -14,7 +15,7 @@ def test_augmentation_flips_both_sensors_and_preserves_class_ids():
         raster_columns=["s1", "s2"],
         class_map={0: "forest", 1: "cropland"},
         batch_size=2,
-        augmentations=[{"name": "RandomHorizontalFlip", "init_args": {"p": 1.0}}],
+        augmentations=[K.RandomHorizontalFlip(p=1.0)],
     )
     data.trainer = SimpleNamespace(training=True)  # type: ignore[assignment]
     image = torch.arange(24.0).reshape(2, 1, 3, 4)

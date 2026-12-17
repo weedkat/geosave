@@ -2,15 +2,20 @@
 
 With your own files, [build the table](#build-the-table) and
 [check a pair](#check-a-pair) before fitting a model. To follow one
-sample from a raster to tensors and back, [work with chips directly](#work-with-chips-directly)
+chip from a raster to tensors and back, [work with chips directly](#work-with-chips-directly)
 using the two small files from [Train](train.md#train-on-the-sample-pair).
 
-## Prepare a supervised segmentation project
+## Prepare raster pairs
 
-The [Train guide](train.md) uses `SemSegDataModule`. Each row of the CSV
-or Parquet table pairs **one temporal sample with one target**. A sample
-can include several sensors and several observations. Keep whole rasters
-on disk. The Dataset cuts each pair into spatial chips for its split.
+| Target | Example | Method |
+| --- | --- | --- |
+| Integer class IDs | Land cover | [Supervised segmentation](../reference/tasks.md#segmentationsupervised) |
+| Class IDs plus a separate table of images without targets | Land cover with extra imagery | [FixMatch](../reference/tasks.md#segmentationfixmatch) |
+| Named measurements | Height in metres | [Regression](../reference/tasks.md#regressionsupervised) |
+
+Each labelled row pairs one prepared image or series with a target.
+Keep whole rasters on disk. The following example uses the
+[supervised workspace](train.md#create-a-workspace).
 
 | Column | Meaning in this example |
 | --- | --- |
@@ -77,16 +82,15 @@ table.to_csv(folder / "table.csv", index=False)
 The layout above gives two training rows, one validation row and one test
 row. Check these counts against your files. An image without a matching
 target stays out of this table. You can use unlabelled training imagery
-in a separate [FixMatch table](train.md#train-with-fixmatch) or
-[pretrain an encoder](train.md#pretrain-an-encoder) entirely on unlabelled imagery.
+in a separate [FixMatch table](../reference/tasks.md#segmentationfixmatch).
 
 For Parquet, use `table.to_parquet(folder / "table.parquet", index=False)`
 and set `data.init_args.table` to `data/table.parquet`. With other column
 names, set `raster_columns`, `target_column` and `split_column` in the same section.
 Give each additional source raster its own column and include its name in
 `raster_columns`. For example, a Sentinel-2 cloud mask can read `SCL` from the
-image or from a second raster on its grid. The Dataset reserves the name
-`target` for the labels, so choose another name for each model pixel input.
+image or from a second raster on its grid. The Dataset keeps labels separate
+from named model inputs.
 
 ### Pair a time series with a target
 
@@ -94,17 +98,15 @@ Choose imagery for which the target is valid. A target can carry a scalar
 date, and the imagery can have different acquisition times. The row
 establishes the pairing. GeoSave does not match the files by timestamp.
 
-After preprocessing, the sampling settings must produce exactly one
-temporal sample per row in every split. For example, with
-`sampling: {freq: MS, size: 3}` and the default stride, January through
-March form one three-frame sample. Adding April produces a second sample
-covering February through April. To train on both, prepare a separate row
-with the corresponding imagery and target for each period.
+The Dataset preserves the time dimensions produced by preprocessing. For
+a three-frame model, put January through March in one row and February
+through April in another, each paired with the corresponding target.
+For a single-image model, prepare a single image with a scalar date.
+A length-one time dimension still adds an axis to the model input.
 
-Dataset construction raises an error if the row yields zero or multiple
-samples, even if `missing: skip` removed every candidate. A released
-pipeline can still [predict multiple samples](pipeline.md#data-shapes-and-ownership)
-in one run.
+The released pipeline uses the `temporal_*` settings to
+[predict multiple groups](../reference/ml.md#task-outputs) in one run.
+Prepare each training and evaluation row to match one such prediction window.
 
 ### Check a pair
 
@@ -141,7 +143,7 @@ observed code to a class ID or nodata.
 ## Work with chips directly
 
 This independent example is for [developing a method](develop.md) or
-examining the sampling operations. It uses the `ml` extra and two small
+examining temporal grouping and chipping. It uses the `ml` extra and two small
 downloads, a [training image](../assets/training-image.tif) and
 [target](../assets/training-labels.tif). The
 [teaching pair](https://github.com/weedkat/geosave/blob/main/docs/assets/README.md#training-pair)
@@ -151,26 +153,24 @@ two-class Sentinel-2 config above expects different band names and labels.
 ### Pair imagery and its target
 
 ```python
-import xarray as xr
-
 import geosave as gs
 
 image = gs.open_raster("training-image.tif")
 target = gs.open_raster("training-labels.tif")
 
-tree = xr.DataTree.from_dict({"image": image.gs.mask_and_scale(), "target": target})
+rasters = {"image": image.gs.mask_and_scale(), "target": target}
 ```
 
-A raster tree keeps imagery and target as separate leaves on one grid, so the
-imagery is decoded to reflectance while class IDs stay untouched.
+The image and target share a grid. Decode only the image to reflectance
+so the target keeps its class IDs.
 
 ### Cut chips
 
 ```python
-chips = gs.RasterChipper(tree, size=128, overlap=0.25)
+chips = gs.RasterChipper(rasters, size=128, overlap=0.25)
 chip = chips[0]
 
-pixels = chip.gs.to_tensor()
+pixels = {name: raster.gs.to_tensor() for name, raster in chip.items()}
 {name: tuple(tensor.shape) for name, tensor in pixels.items()}
 ```
 
@@ -178,8 +178,8 @@ pixels = chip.gs.to_tensor()
 {'image': (4, 128, 128), 'target': (1, 128, 128)}
 ```
 
-Each chip is a lazy window of the tree. `to_tensor` reads it as one
-`(band, y, x)` tensor per leaf. Here the chips overlap by 32 pixels
+Each chip contains a lazy window of each named raster. `to_tensor` reads
+one raster as a `(band, y, x)` tensor. Here the chips overlap by 32 pixels
 (`0.25 × 128`). The chipper advances 96 pixels at a time and
 reflects the edge where the last chip extends past the image.
 
@@ -200,15 +200,25 @@ once.
 from dask import compute
 
 batch = compute(*[chips[chip_index] for chip_index in range(4)])
-images = [chip.gs.to_tensor()["image"] for chip in batch]
+images = [chip["image"].gs.to_tensor() for chip in batch]
 ```
 
-`to_tensor(context={"centroid": read_centroid, "day_of_year": read_day_of_year})`
-also returns non-pixel inputs some encoders read from the chip itself. The
-readers live in `geosave.geodata.raster.context.spatial` and `.temporal`.
-If a model uses the grid's EPSG code, `read_epsg_code` returns it as a
-scalar integer. Annotate the model input with `EPSGCode[torch.Tensor]`
-to select this reader by type.
+Read model context separately from pixels. Use only the input rasters so
+the target's date cannot affect the model.
+
+```python
+readers = {"centroid": gs.context.read_centroid}
+context = gs.read_context(chip["image"], readers, output="tensor")
+assert context["centroid"].shape == (2,)
+```
+
+Use the named rasters in `prepared` as pixel inputs.
+By default, `gs.read_context` returns NumPy arrays. Pass `output="tensor"` for PyTorch.
+`gs.read_context(inputs, model.context)` reads
+the [context sources](../reference/ml.md#context-sources) from named input rasters.
+If a model uses the grid's EPSG code, `gs.context.read_epsg_code` returns it as a
+scalar integer. Include `epsg_code` in `in_keys` and declare
+`context = {"epsg_code": gs.context.read_epsg_code}` on the module.
 
 ### Merge predictions back
 
@@ -222,7 +232,7 @@ import numpy as np
 merger = gs.RasterMerger(chips, window="hann")
 
 for chip_index in range(len(chips)):
-    chip_image = chips[chip_index]["image"].gs.to_dataset()
+    chip_image = chips[chip_index]["image"]
     chip_ndvi = gs.features.ndvi(chip_image, nir="nir", red="red")
     source_index = merger.add(chip_index, chip_ndvi.values[None])
 
@@ -243,22 +253,27 @@ print(merged.shape)
 `merge` discards padding and blends overlaps on
 `chips.sources[source_index].geobox`. For segmentation, pass the model's
 per-class chip logits in place of the one NDVI band. Choose the winning
-class after merging, as the [predictor](pipeline.md#data-shapes-and-ownership) does.
+class after merging, as the [pipeline](../reference/ml.md#task-outputs) does.
 
-### Sample time series
+### Group observations by time
 
-`iter_samples` groups consecutive calendar buckets into temporal samples.
-Here each sample covers three months, with one observation per month. By
-default, a sample is skipped if any dated raster lacks an observation in
-any bucket. A single-bucket sample has a scalar `time` coordinate, so the
+`gs.iter_temporal` yields one **temporal group** for each complete window.
+A window spans `size` consecutive calendar buckets and advances by `stride`
+buckets. Each dated input keeps its own acquisition dates. Static inputs
+pass through unchanged. Pixel data stays lazy and the spatial extent stays
+the same, so a group can still cover a whole scene.
+
+Here each window covers three months, with one observation per month.
+By default, a window is skipped if any dated raster lacks an observation in
+any bucket. A single-bucket group has a scalar `time` coordinate, so the
 model reads it as one image. For a multi-frame model, set
-`sampling: {freq: MS, size: 3}` under `data.init_args`
+`temporal_freq: MS` and `temporal_size: 3` under `data.init_args`
 to request three monthly frames. A raster without a `time` dimension needs
-no `sampling` setting.
+no temporal settings.
 
-`gs.stack_samples` collects one result per sample into a Dataset on `time`.
+`gs.stack_temporal` stacks DataArrays or Datasets along `time` and preserves the input type.
 For example, take the last observation in each month and average NDVI over
-three consecutive months. Each date labels the start of a sample, and
+three consecutive months. Each date labels the start of a group, and
 `start_datetime` and `end_datetime` record the period the observations cover.
 
 ```python title="Needs a dated Sentinel-2 series with three consecutive months"
@@ -266,16 +281,16 @@ ndvi = gs.features.ndvi(series, nir="B08", red="B04")
 
 results = []
 timespans = []
-for sample in gs.iter_samples(ndvi, "MS", size=3):
-    results.append(sample.mean("time").to_dataset(name="ndvi"))
-    timespans.append(sample.gs.timespan)
+for group in gs.iter_temporal(ndvi, freq="MS", size=3):
+    results.append(group.mean("time"))
+    timespans.append(group.gs.timespan)
 
-averages = gs.stack_samples(results, timespans)
+averages = gs.stack_temporal(results, timespans)
 ```
 
 All results must share one grid and the same spatial dimension names.
-The [pipeline predictor](pipeline.md#data-shapes-and-ownership) does this
-automatically after merging each sample's chips.
+The [pipeline](../reference/ml.md#task-outputs) does this
+automatically after merging each group's chips.
 
 ### Feed a DataLoader
 
@@ -287,10 +302,9 @@ from torch.utils.data import DataLoader
 loader = DataLoader(chips, batch_size=4, collate_fn=list)
 chip_batch = next(iter(loader))
 assert len(chip_batch) == 4
-assert chip_batch[0].gs.geobox == chips[0].gs.geobox
+assert chip_batch[0]["image"].gs.geobox == chips[0]["image"].gs.geobox
 ```
 
-`collate_fn=list` keeps each lazy chip on its own grid. GeoSave's built-in
-training and prediction datasets return tensors and chip indexes, so they
-use PyTorch's default batching. For crops during training,
-`gs.random_crop(tree, 64)` picks one window.
+`collate_fn=list` keeps each lazy chip on its own grid. The supervised training loader batches pixels, context and a target.
+Evaluation batches pixels, context and a chip index. For crops during training,
+`gs.random_crop(rasters, 64)` picks one window.

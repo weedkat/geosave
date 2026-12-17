@@ -30,14 +30,14 @@ scene.gs.variable_names, scene.gs.crs_name
 
 ### Save selected bands
 
-Keep the two bands needed for NDVI. The double brackets select a Dataset,
-which is what `write_cog` takes. For one band, use `scene[["red"]]`.
+Keep the two bands needed for NDVI. The double brackets select a Dataset.
+For one band, use `scene["red"].gs.to_cog("output/red.tif")`.
 These examples replace their own files in `output/` on rerun.
 
 ```python
 image = scene[["red", "nir"]]
 
-cog = gs.io.write_cog(image, "output/scene.tif", overwrite=True)
+cog = image.gs.to_cog("output/scene.tif", overwrite=True)
 with gs.open_raster(cog) as saved:
     assert saved.gs.geobox == scene.gs.geobox
     assert saved.gs.variable_names == ("red", "nir")
@@ -53,12 +53,14 @@ need from it inside the block.
 
 | Use | Format | Write |
 | --- | --- | --- |
-| One observation for GIS tools or remote window reads | Cloud Optimized GeoTIFF | `gs.io.write_cog(image, "scene.tif")` |
+| One observation for GIS tools or remote window reads | Cloud Optimized GeoTIFF | `image.gs.to_cog("scene.tif")` |
 | Time series or chunked arrays | Zarr | `image.gs.to_zarr("scene.zarr")` |
 | One self-contained scientific file | NetCDF | `image.gs.to_netcdf("scene.nc")` |
 
 To keep several dates, write the full Dataset as Zarr or NetCDF.
 For a single GeoTIFF, select one date with `series.isel(time=0)`.
+Each band must span both spatial dimensions. Select any extra dimensions,
+such as depth, before writing.
 Use [STAC publication](catalogs.md#publish-a-time-series) to write a
 searchable collection of GeoTIFFs.
 
@@ -90,9 +92,14 @@ several missing codes, decode it first and choose one unused storage code
 with `.gs.write_nodata(...)`. Use NetCDF for a signed integer band that relies
 on `_Unsigned` to change how its bits are read.
 
-For Zarr and NetCDF, an entry in `encoding=` replaces that band's storage
-settings. If you specify only `chunks` for a decoded Zarr band, it stays
-floating point. To repack it, include the dtype, scale, offset and fill code.
+For Zarr and NetCDF, `encoding=` maps stored variable names to replacement
+settings. For example, `encoding={"red": {"zlib": True}}` enables NetCDF
+compression for `red` in every group that contains it. Use `time_bounds` for
+the NetCDF variable that stores the start and end of each observation.
+An unknown name raises `KeyError` before the writer opens the destination.
+
+If you specify only `chunks` for a decoded Zarr band, it stays floating
+point. To repack it, include the dtype, scale, offset and fill code.
 
 GeoSave uses the stored nodata code for the Zarr array's `fill_value` so
 GDAL and CF readers agree on missing pixels. For example, repacking a band
@@ -137,6 +144,10 @@ saved_fields["name"].tolist()
 ```
 
 Use `.gs.to_geojson` or `.gs.to_geopackage` for the other formats.
+GeoSave writes a single layer per GeoPackage. **Passing `overwrite=True`
+replaces the entire file, including other layers.** To read one layer
+from a multi-layer file, use `gs.open_vector("survey.gpkg", layer="fields")`.
+
 For a [STAC catalog](catalogs.md#save-the-catalog), use
 `catalog.stac.to_geoparquet(...)` to retain the STAC metadata.
 Next, [measure NDVI in each polygon](explore.md#statistics-over-features).
@@ -155,6 +166,6 @@ scene.gs.to_zarr("gs://bucket/scene.zarr", storage_options={"token": "cloud"})
 ```
 
 For a Hugging Face dataset, install `huggingface-hub` and use a path such
-as `hf://datasets/org/imagery/scene.tif`. `gs.configure_gdal` sets options
+as `hf://datasets/org/imagery/scene.tif`. `gs.io.configure_gdal` sets options
 for remote GeoTIFF reads, such as request retries. See the
 [reader and writer options](../reference/io.md).

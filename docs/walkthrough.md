@@ -67,7 +67,7 @@ The paths below are relative to [`src/geosave/`](https://github.com/weedkat/geos
    red and near-infrared, decodes their packing and computes a ratio
    lazily. Inspect `geodata/raster/transform/packing.py` if missing pixels
    or units look wrong.
-3. **Write and verify** — `gs.io.write_cog` takes a Dataset and computes
+3. **Write and verify** — `ndvi.gs.to_cog()` computes
    the write by default. Reopen it and compare grid, coordinates and
    values as in [First map](get-started/quickstart.md#save-and-reopen).
 
@@ -87,15 +87,15 @@ model argument and supplied raster in this example. Trace it in this order.
 | Where to read under `src/geosave/` | What crosses the boundary |
 | --- | --- |
 | `ml/torch/tasks/segmentation/supervised/dataset.py` | The training row supplies image paths and a separate target. Check grid alignment, band order and class IDs. |
-| `ml/torch/tasks/segmentation/supervised/datamodule.py` | `create_pipeline(module.model)` pairs the trained model with the data preparation and predictor used for release. |
-| `ml/pipeline/pipeline.py` and `ml/pipeline/typing.py` | `Pipeline.__call__` takes `PipelineData`. A supplied Dataset satisfies its named input. A missing input needs a configured product and region. |
+| `ml/torch/tasks/segmentation/supervised/datamodule.py` | The DataModule builds the preprocessor and stores the release settings. |
+| `ml/pipeline/base.py` and `ml/pipeline/typing.py` | `AutoPipeline.from_training(module, data)` pairs those stages with the trained model. Dispatch validates named inputs with the pipeline’s Pydantic schema. |
 | `ml/pipeline/ingestion/` and `ml/pipeline/preprocessing/` | In this example `MaskAndScale` decodes stored values during preprocessing. `Stack` assembles the four channels. Check the named rasters after each stage. |
-| `ml/pipeline/prediction/torch/` | The predictor batches chips, merges logits by sample and produces `result.prediction["class_id"]`. A configured publisher is a separate call. |
+| `ml/torch/pipelines/` | `prepare()` acquires a region or uses supplied rasters and runs preprocessing. For segmentation, `predict()` batches chips and merges logits per temporal group. Read `output.class_ids` for the winning classes. Call `output.publish("maps")` for a dated map catalog. |
 
 The [parity test](https://github.com/weedkat/geosave/blob/main/tests/ml/torch/tasks/segmentation/supervised/test_parity.py)
 compares pixels and context for each chip before and after release.
 The [workspace test](https://github.com/weedkat/geosave/blob/main/tests/cli/test_create.py)
-uses the Train guide’s YAML with a small CPU model.
+uses the [supervised configuration](examples/supervised.yaml) with a small CPU model.
 
 ```bash
 uv run pytest tests/ml/torch/tasks/segmentation/supervised/test_parity.py

@@ -8,11 +8,6 @@ from dask.callbacks import Callback
 
 from geosave.geodata.raster import attrs
 from geosave.geodata.io.openers import open_raster
-from geosave.geodata.raster.context.spatial import (
-    read_centroid,
-    read_epsg_code,
-    read_transform,
-)
 from tests.conftest import build_dataset
 from tests.geodata.conftest import build_raster, geobox
 from tests.geodata.raster.conftest import optical
@@ -270,15 +265,7 @@ def test_stacking_requires_explicit_dtype_for_mixed_channels() -> None:
 
 
 def test_to_tensor_keeps_the_pixel_dtype_and_the_to_numpy_layout(torch) -> None:
-    tensor, context = optical().gs.to_tensor(
-        context={
-            "transform": read_transform,
-            "epsg_code": read_epsg_code,
-            "centroid": read_centroid,
-        }
-    )
-
-    assert list(context) == ["transform", "epsg_code", "centroid"]
+    tensor = optical().gs.to_tensor()
 
     assert tensor.dtype is torch.uint16
     assert tuple(tensor.shape) == (2, 2, 8, 8)

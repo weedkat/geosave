@@ -63,7 +63,7 @@ class Layer(param.Parameterized):
         raise NotImplementedError
 
     def get_info(self) -> dict[str, Any]:
-        """Return this layer's source metadata for the Info tab."""
+        """Return this layer's source metadata for the inspector."""
         raise NotImplementedError
 
     def copy(self) -> Self:

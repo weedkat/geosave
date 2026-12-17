@@ -1,7 +1,6 @@
 """Supervised classification of whole spatial samples."""
 
 from collections.abc import Callable
-from dataclasses import dataclass, field
 from typing import Any
 
 import torch
@@ -11,49 +10,8 @@ from lightning.pytorch.utilities.types import OptimizerLRScheduler
 from torch import nn
 
 from geosave.ml.torch.metrics.classification import ClassificationMetrics
-from geosave.ml.torch.model.chain.chain import ModelChain
+from geosave.ml.torch.models.composition.model import Model
 from geosave.ml.torch.optim.param_groups import group_parameters
-
-
-@dataclass
-class EncoderConfig:
-    """Build a classifier from an encoder and the pooled classification head.
-
-    Args:
-        encoder: Registered encoder name.
-        pretrained: Load the encoder's upstream weights.
-        in_channels: Number of image input bands.
-        input_size: Image side in pixels for encoders that require it.
-        encoder_weights: Encoder weight identifier.
-        encoder_args: Additional encoder arguments.
-        dropout: Dropout probability before the head's linear projection.
-    """
-
-    encoder: str
-    pretrained: bool = False
-    in_channels: int | None = None
-    input_size: int | None = None
-    encoder_weights: str | None = None
-    encoder_args: dict[str, Any] = field(default_factory=dict)
-    dropout: float = 0.0
-
-    def build(self, num_classes: int) -> ModelChain:
-        """Return a chain with one logit per class for each image."""
-        encoder_args = dict(self.encoder_args)
-        if self.encoder_weights is not None:
-            encoder_args["weights"] = self.encoder_weights
-        if self.pretrained:
-            encoder_args["pretrained"] = True
-        if self.in_channels is not None:
-            encoder_args["in_channels"] = self.in_channels
-
-        config = {
-            "encoder": {"name": self.encoder, "init_args": encoder_args},
-            "head": {"name": "classification", "init_args": {"dropout": self.dropout}},
-        }
-        return ModelChain.from_config(
-            config, num_classes=num_classes, input_size=self.input_size
-        )
 
 
 class ClassificationModule(LightningModule):
@@ -63,7 +21,7 @@ class ClassificationModule(LightningModule):
     int64 tensor shaped `(batch,)` with one class ID per sample.
 
     Args:
-        model: Encoder settings or a model chain built in Python.
+        model: Built classification model.
         num_classes: Number of classes in the DataModule's class map.
         criterion: Loss class applied to the logits and class IDs.
         optimizer: Optimizer class and arguments.
@@ -73,14 +31,15 @@ class ClassificationModule(LightningModule):
             and macro accuracy, macro F1 and Cohen's kappa.
 
     Examples:
-        >>> config = EncoderConfig("small_cnn", in_channels=4, input_size=64)
-        >>> module = ClassificationModule(config, num_classes=2)
+        >>> import geosave as gs
+        >>> model = gs.create_torch_model("classification", in_channels=4, input_size=64)
+        >>> module = ClassificationModule(model, num_classes=2)
         >>> trainer.fit(module, datamodule=data)
     """
 
     def __init__(
         self,
-        model: EncoderConfig | ModelChain,
+        model: Model,
         num_classes: int,
         *,
         criterion: Callable[..., nn.Module] = nn.CrossEntropyLoss,
@@ -90,10 +49,9 @@ class ClassificationModule(LightningModule):
         metrics: list[str] | None = None,
     ) -> None:
         super().__init__()
-        self.save_hyperparameters()
-
-        if isinstance(model, EncoderConfig):
-            model = model.build(num_classes)
+        self.save_hyperparameters(ignore="model")
+        if "_instantiator" in self.hparams:
+            self.save_hyperparameters("model")
 
         self.model = model
         self.num_classes = num_classes
@@ -113,8 +71,8 @@ class ClassificationModule(LightningModule):
         if not isinstance(logits, torch.Tensor) or not logits.is_floating_point():
             raise TypeError("classification requires one floating tensor of logits")
 
-        pixels = inputs[self.model.pixel_inputs[0]]
-        expected = (pixels.shape[0], self.num_classes)
+        batch_size = next(iter(inputs.values())).shape[0]
+        expected = (batch_size, self.num_classes)
         if logits.shape != expected:
             raise ValueError(
                 f"expected logits shaped {expected}, got {tuple(logits.shape)}"
@@ -128,7 +86,14 @@ class ClassificationModule(LightningModule):
         loss = self.criterion(logits, target)
 
         self.train_metrics.update(logits, target)
-        self.log("train_loss", loss, prog_bar=True)
+        self.log(
+            "train_loss",
+            loss,
+            on_step=True,
+            on_epoch=True,
+            prog_bar=True,
+            batch_size=target.size(0),
+        )
         return loss
 
     def on_train_epoch_end(self):

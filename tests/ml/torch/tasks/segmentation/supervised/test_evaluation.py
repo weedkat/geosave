@@ -5,29 +5,37 @@ import pytest
 import torch
 from lightning import Trainer
 from odc.geo.geobox import GeoBox
-from torch import nn
+from tensordict import TensorDictBase
+from tensordict.nn import dispatch
 from torch.utils.data import DataLoader
 
 import geosave as gs
-from geosave.ml.torch import ModelChain
+from geosave.ml import AutoPipeline, Stack
+from geosave.ml.torch import Model, Module
 from geosave.ml.torch.tasks.segmentation.supervised import (
     SemSegDataModule,
     SemSegModule,
 )
-from geosave.ml.torch.typing import Image
 from tests.conftest import build_dataset
 
 
-class ChipClassifier(nn.Module):
+class ChipClassifier(Module):
     """Return (2, 0) over the left chip and (0, 4) over the right chip."""
 
-    inputs = ("image",)
-    outputs = ("logits",)
+    in_keys = [
+        "image",
+    ]
+    out_keys = [
+        "logits",
+    ]
 
-    def forward(self, image: Image) -> torch.Tensor:
+    @dispatch(auto_batch_size=False)
+    def forward(self, tensordict: TensorDictBase) -> TensorDictBase:
+        image = tensordict[self.in_keys[0]]
         left_column = image[:, 0, 0, 0]
         logits = torch.stack((2 - 2 * left_column, 4 * left_column), dim=1)
-        return logits[:, :, None, None].expand(-1, -1, 2, 2)
+        tensordict[self.out_keys[0]] = logits[:, :, None, None].expand(-1, -1, 2, 2)
+        return tensordict
 
 
 def build_evaluation(tmp_path, *, unlabelled=False):
@@ -40,7 +48,9 @@ def build_evaluation(tmp_path, *, unlabelled=False):
 
     for name, pixels in [("image", values), ("target", target), ("ignored", ignored)]:
         raster = build_dataset({"band1": (("y", "x"), pixels)}, grid)
-        gs.io.write_cog(raster, tmp_path / f"{name}.tif")
+        if name != "image":
+            raster = raster.gs.write_nodata(255)
+        raster.gs.to_cog(tmp_path / f"{name}.tif")
 
     table = tmp_path / "tiles.csv"
     table.write_text(
@@ -52,16 +62,20 @@ def build_evaluation(tmp_path, *, unlabelled=False):
     data = SemSegDataModule(
         str(table),
         raster_columns=["image"],
-        nodata=255,
+        preprocessing=[Stack(inputs=["image"], output="image", dtype="float32")],
+        nodata=-100,
+        remap={0: 0, 1: 1},
         class_map={0: "low", 1: "high"},
-        thresholds={1: 0.8},
-        chipping=gs.Chipping(2, overlap=1),
+        chip_size=2,
+        chip_overlap=1,
         batch_size=1,
     )
-    chain = ModelChain.from_config(
-        {"classifier": {"class_path": f"{__name__}.ChipClassifier"}}
+    model = Model.from_config(
+        {
+            "modules": {"classifier": {"class_path": f"{__name__}.ChipClassifier"}},
+        }
     )
-    module = SemSegModule(chain, num_classes=2, nodata=255)
+    module = SemSegModule(model, num_classes=2, nodata=-100)
     return data, module
 
 
@@ -77,15 +91,19 @@ def test_validation_and_test_merge_logits_and_count_each_labelled_pixel_once(tmp
     (val,) = trainer.validate(module, datamodule=data, verbose=False)
     (test,) = trainer.test(module, datamodule=data, verbose=False)
 
-    # In the middle column class 1 wins by one logit. The release's
-    # confidence threshold would withhold this column from the map.
+    # In the middle column class 1 wins by one logit.
     for split, scores in [("val", val), ("test", test)]:
         assert scores[f"{split}_accuracy_micro"] == pytest.approx(4 / 5)
         assert scores[f"{split}_iou_0"] == pytest.approx(2 / 3)
         assert scores[f"{split}_iou_1"] == pytest.approx(2 / 3)
 
     expected = torch.tensor([[[[2.0, 1.0, 0.0]] * 2, [[0.0, 2.0, 4.0]] * 2]])
-    target = torch.tensor([[[0, 1, 1], [0, 0, 255]]])
+    output = AutoPipeline.from_training(module, data)(
+        rasters={"image": gs.open_raster(tmp_path / "image.tif")},
+        device="cpu",
+    )
+    np.testing.assert_array_equal(output.logits, expected[0])
+    target = torch.tensor([[[0, 1, 1], [0, 0, -100]]])
     assert val["val_loss"] == pytest.approx(module.criterion(expected, target).item())
 
 

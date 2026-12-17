@@ -1,13 +1,12 @@
 """Supervised segmentation: the training module and the data that feeds it."""
 
 from .datamodule import SemSegDataModule
-from .dataset import SemSegDataset, open_target
-from .module import EncoderDecoderConfig, SemSegModule
+from .dataset import RandomSemSegDataset, SemSegDataset
+from .module import SemSegModule
 
 __all__ = [
-    "EncoderDecoderConfig",
     "SemSegDataModule",
+    "RandomSemSegDataset",
     "SemSegDataset",
     "SemSegModule",
-    "open_target",
 ]

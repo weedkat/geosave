@@ -1,9 +1,8 @@
-"""The explorer's map: its layers over a basemap, the viewport and map clicks."""
+"""The explorer's map: its layers over a basemap, the viewport and region drawing."""
 
 from __future__ import annotations
 
 import re
-from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 
 import geoviews as gv
@@ -12,9 +11,9 @@ import holoviews as hv
 import panel as pn
 import shapely
 from bokeh.events import MouseMove
-from bokeh.models import CustomJS, HoverTool, Image, Label, PolyDrawTool
+from bokeh.models import CustomJS, HoverTool, Image, Label
 from holoviews.core.spaces import Callable
-from holoviews.streams import Counter, PlotSize, PolyDraw, RangeXY, SingleTap
+from holoviews.streams import Counter, PlotSize, PolyDraw, RangeXY
 from odc.geo.geom import BoundingBox
 from panel.viewable import Viewer
 
@@ -30,53 +29,15 @@ from ..subscriptions import unwatch_all
 if TYPE_CHECKING:
     from ..explorer import Explorer
 
+# Beyond these levels Esri can serve a "Map data not yet available" image.
+# Bokeh magnifies the last available tiles while the raster keeps zooming.
 BASEMAPS = {
-    "Light": gv.tile_sources.EsriWorldLightGrayBase,
-    "Dark": gv.tile_sources.EsriWorldDarkGrayBase,
-    "Imagery": gv.tile_sources.EsriImagery,
-    "OpenStreetMap": gv.tile_sources.OSM,
+    "Light": (gv.tile_sources.EsriWorldLightGrayBase, 16),
+    "Dark": (gv.tile_sources.EsriWorldDarkGrayBase, 16),
+    "Imagery": (gv.tile_sources.EsriImagery, 19),
+    "OpenStreetMap": (gv.tile_sources.OSM, 19),
     "None": None,
 }
-
-# Keep Panel's two clipped maps at the full size allocated by the Page.
-SWIPE_STYLE = """
-.swipe-container {height: 100%; width: 100%; grid-template-rows: minmax(0, 1fr);}
-.swipe-container .outer {min-width: 0; min-height: 0;}
-:host(.single) .outer:first-child {clip-path: none !important;}
-:host(.single) .outer:nth-child(2) {visibility: hidden;}
-:host(.single) .slider {display: none;}
-.swipe-container .slider {
-  position: relative; cursor: ew-resize; box-shadow: 0 0 4px #0008;
-}
-.slider::after {
-  content: "◀ ▶"; position: absolute; top: 50%; left: 50%;
-  transform: translate(-50%, -50%); width: 38px; line-height: 38px;
-  border-radius: 50%; background: white; color: #344054;
-  text-align: center; font-size: 12px; box-shadow: 0 1px 5px #0006;
-}
-"""
-
-# PolyDraw tracks a gesture on one canvas even when the data source is
-# shared. While drawing, send both halves' pointers to the original canvas.
-DRAW_ACROSS_SWIPE = """
-let pointers
-export default ({left, right}, tool) => {
-    pointers?.abort()
-    if (!tool.active) return
-
-    const views = right.document.views_manager
-    const source = views.find_one(right).canvas_view.events_el
-    const target = views.find_one(left).canvas_view.events_el
-    pointers = new AbortController()
-
-    for (const type of ["pointerdown", "pointermove", "pointerup", "pointercancel"]) {
-        source.addEventListener(type, event => {
-            event.stopImmediatePropagation()
-            target.dispatchEvent(new PointerEvent(type, event))
-        }, {capture: true, signal: pointers.signal})
-    }
-}
-"""
 
 # Colour of the region drawn on the map.
 REGION_COLOR = "#e8590c"
@@ -166,8 +127,8 @@ def create_map(explorer: Explorer, bounds: BoundingBox) -> Map:
     """Build the interactive map without changing the caller's plotting backend."""
     backend = hv.Store.current_backend
 
-    # Registering GeoViews alone does not load the notebook resources.
-    if not hv.extension._loaded:
+    # The page already loads the notebook resources through pn.extension.
+    if not hv.extension._loaded and not pn.extension._loaded:
         hv.extension("bokeh")
 
     try:
@@ -181,9 +142,8 @@ def create_map(explorer: Explorer, bounds: BoundingBox) -> Map:
 class Map(Viewer):
     """Draw the explorer's layers over its basemap, and keep the viewport they read.
 
-    The view redraws when the viewport, the explorer's layers, their settings,
-    the basemap or the comparison change. The polygon tool draws the regions
-    `drawing` holds; `tap` holds the last clicked point.
+    The view follows the viewport, layer settings and basemap.
+    The polygon tool records drawn regions in `drawing`.
     """
 
     def __init__(self, explorer: Explorer, bounds: BoundingBox) -> None:
@@ -191,7 +151,6 @@ class Map(Viewer):
         super().__init__()
         self._explorer = explorer
         self._layer_watchers = {}
-        self._figure = None
 
         # Distinct events also invalidate HoloViews nested plot caches.
         self._refresh = Counter()
@@ -202,7 +161,7 @@ class Map(Viewer):
             line_color=REGION_COLOR,
             fill_alpha=0.1,
             line_width=2,
-            backend_opts={"glyph_renderer.level": "annotation"},
+            backend_opts={"glyph_renderer.level": "overlay"},
             apply_ranges=False,
             backend="bokeh",
         )
@@ -232,47 +191,26 @@ class Map(Viewer):
 
         self.size = PlotSize(source=self._anchor)
         self.size.add_subscriber(self._resize)
-        self.tap = SingleTap(source=self._anchor)
 
         self.pane = pn.ui.HoloViews(
-            self._overlay(0), backend="bokeh", sizing_mode="stretch_both", margin=0
-        )
-        self._right = pn.ui.HoloViews(
-            backend="bokeh", sizing_mode="stretch_both", margin=0
-        )
-
-        comparison = explorer.comparison
-        self.swipe = pn.ui.Swipe(
-            self.pane,
-            self._right,
-            value=comparison.position,
-            slider_width=4,
-            slider_color="white",
-            sizing_mode="stretch_both",
-            margin=0,
-            stylesheets=[SWIPE_STYLE],
+            self._overlay(), backend="bokeh", sizing_mode="stretch_both", margin=0
         )
         self._subscriptions = [
             explorer.param.watch(self._follow_layers, "layers"),
             explorer.param.watch(self.redraw, "basemap"),
-            comparison.param.watch(self._compare, "pair"),
-            self.swipe.link(comparison, value="position", bidirectional=True),
         ]
-        self._compare()
         self._follow_layers()
 
-    def _overlay(self, side: int):
-        """Share the map's viewport, gestures and refresh stream across both sides."""
-        # The callback reads current settings. Passing layer objects as stream
-        # arguments would retain the last comparison in the plot after close.
+    def _overlay(self):
+        """Keep one map and drawing tool while the visible layers change."""
         layers = hv.DynamicMap(
-            Callable(partial(self._draw, side=side), memoize=False),
-            streams=[self.size, self._refresh],
+            Callable(self._draw, memoize=False),
+            streams=[self._refresh],
         )
 
         # HoloViews links drawing tools by overlay position. Keep the source
         # outside the changing raster stack so a new image cannot inherit it.
-        overlay = self._regions * layers if side == 0 else layers
+        overlay = self._regions * layers
         return overlay.opts(
             hv.opts.Overlay(
                 projection=gv.tile_sources.OSM.crs,
@@ -287,22 +225,11 @@ class Map(Viewer):
                 hooks=[
                     scope_hover,
                     self._apply_framing,
-                    self._set_up_figure if side == 0 else self._link_figures,
+                    self._configure_figure,
                 ],
                 backend="bokeh",
             )
         )
-
-    def _compare(self, *_) -> None:
-        """Create the second plot once so re-entering keeps the drawn regions."""
-        if self._explorer.comparison.pair is None:
-            self.swipe.css_classes = ["single"]
-        else:
-            self.swipe.css_classes = []
-            if self._right.object is None:
-                self._right.object = self._overlay(1)
-
-        self.redraw()
 
     def _follow_layers(self, *_):
         for layer in list(self._layer_watchers):
@@ -319,11 +246,17 @@ class Map(Viewer):
 
     def redraw(self, *_) -> None:
         """Request a map update without replacing its streams or pane."""
+        # Table clicks can run in a Bokeh worker while PlotSize runs on the
+        # server loop. Keep every HoloViews frame on the same locked loop so
+        # overlapping updates cannot leave the browser's render hold enabled.
+        pn.state.execute(self._redraw, schedule=True)
+
+    def _redraw(self) -> None:
         if not self._explorer.is_closed:
             self._refresh.event()
 
     def __panel__(self):
-        return self.swipe
+        return self.pane
 
     @property
     def drawn_polygons(self) -> list[shapely.Geometry]:
@@ -348,12 +281,7 @@ class Map(Viewer):
         left, right = self.ranges.x_range
         bottom, top = self.ranges.y_range
 
-        comparison = self._explorer.comparison
-        split = None
-        if comparison.pair:
-            split = left + (right - left) * comparison.position / 100
-
-        plot = self._draw(split=split)
+        plot = self._draw()
 
         # The invisible anchor carries the live viewport streams. Detach every
         # element so rendering the snapshot cannot subscribe to this map.
@@ -361,7 +289,7 @@ class Map(Viewer):
             "hv.Overlay",
             plot.map(lambda element: element.clone(link=False), hv.Element),
         )
-        height = self._explorer.height
+        height = self._explorer.pixel_height
         # A standalone map has no Python resize callback to adjust its ranges.
         # Fix the frame's aspect to the captured extent instead.
         snapshot.opts(
@@ -411,31 +339,14 @@ class Map(Viewer):
         ):
             self.redraw()
 
-    def _draw(
-        self, *, side: int = 0, split: float | None = None, **_: Any
-    ) -> hv.Overlay:
+    def _draw(self, **_: Any) -> hv.Overlay:
         # Keep the navigation streams on the first element of the dynamic map.
         explorer = self._explorer
         plot: Any = hv.Overlay([self._anchor])
         view = self._view()
 
-        pair = explorer.comparison.pair
-        if split is not None and pair:
-            # Only snapshots cut pixels. The live divider clips two complete
-            # maps in the browser without touching the raster data.
-            left = pair[0].draw(view).values()[0]
-            right = pair[1].draw(view).values()[0]
-            if left.bounds.lbrt()[0] < split:
-                plot = plot * left[:split, :]
-            if right.bounds.lbrt()[2] > split:
-                plot = plot * right[split:, :]
-        elif pair:
-            plot = plot * pair[side].draw(view)
-        elif side == 1:
-            return plot
-        else:
-            for raster in explorer.visible_rasters():
-                plot = plot * raster.draw(view)
+        for raster in explorer.visible_rasters():
+            plot = plot * raster.draw(view)
 
         # Every vector the map can show is drawn from the first render, its
         # unselected rows empty and a hidden layer invisible, so the glyphs stay
@@ -445,39 +356,18 @@ class Map(Viewer):
             if isinstance(layer, VectorLayer):
                 vectors.append(layer)
         for table in explorer.tables.values():
-            vectors.append(table.footprints)
+            if table.footprints is not None:
+                vectors.append(table.footprints)
         for layer in vectors:
             plot = plot * layer.draw(view)
-        tile = BASEMAPS[explorer.basemap]
-        if tile is not None:
+        basemap = BASEMAPS[explorer.basemap]
+        if basemap is not None:
+            tile, max_zoom = basemap
             # Background tiles have no data extent to contribute to the viewport.
-            plot = plot * tile.opts(apply_ranges=False, clone=True, backend="bokeh")
-        return plot
-
-    def _link_figures(self, plot, element):
-        """Use the same geographic ranges and drawn polygons on both sides."""
-        right = plot.state
-        left = self._figure
-        if left is not None and right.x_range is not left.x_range:
-            right.x_range = left.x_range
-            right.y_range = left.y_range
-            drawing = left.select_one(PolyDrawTool)
-            right.renderers.extend(drawing.renderers)
-            right.renderers.append(drawing.vertex_renderer)
-            right.add_tools(drawing)
-            drawing.js_on_change(
-                "change:active",
-                CustomJS(
-                    args={"left": left, "right": right},
-                    code=DRAW_ACROSS_SWIPE,
-                ),
+            plot = plot * tile.opts(
+                max_zoom=max_zoom, apply_ranges=False, clone=True, backend="bokeh"
             )
-
-        self._configure_figure(plot, element)
-
-    def _set_up_figure(self, plot, element):
-        self._figure = plot.state
-        self._configure_figure(plot, element)
+        return plot
 
     def _configure_figure(self, plot, _):
         # Runs on every redraw; only a new figure is set up, so later redraws
@@ -510,6 +400,7 @@ class Map(Viewer):
             left, right = center - half_width, center + half_width
         self._shape = (width, height)
         self._frame_extent(BoundingBox(left, bottom, right, top, crs="EPSG:3857"))
+        self.redraw()
 
     def _frame_extent(self, extent: BoundingBox) -> None:
         # Widen the extent to the plot's aspect, so it shows whole.
@@ -546,5 +437,4 @@ class Map(Viewer):
         self._refresh.clear()
         self.ranges.clear()
         self.size.clear()
-        self.tap.clear()
         self.drawing.clear()

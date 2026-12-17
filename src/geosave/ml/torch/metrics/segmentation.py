@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import Literal
 
 from torchmetrics.classification import (
     MulticlassAccuracy,
@@ -12,6 +13,17 @@ from torchmetrics.classification import (
 from torchmetrics.wrappers import ClasswiseWrapper
 
 from .base import TaskMetrics
+
+SegmentationMetric = Literal[
+    "iou_macro",
+    "iou_per_class",
+    "accuracy_micro",
+    "accuracy_macro",
+    "f1_macro",
+    "f1_per_class",
+    "precision_macro",
+    "recall_macro",
+]
 
 
 class SegmentationMetrics(TaskMetrics):
@@ -51,7 +63,7 @@ class SegmentationMetrics(TaskMetrics):
         num_classes: int,
         ignore_index: int | None = None,
         labels: Sequence[str] | None = None,
-        metrics: Sequence[str] | None = None,
+        metrics: Sequence[SegmentationMetric] | None = None,
     ) -> None:
         names = None if labels is None else list(labels)
         setup = {"num_classes": num_classes, "ignore_index": ignore_index}

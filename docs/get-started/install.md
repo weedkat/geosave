@@ -4,20 +4,24 @@ GeoSave requires Python 3.12 or newer. Use a virtual environment and
 choose **one** install below. In a notebook, select the same environment
 as your kernel.
 
-## From source (matches these docs)
-
-These docs follow the repository’s `main` branch. The following commands
-require Git. To reproduce a project, replace `main` with a commit SHA.
-
-**Data and maps** — The base install includes raster and vector I/O,
-STAC, spectral indices, plotting and interactive maps.
+## Release from PyPI
 
 ```bash
-python -m pip install --upgrade "geosave @ git+https://github.com/weedkat/geosave.git@main"
+# Data, STAC and maps
+python -m pip install --upgrade geosave
+
+# Also train models and run prediction pipelines
+python -m pip install --upgrade "geosave[ml]"
 ```
 
-**Models, training and prediction** — The `ml` extra includes the base
-package plus PyTorch, Lightning and the model dependencies.
+See the [release notes](https://github.com/weedkat/geosave/blob/main/CHANGELOG.md)
+when upgrading. This site follows `main`, which may include changes beyond
+the latest release.
+
+## From source (matches these docs)
+
+Use Git for features on `main`. To reproduce a project, replace `main`
+with a commit SHA. Omit `[ml]` for a data-only install.
 
 ```bash
 python -m pip install --upgrade "geosave[ml] @ git+https://github.com/weedkat/geosave.git@main"
@@ -43,7 +47,7 @@ print(version("geosave"), gs.__file__)
 Check that the paths point to the environment and source you intended.
 If a notebook cannot import GeoSave after installation, check the kernel
 selection and restart it. For the `ml` install, also try
-`from geosave.ml.torch import ModelChain`.
+`from geosave.ml.torch import Model`.
 
 [Make your first map](quickstart.md){ .md-button .md-button--primary }
 [Train on the sample pair](../guides/train.md#train-on-the-sample-pair){ .md-button }
@@ -56,7 +60,7 @@ Running the generated workspace’s `main.py` needs `ml`.
 
 | Extra | Use it for |
 | --- | --- |
-| `ml` | Models, training, prediction pipelines and `.gs.to_tensor()`. Includes TensorBoard and Hugging Face Hub. |
+| `ml` | Models, training, prediction pipelines and `.gs.to_tensor()`. Includes PyTorch 2.11 or later, TensorDict, TensorBoard and Hugging Face Hub. |
 | `cloud` | [S3 and Google Cloud Storage](../guides/read-write.md#cloud-storage) via s3fs and gcsfs. |
 | `mlflow` | The optional MLflow logger in the [training config](../guides/train.md#fit-and-test). |
 | `all` | All of the above. |
@@ -77,15 +81,6 @@ The last command runs the first map in a temporary directory. For
 [notebooks](../examples.md), select the checkout’s `.venv` kernel and
 start in `examples/`. See [contributing](../contributing.md) for local
 documentation and test commands.
-
-## Release from PyPI
-
-```bash
-python -m pip install geosave
-```
-
-A release can lag `main`. Check the installed version before following
-examples that use recently added methods.
 
 ## Test build from TestPyPI
 

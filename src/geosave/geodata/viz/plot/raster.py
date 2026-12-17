@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from textwrap import fill
 from typing import TYPE_CHECKING, cast
 
 import holoviews as hv
 import numpy as np
+import xarray as xr
+from matplotlib.colors import to_hex, to_rgba
 
 from geosave.geodata.conventions import (
     BAND_DIMENSION,
@@ -17,9 +20,8 @@ if TYPE_CHECKING:
     import geosave.geodata.raster.attrs as attrs
     from collections.abc import Callable, Hashable, Sequence
 
-    import xarray as xr
     from matplotlib.collections import PathCollection
-    from holoviews.plotting.mpl.element import OverlayPlot
+    from holoviews.plotting.mpl.element import ElementPlot, OverlayPlot
 
 # Percent of matplotlib's default figure size a panel draws at.
 FIGURE_SIZE = 150
@@ -41,9 +43,11 @@ def draw_raster(
     rgb: tuple[str, str, str] | None = None,
     cmap: str | Sequence[str] | None = None,
     clim: tuple[float, float] | None = None,
+    nodata_color: str = "black",
     cols: int = 4,
     title: str | None = None,
     xlabel: str | None = None,
+    show_location: bool = True,
 ) -> hv.Element | hv.Layout:
     """Draw one band of a raster, or a composite of three.
 
@@ -59,10 +63,15 @@ def draw_raster(
         cmap: Colormap of a band. Refused for classes and composites.
         clim: Colour limits of a band, or a composite's stretch. Refused for
             classes.
+        nodata_color: Colour name or hex code for declared nodata pixels
+            and their legend entry in a class map. Defaults to black.
         cols: Columns a `time` axis lays panels into. Ignored otherwise.
         title: Panel title above the axes. None suppresses the title.
-        xlabel: Caption appended below each panel's timestamp. None uses the
-            raster's reverse-geocoded location; an empty string suppresses it.
+        xlabel: Caption below the timestamp. Any string replaces the
+            automatic location caption and skips the lookup.
+        show_location: Show the WGS84 centroid and, when available,
+            its place name from OpenStreetMap Nominatim. Set to False
+            to skip the lookup and hide the location.
 
     Returns:
         Image, RGB, or RGB with a legend over the raster's grid; or a Layout
@@ -80,11 +89,6 @@ def draw_raster(
         >>> draw_raster(ds, rgb=("B08", "B04", "B03"), clim=(0.0, 0.3))
     """
     band_name, rgb = _choose_variables(raster, band, rgb)
-
-    # Only a raster with a CRS has a place to name.
-    if xlabel is None and raster.gs.crs is not None:
-        place = raster.gs.region.locate()
-        xlabel = place.to_address() if place is not None else None
 
     y, x = cast("tuple[str, str]", raster.gs.spatial_dims)
     flags = None if band_name is None else raster[band_name].gs.flags
@@ -105,7 +109,14 @@ def draw_raster(
                 title="",
             ).opts(**AXIS_OPTIONS, backend="matplotlib"),
         )
-        return _add_captions(plot, raster, cols=cols, title=title, xlabel=xlabel)
+        return _add_captions(
+            plot,
+            raster,
+            cols=cols,
+            title=title,
+            xlabel=xlabel,
+            show_location=show_location,
+        )
 
     # Classes and composites carry colour, not a quantity a colormap reads
     if cmap is not None:
@@ -120,7 +131,17 @@ def draw_raster(
 
     # Classes take their legend's colours; a composite stretches once for every date
     if band_name is not None:
-        channels = raster[band_name].gs.colorize()
+        values = raster[band_name]
+        channels = values.gs.colorize()
+        nodata = values.gs.nodata
+        if nodata is not None:
+            nodata_color = to_hex(nodata_color)
+            rgb_fill = xr.DataArray(
+                np.array(to_rgba(nodata_color)[:3], dtype="float32"),
+                dims=BAND_DIMENSION,
+            )
+            missing = values.isnull() if np.isnan(nodata) else values == nodata
+            channels = channels.where(~missing, rgb_fill)
     else:
         channels = stretch_channels(
             raster[list(cast("tuple", rgb))].gs.to_array(), clim
@@ -132,13 +153,11 @@ def draw_raster(
         ).opts(**AXIS_OPTIONS, backend="matplotlib"),
     )
     if band_name is not None:
-        plot = plot * _draw_swatches(raster[band_name])
-        plot.opts(
-            hv.opts.Overlay(
-                legend_position="right", hooks=[_share_legend], backend="matplotlib"
-            )
-        )
-    return _add_captions(plot, raster, cols=cols, title=title, xlabel=xlabel)
+        plot = plot * _draw_swatches(raster[band_name], nodata_color)
+        plot.opts(hv.opts.Overlay(legend_position="right", backend="matplotlib"))
+    return _add_captions(
+        plot, raster, cols=cols, title=title, xlabel=xlabel, show_location=show_location
+    )
 
 
 def _choose_variables(
@@ -195,17 +214,29 @@ def _draw_dates(
     )
 
 
-def _draw_swatches(band: xr.DataArray) -> hv.Overlay:
+def _draw_swatches(band: xr.DataArray, nodata_color: str) -> hv.Overlay:
     """Return a legend entry per class: its name beside a square of its colour."""
     flags = cast("attrs.CFFlags", band.gs.flags)
     color_map = cast("dict[int, str]", band.gs.color_map)
-    # A point off the axes carries each entry; the legend shows its marker
+    # A point off the axes carries each entry. Outline pale squares.
+    nodata = band.gs.nodata
+    swatches = [
+        (name, nodata_color if class_id == nodata else color_map[class_id])
+        for class_id, name in (flags.class_map or {}).items()
+    ]
+    if nodata is not None and nodata not in color_map:
+        swatches.append(("nodata", nodata_color))
+
     return hv.Overlay(
         [
             hv.Points([(np.nan, np.nan)], label=name).opts(
-                color=color_map[class_id], marker="s", s=80, backend="matplotlib"
+                color=color,
+                edgecolors="#666666",
+                marker="s",
+                s=80,
+                backend="matplotlib",
             )
-            for class_id, name in (flags.class_map or {}).items()
+            for name, color in swatches
         ]
     )
 
@@ -247,6 +278,14 @@ def _share_legend(plot: OverlayPlot, element: hv.Overlay) -> None:
     plot.handles["bbox_extra_artists"].append(shared)
 
 
+def _space_caption(plot: ElementPlot, element: hv.Element) -> None:
+    """Separate the caption from the tick labels and space its lines."""
+    axis = plot.handles["axis"].xaxis
+    axis.labelpad = 10
+    axis.label.set_linespacing(1.4)
+    axis.label.set_fontsize(10)
+
+
 def _add_captions(
     plot: hv.Element | hv.HoloMap,
     raster: xr.Dataset,
@@ -254,16 +293,43 @@ def _add_captions(
     cols: int,
     title: str | None,
     xlabel: str | None,
+    show_location: bool,
 ) -> hv.Element | hv.Layout:
     """Put panel metadata below the axes and caller titles above them."""
 
+    place_name = None
+    centroid = None
+    if show_location and xlabel is None and raster.gs.crs is not None:
+        region = raster.gs.region
+        longitude, latitude = region.lonlat
+        centroid = (
+            f"{abs(latitude):.4f}°{'S' if latitude < 0 else 'N'}  "
+            f"{abs(longitude):.4f}°{'W' if longitude < 0 else 'E'}"
+        )
+        place = region.locate()
+        place_name = "Place unavailable"
+        if place is not None:
+            fields = place.to_dict()
+            locality = (fields["address"] or "").partition(",")[0]
+            parts = (locality, fields["state/province"], place.country)
+            name = ", ".join(dict.fromkeys(part for part in parts if part))
+            if name:
+                place_name = fill(name, width=42, break_long_words=False)
+
     def add_caption(panel: hv.Element, time_label: str | None) -> hv.Element:
-        caption_lines = [] if time_label is None else [time_label]
+        caption_lines = []
+        if place_name:
+            caption_lines.append(place_name)
+        if time_label or centroid:
+            caption_lines.append("   ·   ".join(filter(None, (time_label, centroid))))
         if xlabel:
             caption_lines.append(xlabel)
         options: dict[str, object] = {
             "show_title": title is not None,
             "fig_size": FIGURE_SIZE,
+            "hooks": [_space_caption, _share_legend]
+            if isinstance(panel, hv.Overlay)
+            else [_space_caption],
         }
         if title is not None:
             options["title"] = title

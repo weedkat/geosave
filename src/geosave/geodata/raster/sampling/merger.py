@@ -2,20 +2,23 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from functools import cache
 from typing import TYPE_CHECKING, Literal
 
 import dask.array as da
 import numpy as np
 
+from geosave.geodata.raster.utils.wrap import wrap_raster
 from geosave.geodata.utils import storage
 
 from .layout import ChipLocation, ChipSource
 
 if TYPE_CHECKING:
+    import xarray as xr
     import zarr
 
-    from geosave.typing import RasterLike, URLPath
+    from geosave.typing import NamedRasters, URLPath
 
     from .chipper import RasterChipper
 
@@ -102,10 +105,10 @@ class RasterMerger:
         ...     source_index = merger.add(chip_index, chip_outputs)
         ...     if source_index is not None:
         ...         grid = chipper.sources[source_index].geobox
-        ...         raw_outputs = wrap_xr(merger.merge(source_index), grid)
+        ...         raw_outputs = gs.wrap_raster(merger.merge(source_index), grid)
     """
 
-    def __init__[T: RasterLike](
+    def __init__[T: xr.DataArray | xr.Dataset | NamedRasters](
         self,
         chipper: RasterChipper[T],
         *,
@@ -118,6 +121,10 @@ class RasterMerger:
         self._size = chipper.size
         self._locations = chipper.locations
         self._taper = create_chip_weights(self.window, self._size)
+        # Preserve values exactly when there is nothing to blend.
+        if chipper.overlap_px == 0:
+            self._taper = create_chip_weights("boxcar", self._size)
+
         self._buffers: dict[int, _Buffers] = {}
         self._pending: list[set[int]] = [set() for _ in chipper.sources]
         for index, location in enumerate(self._locations):
@@ -170,6 +177,29 @@ class RasterMerger:
         self._accumulate(location, chip_values, sums, weights)
         pending.remove(chip_index)
         return None if pending else source_index
+
+    def merge_batch(
+        self, indices: Sequence[int], values: np.ndarray
+    ) -> list[xr.DataArray]:
+        """Accumulate chip values and return the rasters completed by this batch.
+
+        Args:
+            indices: Original chip indices in batch order.
+            values: Array shaped `(batch, band, y, x)` in the same order.
+
+        Returns:
+            Rasters in completion order, each on its original grid. Chips
+            from `RasterChipper.iter_loaded()` complete in source order.
+            Incomplete sources keep their sums until a later batch.
+            With a staging store the returned rasters stay lazy.
+        """
+        completed = []
+        for index, chip_values in zip(indices, values, strict=True):
+            source_index = self.add(index, chip_values)
+            if source_index is not None:
+                grid = self._locations[index].source.geobox
+                completed.append(wrap_raster(self.merge(source_index), grid))
+        return completed
 
     def _accumulate(
         self,

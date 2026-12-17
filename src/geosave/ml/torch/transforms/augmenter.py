@@ -1,4 +1,4 @@
-"""Construct native Kornia augmentation from training configuration."""
+"""Apply shared Kornia transforms to imagery and its targets."""
 
 from __future__ import annotations
 
@@ -7,10 +7,7 @@ from typing import Any, Literal, cast
 
 import kornia.augmentation as K
 import torch
-from kornia.augmentation._2d.intensity.base import IntensityAugmentationBase2D
 from kornia.augmentation.base import _AugmentationBase
-from kornia.constants import DataKey as KorniaDataKey
-from kornia.constants import Resample
 
 DataKey = Literal[
     "input",
@@ -22,45 +19,30 @@ DataKey = Literal[
     "class",
 ]
 
+Augmentation = _AugmentationBase | K.ImageSequential
 
-def build_augmentation_pipeline(
-    augmentations: list[dict[str, Any]],
-) -> list[_AugmentationBase | K.ImageSequential]:
-    """Construct Kornia transforms from their names and constructor arguments.
 
-    Nested `AugmentationSequential` configs retain their own constructor options.
-    The configuration is left unchanged.
+def create_augmentation_sequence(
+    augmentations: Sequence[Augmentation], **kwargs: Any
+) -> K.AugmentationSequential:
+    """Build a nested Kornia sequence from a LightningCLI list.
+
+    Kornia takes its children as positional arguments. Use this factory
+    in YAML to supply them as a named list. In Python, you can pass
+    `K.AugmentationSequential(*augmentations, **kwargs)` directly.
 
     Args:
-        augmentations: Ordered Kornia class names and optional `init_args`.
-            Nested `AugmentationSequential` entries hold their child configs
-            under `augmentations`.
+        augmentations: Kornia transforms in execution order.
+        **kwargs: Sequence options such as `random_apply` and `same_on_batch`.
 
     Returns:
-        Constructed augmentation modules in configuration order. Construction
-        does not apply them to tensors or draw a sample's random parameters.
-
-    Raises:
-        AttributeError: An augmentation name is absent from Kornia.
+        A Kornia sequence that can itself be used as an augmentation.
     """
-    transforms = []
-    for step in augmentations:
-        augmentation = getattr(K, step["name"])
-        options = dict(step.get("init_args", {}))
-        if step["name"] == "AugmentationSequential":
-            transforms.append(
-                K.AugmentationSequential(
-                    *build_augmentation_pipeline(step.get("augmentations", [])),
-                    **options,
-                )
-            )
-        else:
-            transforms.append(augmentation(**options))
-    return transforms
+    return K.AugmentationSequential(*augmentations, **kwargs)
 
 
 class ImageAugmenter(torch.nn.Module):
-    """Apply YAML-configured Kornia augmentation jointly to images and targets.
+    """Apply Kornia transforms jointly to images and targets.
 
     Supported data keys:
         - `input`: Image tensors; the first tensor must be an image.
@@ -74,41 +56,29 @@ class ImageAugmenter(torch.nn.Module):
     Box clipping and removal remain the training method's job.
 
     Args:
-        augmentations: Kornia transforms and their constructor arguments.
-        photometric: Require intensity transforms that preserve pixel geometry.
+        augmentations: Kornia transforms or nested sequences in execution order.
         mask_fill: Value of mask pixels a spatial transform invents, such as a
             segmentation task's `ignore_index`; None keeps Kornia's 0.
 
-    Raises:
-        AttributeError: A transform name is absent from Kornia.
-        ValueError: `photometric` is requested with a spatial transform.
+    Examples:
+        >>> import kornia.augmentation as K
+        >>> import torch
+        >>> from geosave.ml.torch import ImageAugmenter
+        >>> images = torch.rand(2, 4, 32, 32)
+        >>> labels = torch.randint(0, 9, (2, 32, 32))
+        >>> augment = ImageAugmenter([K.RandomHorizontalFlip(p=0.5)], mask_fill=255)
+        >>> images, labels = augment(images, labels, data_keys=["input", "mask"])
     """
 
     def __init__(
         self,
-        augmentations: list[dict[str, Any]],
+        augmentations: Sequence[Augmentation],
         *,
-        photometric: bool = False,
         mask_fill: float | None = None,
     ) -> None:
         super().__init__()
         self.mask_fill = mask_fill
-        self.pipeline = K.AugmentationSequential(
-            *build_augmentation_pipeline(augmentations),
-            data_keys=None,
-            extra_args={
-                KorniaDataKey.MASK: {
-                    "resample": Resample.NEAREST,
-                    "align_corners": None,
-                }
-            },
-        )
-        if photometric and any(
-            isinstance(module, _AugmentationBase)
-            and not isinstance(module, IntensityAugmentationBase2D)
-            for module in self.pipeline.modules()
-        ):
-            raise ValueError("Photometric augmentations must preserve pixel geometry.")
+        self.pipeline = K.AugmentationSequential(*augmentations, data_keys=None)
 
     def forward(
         self,

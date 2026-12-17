@@ -1,54 +1,41 @@
-"""Options of chipping and temporal sampling, as the stages that use them take them."""
+"""Keyword options for temporal grouping and spatial chipping."""
 
-from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, NotRequired, TypedDict
 
 from geosave.geodata.raster.transform.extent import Padding
 from geosave.geodata.utils.datetime import Freq
 
-from .merger import MergeWindow
+
+class TemporalOptions(TypedDict, total=False):
+    """Select observations with `gs.iter_temporal`.
+
+    Attributes:
+        freq: Calendar bucket frequency, daily (`"D"`) by default.
+        size: Consecutive buckets per window. Defaults to 1.
+        stride: Buckets between window starts. Defaults to 1.
+        keep: Retain the first or last observation per bucket. Defaults to last.
+        missing: Skip incomplete windows or raise an error. Defaults to skip.
+    """
+
+    freq: Freq
+    size: int
+    stride: int
+    keep: Literal["first", "last"]
+    missing: Literal["skip", "raise"]
 
 
-@dataclass
-class Chipping:
-    """How rasters are cut into chips and chip outputs merged back.
+class ChippingOptions(TypedDict):
+    """Cut spatial chips with `gs.RasterChipper`.
 
-    Args:
-        size: Chip side in pixels: the model's input size.
-        overlap: Pixels neighbouring chips share, or a fraction of `size`.
-        mode: How chips reaching past a raster are padded: "reflect", "edge", "wrap" or "constant".
-        constant_value: Fill of "constant" padding.
-        window: Merge window over overlapping chips, such as "hann".
-
-    Examples:
-        >>> Chipping(224, overlap=0.25, window="hann")
+    Attributes:
+        size: Required chip side in pixels.
+        overlap: Shared pixels (integer) or fraction of the side (float).
+            Defaults to 0.
+        mode: Padding at the raster edge. Defaults to `"reflect"`.
+        constant_value: Fill for constant padding. Defaults to 0.
     """
 
     size: int
-    overlap: int | float = 0
-    mode: Padding = "reflect"
-    constant_value: int | float = 0
-    window: MergeWindow = "boxcar"
-
-
-@dataclass
-class Sampling:
-    """How dated rasters are cut into temporal samples, as `iter_samples` takes it.
-
-    Args:
-        freq: Temporal bucket, a pandas offset alias such as "D" or "MS".
-        size: Buckets per temporal sample.
-        stride: Buckets between the starts of temporal samples.
-        keep: Observation a bucket keeps when several fall in it.
-        missing: "skip" or "raise" when a dated raster lacks an observation
-            in one of the sample's buckets.
-
-    Examples:
-        >>> Sampling("MS", size=3)
-    """
-
-    freq: Freq = "D"
-    size: int = 1
-    stride: int = 1
-    keep: Literal["first", "last"] = "last"
-    missing: Literal["skip", "raise"] = "skip"
+    overlap: NotRequired[int | float]
+    mode: NotRequired[Padding]
+    constant_value: NotRequired[int | float]

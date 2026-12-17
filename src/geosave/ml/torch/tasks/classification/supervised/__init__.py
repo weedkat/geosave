@@ -2,11 +2,10 @@
 
 from .datamodule import ClassificationDataModule
 from .dataset import ClassificationDataset
-from .module import ClassificationModule, EncoderConfig
+from .module import ClassificationModule
 
 __all__ = [
     "ClassificationDataModule",
     "ClassificationDataset",
     "ClassificationModule",
-    "EncoderConfig",
 ]

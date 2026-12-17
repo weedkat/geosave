@@ -1,109 +1,195 @@
-"""Continuous regression targets and the input chips that cover them."""
+"""Random training crops and systematic evaluation chips for regression."""
+
+from collections.abc import Mapping
 
 import xarray as xr
 from dask.base import compute
-from torch import Tensor
 from torch.utils.data import Dataset
 
 import geosave as gs
-from geosave.geodata.raster.context.typing import ContextReader, ContextTensors
-from geosave.ml.pipeline.ingestion.ingestor import Ingestor
-from geosave.ml.pipeline.prediction.torch.dataset import read_inputs
-from geosave.ml.pipeline.prediction.torch.regression import RegressionPredictor
-from geosave.ml.pipeline.preprocessing.preprocessor import Preprocessor
-from geosave.ml.torch.tasks.dataset import TARGET, open_raster_inputs
+from geosave.errors import RasterValidationError
+from geosave.geodata.raster.context.readers import read_context
+from geosave.geodata.raster.context.typing import ContextReader
+from geosave.geodata.raster.sampling.chipper import RasterChipper
+from geosave.geodata.raster.transform.extent import Padding
+from geosave.geodata.raster.utils.rasters import get_shared_grid
+from geosave.ml.pipeline.preprocessing.raster.base import RasterPreprocessor
 from geosave.typing import NamedRasters
 
-type RegressionSample = tuple[dict[str, Tensor], ContextTensors, Tensor, int]
 
+class RegressionDataset(Dataset):
+    """Tile the prepared inputs and keep full targets for evaluation.
 
-def open_target(path: str, variables: list[str]) -> xr.Dataset:
-    """Open named measurements in model order, decoding nodata, scale and offset.
-
-    Args:
-        path: Target file with one spatial band per quantity.
-        variables: Band names in the order the model predicts them.
-
-    Returns:
-        A lazy float32 Dataset of physical values with NaN for missing measurements.
-    """
-    target = gs.open_raster(path, mask_and_scale=True)[variables]
-    for name, band in target.data_vars.items():
-        if band.ndim != 2 or band.gs.spatial_dims is None:
-            raise ValueError(
-                f"target {path!r} needs a two-dimensional band for {name!r}"
-            )
-
-    return target.astype("float32")
-
-
-class RegressionDataset(Dataset[RegressionSample]):
-    """Pair each temporal sample with its measured quantities on the same grid.
-
-    Each chip gives `(pixels, context, target, index)`. The target has shape
-    `(variable, y, x)`, including the variable axis for one quantity.
+    Each row pairs one prepared image or series with a target on the same
+    grid. Preprocessing determines the input dtypes and temporal dimensions.
 
     Args:
-        raster_paths: Named input paths for each row of the split.
-        target_paths: One target raster path per row.
-        preprocessor: The release's preprocessing steps.
-        predictor: The variable order, temporal sampling and chipping for release.
-        pixel_inputs: Model input names on the target grid.
-        context_inputs: Readers for additional inputs such as date and location.
-        ingestor: Fetches missing rasters by name during regional prediction.
+        raster_paths: Named input paths for each row.
+        target_paths: Target files in the same row order.
+        preprocessor: Steps applied to the input rasters.
+        context_readers: Readers for context derived from the sampled grid and dates.
+        chip_size: Side length of the square sample in pixels.
+        chip_overlap: Shared pixels or fraction of the chip size on each axis.
+        chip_padding: How to extend inputs beyond the source grid.
+        variables: Measurement bands in model output order.
     """
 
     def __init__(
         self,
         raster_paths: list[dict[str, str]],
         target_paths: list[str],
-        preprocessor: Preprocessor,
-        predictor: RegressionPredictor,
-        pixel_inputs: tuple[str, ...],
-        context_inputs: dict[str, ContextReader[NamedRasters]],
-        ingestor: Ingestor | None = None,
+        *,
+        preprocessor: RasterPreprocessor,
+        context_readers: Mapping[str, ContextReader[NamedRasters]],
+        chip_size: int,
+        chip_overlap: int | float = 0,
+        chip_padding: Padding = "reflect",
+        variables: list[str],
     ) -> None:
-        if TARGET in pixel_inputs:
-            raise ValueError(f"pixel input {TARGET!r} is reserved for supervision")
-        if predictor.chipping.mode == "constant":
-            raise ValueError(
-                "constant padding invents target measurements. Use reflect, edge or wrap."
-            )
+        self.preprocessor = preprocessor
+        self.context_readers = context_readers
+        self.variables = variables
 
-        samples: list[NamedRasters] = []
-        for paths, target_path in zip(raster_paths, target_paths, strict=True):
-            inputs = open_raster_inputs(paths, pixel_inputs, ingestor, preprocessor)
-            row_samples = predictor.sample(inputs)
-            if len(row_samples) != 1:
+        inputs = [self.open_inputs(paths) for paths in raster_paths]
+        self.chipper = RasterChipper(
+            inputs, size=chip_size, overlap=chip_overlap, mode=chip_padding
+        )
+        self.targets: list[xr.Dataset] = []
+        for source, path in zip(self.chipper.sources, target_paths, strict=True):
+            target = self.open_target(path)
+            target.gs.validate()
+            if target.gs.geobox != source.geobox:
+                raise RasterValidationError(f"target {path!r} is on a different grid")
+            self.targets.append(target)
+
+    def open_inputs(self, paths: dict[str, str]) -> NamedRasters:
+        """Open and preprocess one row of named rasters lazily."""
+        rasters = {name: gs.open_raster(path) for name, path in paths.items()}
+        return self.preprocessor(rasters)
+
+    def open_target(self, path: str) -> xr.Dataset:
+        """Open this row's target measurements in prediction order."""
+        target = gs.open_raster(path, mask_and_scale=True)[self.variables]
+        for name, band in target.data_vars.items():
+            if band.ndim != 2 or band.gs.spatial_dims is None:
                 raise ValueError(
-                    f"expected exactly one temporal sample for target {target_path!r}, "
-                    f"got {len(row_samples)}. Check the row's dates and sampling settings."
+                    f"target {path!r} needs a two-dimensional band for {name!r}"
                 )
 
-            target = open_target(target_path, predictor.variables)
-            samples.append({**row_samples[0], TARGET: target})
-
-        self.chipper = predictor.create_chipper(samples)
-        self.pixel_inputs = pixel_inputs
-        self.context_inputs = context_inputs
+        return target.astype("float32")
 
     def __len__(self) -> int:
         return len(self.chipper)
 
-    def __getitem__(self, index: int) -> RegressionSample:
+    def __getitem__(self, index: int):
+        """Return one input chip, its context and its index."""
         return self.__getitems__([index])[0]
 
-    def __getitems__(self, indices: list[int]) -> list[RegressionSample]:
-        """Read a batch of input chips and measurements in one computation."""
-        chips = compute(*[self.chipper[index] for index in indices])
+    def __getitems__(self, indices: list[int]):
+        """Load input chips together and leave full targets lazy until merging.
 
+        Returns:
+            A list of samples in the requested order before collation.
+
+            ```text
+            (pixels, context, index)
+             pixels   tensors by input name, (band, y, x) or (time, band, y, x)
+             context  tensors by context input name
+             index    chip index for merging predictions
+            ```
+        """
+        chips = compute(*[self.chipper[index] for index in indices])
         samples = []
         for index, chip in zip(indices, chips, strict=True):
-            pixels, context = read_inputs(chip, self.pixel_inputs, self.context_inputs)
-            target = chip[TARGET].gs.to_tensor()
-            samples.append((pixels, context, target, index))
+            pixels = {name: raster.gs.to_tensor() for name, raster in chip.items()}
+            context = read_context(chip, self.context_readers, output="tensor")
+            samples.append((pixels, context, index))
         return samples
 
-    def read_target(self, source_index: int) -> Tensor:
-        """Read all measurements on the original grid for whole-source evaluation."""
-        return self.chipper.rasters[source_index][TARGET].gs.to_tensor()
+
+class RandomRegressionDataset(Dataset):
+    """Draw a fresh in-bounds crop and matching labels per row access.
+
+    Each row pairs one prepared image or series with a target on the same
+    grid. Preprocessing determines the input dtypes and temporal dimensions.
+
+    Args:
+        raster_paths: Named input paths for each row.
+        target_paths: Target files in the same row order.
+        preprocessor: Steps applied to the input rasters.
+        context_readers: Readers for context derived from the sampled grid and dates.
+        chip_size: Side length of the square sample in pixels.
+        variables: Measurement bands in model output order.
+    """
+
+    def __init__(
+        self,
+        raster_paths: list[dict[str, str]],
+        target_paths: list[str],
+        *,
+        preprocessor: RasterPreprocessor,
+        context_readers: Mapping[str, ContextReader[NamedRasters]],
+        chip_size: int,
+        variables: list[str],
+    ) -> None:
+        self.preprocessor = preprocessor
+        self.context_readers = context_readers
+        self.variables = variables
+
+        self.chip_size = chip_size
+        self.inputs: list[NamedRasters] = []
+        self.targets: list[xr.Dataset] = []
+        for paths, target_path in zip(raster_paths, target_paths, strict=True):
+            inputs = self.open_inputs(paths)
+            target = self.open_target(target_path)
+            grid = get_shared_grid(inputs, validate=True)
+            target.gs.validate()
+            if grid != target.gs.geobox:
+                raise RasterValidationError(
+                    f"target {target_path!r} is on a different grid"
+                )
+            if not 0 < chip_size <= min(grid.shape):
+                raise ValueError(
+                    f"chip_size {chip_size} must fit inside {tuple(grid.shape)} for {target_path!r}"
+                )
+
+            self.inputs.append(inputs)
+            self.targets.append(target)
+
+    def open_inputs(self, paths: dict[str, str]) -> NamedRasters:
+        """Open and preprocess one row of named rasters lazily."""
+        rasters = {name: gs.open_raster(path) for name, path in paths.items()}
+        return self.preprocessor(rasters)
+
+    def open_target(self, path: str) -> xr.Dataset:
+        """Open this row's target measurements in prediction order."""
+        target = gs.open_raster(path, mask_and_scale=True)[self.variables]
+        for name, band in target.data_vars.items():
+            if band.ndim != 2 or band.gs.spatial_dims is None:
+                raise ValueError(
+                    f"target {path!r} needs a two-dimensional band for {name!r}"
+                )
+
+        return target.astype("float32")
+
+    def __len__(self) -> int:
+        return len(self.inputs)
+
+    def __getitem__(self, index: int):
+        """Draw one window for all inputs and the corresponding target.
+
+        Returns:
+            ```text
+            (pixels, context, target)
+             pixels   tensors by input name, (band, y, x) or (time, band, y, x)
+             context  tensors by context input name
+             target   float32 measurements, (variable, y, x)
+            ```
+        """
+        inputs = gs.random_crop(self.inputs[index], size=self.chip_size)
+        target = self.targets[index].gs.crop_to_grid(get_shared_grid(inputs))
+        inputs, target = compute(inputs, target)
+
+        pixels = {name: raster.gs.to_tensor() for name, raster in inputs.items()}
+        context = read_context(inputs, self.context_readers, output="tensor")
+        return pixels, context, target.gs.to_tensor()

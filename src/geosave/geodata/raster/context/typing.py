@@ -2,7 +2,7 @@
 
 Each type is generic over its array: a reader returns `Centroid[np.ndarray]`
 for one raster; a model reads `Centroid[torch.Tensor]` with a batch axis.
-The type, not the parameter name, selects the reader in `CONTEXT_READERS`.
+Modules declare the readers for their context inputs.
 
 Examples:
     >>> from geosave.geodata.raster.context.typing import Centroid

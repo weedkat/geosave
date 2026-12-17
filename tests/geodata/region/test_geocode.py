@@ -5,10 +5,12 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
+from geopy.exc import GeocoderTimedOut
 from geopy.geocoders import Nominatim
 from geopy.location import Location
 
 import geosave as gs
+from geosave.geodata.region.geocode import Place, _request_nominatim_address
 
 _MENTENG = {
     "display_name": "Menteng, Central Jakarta, Indonesia",
@@ -74,3 +76,25 @@ def test_search_places_without_a_match_is_an_empty_table(
     assert places.empty
     assert places.crs == "EPSG:4326"
     assert "display_name" in places.columns
+
+
+def test_place_lookup_recovers_after_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    point = (-7.98, 112.63)
+    attempts = 0
+
+    def reverse(self: Nominatim, query: tuple[float, float], **kwargs: Any) -> Location:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise GeocoderTimedOut()
+        return Location("Malang", query, {"address": {"city": "Malang"}})
+
+    monkeypatch.setattr(Nominatim, "reverse", reverse)
+    _request_nominatim_address.cache_clear()
+    try:
+        assert Place.from_coordinate(*point) is None
+        assert Place.from_coordinate(*point) == Place(city="Malang")
+        assert Place.from_coordinate(*point) == Place(city="Malang")
+        assert attempts == 2
+    finally:
+        _request_nominatim_address.cache_clear()

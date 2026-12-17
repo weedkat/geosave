@@ -20,9 +20,9 @@ if TYPE_CHECKING:
 
     from geosave.geodata.products.stac.load import StacLoadOptions
     from geosave.geodata.products.stac.stamps import Stamp
-    from geosave.geodata.vector.io.geoparquet import GeoParquetWriteOptions
+    from geosave.geodata.vector.io.geoparquet import StacGeoParquetWriteOptions
     from geosave.geodata.viz.explore.explorer import Explorer
-    from geosave.typing import Dataset, URLPath
+    from geosave.typing import Dataset, StorageOptions, URLPath
 
 
 class GeoCatalog:
@@ -140,20 +140,17 @@ class GeoCatalog:
         self,
         *,
         basemap: str | None = None,
-        color: str = "tab:blue",
-        alpha: float = 0.3,
+        height: float = 1.0,
     ) -> Explorer:
-        """Build an Explorer for the Item table and its footprints.
+        """Browse Item rasters in the map’s data panel.
 
-        Check Raster to display an Item on its finest grid. The left
-        checkbox controls its footprint independently. To choose bands
-        or a different grid before opening, use `.stac.to_dataset()`.
+        Check a row to open its raster on its finest grid. Click a cell to
+        zoom to the Item. Use `.gs.explore()` to draw footprints or
+        `.stac.to_dataset()` to choose bands and a grid before opening.
 
         Args:
-            basemap: Basemap under the layers, as `viz.explore.page.map.BASEMAPS` names it.
-                None uses the light basemap.
-            color: Colour of the footprints.
-            alpha: Opacity of footprint fill; 0 draws boundaries only.
+            basemap: Basemap under the layers. None uses the light basemap.
+            height: Fraction of notebook output height (0 to 1, default 1) or pixels.
 
         Returns:
             Explorer, shown by a notebook or started with `.serve()`.
@@ -165,15 +162,9 @@ class GeoCatalog:
             >>> catalog.stac.explore(basemap="Imagery")
             >>> fields.gs.explore() * catalog.stac.explore()
         """
-        from matplotlib.colors import to_hex
-
         from geosave.geodata.viz.explore.explorer import Explorer
 
-        viewer = Explorer(catalogs={"Items": self._rows}, basemap=basemap)
-        layer = viewer.tables["Items"].footprints
-        layer.color = to_hex(color)
-        layer.alpha = alpha
-        return viewer
+        return Explorer(catalogs={"Items": self._rows}, basemap=basemap, height=height)
 
     def to_geoparquet(
         self,
@@ -181,7 +172,8 @@ class GeoCatalog:
         *,
         collections: Iterable[pystac.Collection] | None = None,
         overwrite: bool = False,
-        **options: Unpack[GeoParquetWriteOptions],
+        storage_options: StorageOptions | None = None,
+        **options: Unpack[StacGeoParquetWriteOptions],
     ) -> UPath:
         """Write the Items to one stac-geoparquet file.
 
@@ -192,8 +184,8 @@ class GeoCatalog:
             collections: Additional Collection definitions. Definitions of
                 the same ID must agree with the table's own.
             overwrite: Replace an existing file when true.
-            **options: GeoParquet/storage options. STAC encoding requires WKB
-                geometry, a bbox and no serialized pandas index.
+            storage_options: Filesystem options merged into the destination UPath.
+            **options: Compression, GeoParquet schema version and Parquet options.
 
         Returns:
             UPath of the file, carrying its filesystem options.
@@ -217,5 +209,6 @@ class GeoCatalog:
             path,
             collections=collections,
             overwrite=overwrite,
+            storage_options=storage_options,
             **options,
         )

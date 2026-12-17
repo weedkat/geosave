@@ -8,14 +8,12 @@ Each experiment's YAML selects the training classes by `class_path`.
 ## Train a built-in method
 
 Start with supervised segmentation. If you also have unlabelled training
-imagery, [train with FixMatch](https://weedkat.github.io/geosave/guides/train/#train-with-fixmatch)
+imagery, [train with FixMatch](https://weedkat.github.io/geosave/reference/tasks/#segmentationfixmatch)
 using a second table of image paths.
 For continuous measurements such as canopy height, follow
-[Train a regression model](https://weedkat.github.io/geosave/guides/train/#train-a-regression-model).
-For a single class per area, follow
-[Train an image classifier](https://weedkat.github.io/geosave/guides/train/#train-an-image-classifier).
-With unlabelled imagery alone, [pretrain an encoder](https://weedkat.github.io/geosave/guides/train/#pretrain-an-encoder)
-and transfer its weights to a downstream task.
+[Train a regression model](https://weedkat.github.io/geosave/reference/tasks/#regressionsupervised).
+For a custom Dataset, DataModule and LightningModule, follow
+[notebook 05](https://weedkat.github.io/geosave/examples/05_training/).
 
 ### Supervised segmentation
 
@@ -24,8 +22,8 @@ and transfer its weights to a downstream task.
    to build `data/table.csv` or a Parquet table. Each row gives the `image`
    and `target` paths relative to the table and a `split` of `train`, `val`
    or `test`.
-2. Copy the [Train config](https://weedkat.github.io/geosave/guides/train/#the-config)
-   into `configs/supervised.yaml`. Match the table path, bands, class IDs and
+2. Download [supervised.yaml](https://weedkat.github.io/geosave/examples/supervised.yaml)
+   and save it as `configs/supervised.yaml`. Match the table path, bands, class IDs and
    nodata to your files. The example uses four Sentinel-2 bands, two classes
    and nodata 255.
 3. Check the config, fit the model and test your run's checkpoint.
@@ -39,7 +37,9 @@ python main.py test --config configs/supervised.yaml \
 
 The example logger writes checkpoints and logs under
 `artifacts/segmentation-supervised/version_N/`. Adjust `version_0` to your run.
-Follow [Predict and release](https://weedkat.github.io/geosave/guides/train/#predict-and-release)
+To [resume training](https://weedkat.github.io/geosave/guides/train/#resume-training),
+pass the checkpoint to `fit` and increase the total step limit if needed.
+Follow [Release](https://weedkat.github.io/geosave/guides/release/)
 to save the trained model together with its pipeline. The example release
 can fetch imagery for a region or reuse your own rasters.
 
@@ -50,7 +50,7 @@ can fetch imagery for a region or reuse your own rasters.
 ├── main.py              launcher: python main.py fit | validate | test --config ...
 ├── configs/             one YAML per experiment
 ├── data/                imagery and tables (not committed)
-│   ├── table.csv        one temporal sample and target per row
+│   ├── table.csv        one temporal group and target per row
 │   ├── train/           training imagery and targets
 │   ├── val/             validation pairs
 │   └── test/            held-out pairs

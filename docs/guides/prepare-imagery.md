@@ -32,7 +32,7 @@ for masking.
 
 ```python
 reflectance = area.gs.mask_and_scale()
-gs.summary(reflectance[["red", "nir"]]).round(4)
+gs.raster_stats(reflectance[["red", "nir"]]).round(4)
 ```
 
 ```text
@@ -43,7 +43,7 @@ nir   0.0137   0.6433  0.3382  0.0892        96.0744
 
 In this image, zero means missing and the reflectance scale is 0.0001.
 `mask_and_scale` applies that conversion lazily and remembers the storage
-encoding for writers. `gs.summary` reads the selected bands to calculate
+encoding for writers. `gs.raster_stats` reads the selected bands to calculate
 the statistics. The masked edges of the crop count against the valid
 percentage.
 
@@ -76,7 +76,7 @@ Reprojection excludes both NaN and any declared numeric fill from resampling.
 ```python
 ndvi = gs.features.ndvi(resampled, nir="nir", red="red")
 
-path = gs.io.write_cog(ndvi.to_dataset(name="ndvi"), "output/ndvi-20m.tif", overwrite=True)
+path = ndvi.rename("ndvi").gs.to_cog("output/ndvi-20m.tif", overwrite=True)
 with gs.open_raster(path) as saved:
     assert saved.gs.geobox == coarse
     assert saved["ndvi"].dtype == "float32"
@@ -141,8 +141,8 @@ image.band.values.tolist()
 ```
 
 Masked pixels are still NaN. Apply the same missing-value treatment used
-in training. For [prediction masking](pipeline.md#leave-clouds-out-of-the-prediction),
-keep imagery intact and carry a separate cloud raster to the predictor.
+in training. To [identify clouds](preprocessing.md#identify-cloudy-observations),
+keep the quality flags alongside the imagery during preprocessing.
 
 ## Composites over time
 
@@ -171,5 +171,5 @@ Apply any constant fill for model inputs after compositing.
 
 Statistical reducers such as `"median"` use each band's available values
 independently. The resulting spectrum can differ from every acquisition.
-See [Fill nodata from other dates](pipeline.md#fill-nodata-from-other-dates)
+See [Fill nodata from other dates](preprocessing.md#fill-nodata-from-other-dates)
 for the equivalent pipeline configuration.

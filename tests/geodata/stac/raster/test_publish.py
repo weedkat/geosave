@@ -34,7 +34,7 @@ def test_published_items_keep_grouped_bands_and_metadata_through_the_catalog(
     items = image.gs.publish_items(
         bucket,
         id_template="image-{start:%Y%m%d}",
-        cog_options=gs.io.COGWriteOptions(compress="DEFLATE"),
+        cog_options=gs.io.COGWriteOptions(compress="DEFLATE", level=4),
     )
 
     catalog = gs.stac.create_catalog(items)
@@ -204,7 +204,7 @@ def test_rotated_cog_selection_keeps_its_footprint_through_publication(tmp_path,
     grid = source.gs.geobox.rotate(angle)
     source = source.assign_coords(xr_coords(grid))
     path = tmp_path / "source.tif"
-    gs.io.write_cog(source, path)
+    source.gs.to_cog(path)
 
     with gs.open_raster(path) as scene:
         with dask.config.set(scheduler=_refuse):

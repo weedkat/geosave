@@ -199,7 +199,7 @@ def test_padding_a_rotated_image_repeats_pixels_but_keeps_distinct_centers(tmp_p
     image = _scene(times=0)
     grid = image.gs.geobox.rotate(30)
     path = tmp_path / "rotated.tif"
-    gs.io.write_geotiff(image.assign_coords(xr_coords(grid)), path)
+    image.assign_coords(xr_coords(grid)).gs.to_geotiff(path)
 
     target = grid.pad(1)
     with gs.open_raster(path, parse_coordinates=True) as source:
@@ -231,13 +231,12 @@ def test_crop_to_grid_rejects_unaligned_or_disjoint_grids():
 
 def test_selected_chip_round_trips_through_geotiff(tmp_path):
     from geosave.geodata.io.openers import open_raster
-    from geosave.geodata.io import write_cog
 
     scene = _scene(times=0)
     grid = scene.gs.geobox.translate_pix(2, 1).crop((3, 3))
     chip = scene.gs.crop_to_grid(grid, mode="edge")
     path = tmp_path / "chip.tif"
-    write_cog(chip[["red"]], path)
+    chip[["red"]].gs.to_cog(path)
     restored = open_raster(path)
     assert restored.gs.geobox == grid
     np.testing.assert_array_equal(restored.red.values, chip.red.values)

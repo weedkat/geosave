@@ -1,9 +1,9 @@
-"""Grid, time and STAC metadata shared by DataArray and Dataset accessors."""
+"""Grid, time, STAC metadata and TIFF export for DataArrays and Datasets."""
 
 from __future__ import annotations
 
 from collections.abc import Hashable
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, Unpack, cast, overload
 
 import numpy as np
 import pandas as pd
@@ -11,6 +11,7 @@ import xarray as xr
 
 import geosave.geodata.raster.attrs as attrs
 from geosave.geodata.conventions import (
+    BAND_DIMENSION,
     END_DATETIME,
     START_DATETIME,
     TIME_COORDINATE,
@@ -21,12 +22,16 @@ from . import rules as raster_rules
 from .rules import common as common_rules
 
 if TYPE_CHECKING:
+    from dask.delayed import Delayed
     from affine import Affine
     from odc.geo import CRS, BoundingBox, Resolution
     from odc.geo.geobox import GeoBox
     from pandas.core.resample import TimeGrouper
+    from upath import UPath
 
+    from geosave.geodata.raster.io.geotiff import COGWriteOptions, GTiffWriteOptions
     from geosave.geodata.utils.datetime import DateRange
+    from geosave.typing import StorageOptions, URLPath
 
 
 def _datetime_index(coord: xr.DataArray) -> pd.DatetimeIndex:
@@ -50,6 +55,145 @@ class GeoRaster[DataT: xr.Dataset | xr.DataArray]:
             data: Band or raster Dataset to read through this accessor.
         """
         self._data = data
+
+    def _tiff_dataset(self) -> xr.Dataset:
+        """Represent one observation as a Dataset with one variable per TIFF band."""
+        raster = self._data
+        if isinstance(raster, xr.Dataset):
+            return raster
+        if BAND_DIMENSION in raster.dims:
+            return raster.gs.to_dataset()
+        return raster.to_dataset()
+
+    @overload
+    def to_cog(
+        self,
+        path: URLPath,
+        *,
+        compute: Literal[True] = True,
+        overwrite: bool = False,
+        storage_options: StorageOptions | None = None,
+        tiff_tags: bool = False,
+        **options: Unpack[COGWriteOptions],
+    ) -> UPath: ...
+
+    @overload
+    def to_cog(
+        self,
+        path: URLPath,
+        *,
+        compute: Literal[False],
+        overwrite: bool = False,
+        storage_options: StorageOptions | None = None,
+        tiff_tags: bool = False,
+        **options: Unpack[COGWriteOptions],
+    ) -> Delayed: ...
+
+    def to_cog(
+        self,
+        path: URLPath,
+        *,
+        compute: bool = True,
+        overwrite: bool = False,
+        storage_options: StorageOptions | None = None,
+        tiff_tags: bool = False,
+        **options: Unpack[COGWriteOptions],
+    ) -> UPath | Delayed:
+        """Write one observation as a Cloud Optimized GeoTIFF.
+
+        Each Dataset variable or labelled band becomes one TIFF band.
+        Give a single DataArray a name with `rename` before writing it.
+
+        Args:
+            path: Local path or URL ending in `.tif` or `.tiff`.
+            compute: Set to False to defer the write.
+            overwrite: Replace an existing file.
+            storage_options: Filesystem options for the destination.
+            tiff_tags: Write ACDD attributes as baseline TIFF tags.
+            **options: GDAL creation options for the COG driver.
+
+        Returns:
+            The destination path or a delayed write that returns the path.
+
+        Examples:
+            >>> image.gs.to_cog("image.tif")
+        """
+        from .io.geotiff import write_cog
+
+        return write_cog(
+            self._tiff_dataset(),
+            path,
+            compute=compute,
+            overwrite=overwrite,
+            storage_options=storage_options,
+            tiff_tags=tiff_tags,
+            **options,
+        )
+
+    @overload
+    def to_geotiff(
+        self,
+        path: URLPath,
+        *,
+        compute: Literal[True] = True,
+        overwrite: bool = False,
+        storage_options: StorageOptions | None = None,
+        tiff_tags: bool = False,
+        **options: Unpack[GTiffWriteOptions],
+    ) -> UPath: ...
+
+    @overload
+    def to_geotiff(
+        self,
+        path: URLPath,
+        *,
+        compute: Literal[False],
+        overwrite: bool = False,
+        storage_options: StorageOptions | None = None,
+        tiff_tags: bool = False,
+        **options: Unpack[GTiffWriteOptions],
+    ) -> Delayed: ...
+
+    def to_geotiff(
+        self,
+        path: URLPath,
+        *,
+        compute: bool = True,
+        overwrite: bool = False,
+        storage_options: StorageOptions | None = None,
+        tiff_tags: bool = False,
+        **options: Unpack[GTiffWriteOptions],
+    ) -> UPath | Delayed:
+        """Write one observation as a GeoTIFF.
+
+        Each Dataset variable or labelled band becomes one TIFF band.
+        Give a single DataArray a name with `rename` before writing it.
+
+        Args:
+            path: Local path or URL ending in `.tif` or `.tiff`.
+            compute: Set to False to defer the write.
+            overwrite: Replace an existing file.
+            storage_options: Filesystem options for the destination.
+            tiff_tags: Write ACDD attributes as baseline TIFF tags.
+            **options: GDAL creation options for the GTiff driver.
+
+        Returns:
+            The destination path or a delayed write that returns the path.
+
+        Examples:
+            >>> image.gs.to_geotiff("image.tif")
+        """
+        from .io.geotiff import write_geotiff
+
+        return write_geotiff(
+            self._tiff_dataset(),
+            path,
+            compute=compute,
+            overwrite=overwrite,
+            storage_options=storage_options,
+            tiff_tags=tiff_tags,
+            **options,
+        )
 
     @property
     def stac_coords(self) -> dict[str, Hashable]:

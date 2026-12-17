@@ -18,8 +18,8 @@ def test_header_export_is_generated_on_click_with_current_legends(scene):
     tasks = []
     try:
         with Callback(posttask=lambda key, *args: tasks.append(key)):
-            # A notebook page sits in the frame that resizes it.
-            page = viewer.__panel__().object
+            (page,) = viewer.__panel__().select(pn.ui.Page)
+            assert isinstance(page, pn.ui.Page)
             download = next(
                 widget
                 for widget in page.header
@@ -28,6 +28,7 @@ def test_header_export_is_generated_on_click_with_current_legends(scene):
         assert not tasks
         assert not download.data
         download.transfer()
+        assert download.data
         content = unescape(base64.b64decode(download.data.split(",", 1)[1]).decode())
         assert "Land &lt;cover&gt;" in content
         assert "water" in content and "trees" in content
@@ -36,6 +37,7 @@ def test_header_export_is_generated_on_click_with_current_legends(scene):
 
         layer.band = "B04"
         download.transfer()
+        assert download.data
         content = unescape(base64.b64decode(download.data.split(",", 1)[1]).decode())
         assert "Land &lt;cover&gt;" in content
         assert "<b>B04 " in content

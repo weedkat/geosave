@@ -17,12 +17,13 @@ Avoid repeating details already clear from the receiver, arguments or unpacked v
   IDs to names and `class_ids` for the raster of predicted IDs.
 - Name a class for the concept it represents or the responsibility it owns.
   A `GeoRegion` describes a region. A `RasterMerger` merges chip values.
-- Name a function for the operation and its object, such as `iter_samples`
+- Name a function for the operation and its object, such as `iter_temporal`
   or `open_raster_tree`. A method can rely on its receiver, as in
   `merger.merge(source_index)`. Pair inverses such as `from_config` and `to_config`.
 - Use `open_*` for storage access, `read_*` for context readers and `write_*`
-  for writes. Use `logits` for class scores, `estimates` for regression,
-  `raw_outputs` in shared code and `prediction` for the postprocessed Dataset.
+  for writes. Use `logits` for the dense and classification model output,
+  `estimates` for regression values in the pipeline,
+  `raw_outputs` in shared code and `output` for the task result.
 - Use [GLOSSARY.md](GLOSSARY.md) for domain terms and keep it in sync with
   the code. Preserve dependency conventions such as `freq` and `index`.
   Keep familiar shorthand when the call site makes it clear, as in
@@ -39,15 +40,15 @@ from public call to source and tests. Before running a notebook, check its
 | Area | Start here |
 | --- | --- |
 | Public API | `__init__.py`, `errors.py`, `typing.py`, `geodata/register.py` |
-| Rasters | `geodata/raster/` for xarray accessors, attrs, context, features, transforms and sampling |
+| Rasters | `geodata/raster/` for xarray accessors, attrs, context, features, transforms, temporal grouping and chipping |
 | Products | `geodata/products/` for raster acquisition and `geodata/products/stac/` for ODC loading, metadata stamps, built-in STAC products and their providers |
 | Vectors and regions | `geodata/vector/` for GeoPandas `.gs` and `.stac` accessors, `geodata/region/` for GeoRegion and geocoding |
 | Files | `geodata/io/` dispatches to `geodata/raster/io/` and `geodata/vector/io/` |
 | Storage | `geodata/utils/storage.py` resolves local and remote `URLPath` values with UPath and fsspec |
 | STAC | `geodata/stac/` for Items, search, catalog conversion and publishing. Keep `pystac.extensions` imports in `geodata/stac/extensions/` |
 | Maps | `geodata/viz/` for static plots and the interactive HoloViews and Panel Explorer |
-| Prediction | `ml/pipeline/` for stage contracts and `ml/pipeline/typing.py` for `PipelineData` |
-| Models | `ml/torch/model/` for ModelChain and its modules. See `ml/torch/typing.py` for shared names and types |
+| Prediction | `ml/pipeline/` for AutoPipeline and shared components, `ml/pipeline/typing.py` for base input and output types, and `ml/torch/pipelines/` for PyTorch inference |
+| Models | `ml/torch/models/` for `modules/encoder/`, `modules/decoder/`, `modules/head/` and `architectures/`. Task factories live in `factory/`. See `composition/` for `Model`, `Module`, `ModelBuilder` and `Published`. |
 | Training | `ml/torch/tasks/<task>/<method>/` for Lightning. Follow the supervised segmentation method |
 | Workspace | `cli/create.py` and `cli/workspace/` for `geosave create` |
 
@@ -65,8 +66,9 @@ from public call to source and tests. Before running a notebook, check its
 - Import internally from the defining module. Use public class paths in
   configs so [releases](docs/guides/release.md) survive module moves.
 - Keep `geodata` independent of ML. Import torch lazily for tensor operations.
-  In `ml/pipeline/`, confine framework imports to `prediction/<framework>/`.
-  Within `ml.torch`, the model may import only its own code and `ml.torch.typing`.
+  Keep `ml/pipeline/` framework-independent. PyTorch inference belongs in
+  `ml/torch/pipelines/` and must stay independent of Lightning and training tasks.
+  Within `ml.torch`, models may import only from `ml.torch.models`.
   Keep Lightning out of models.
   See [layering tests](tests/test_layering.py) and [registration tests](tests/geodata/test_register.py).
 
@@ -75,17 +77,20 @@ from public call to source and tests. Before running a notebook, check its
 - [Publish](docs/guides/catalogs.md) dated rasters with `.gs.publish_items`
   → `gs.stac.create_catalog` → `.stac.to_geoparquet`.
 - [Train](docs/guides/train.md) with LightningCLI → DataModule and Dataset
-  → LightningModule with ModelChain → `datamodule.create_pipeline(module.model)`.
-- [Predict](docs/guides/pipeline.md) with `PipelineData(metadata={"region": region})`
-  or supplied named rasters. The pipeline runs ingestion, shared preprocessing
-  and prediction. Each stage takes and returns `PipelineData`. The caller
-  invokes the optional publisher separately. Scheduling, monitoring and
-  retries belong in the calling application.
-- Dense prediction runs temporal samples → chips → model → merged outputs
-  per sample → postprocessing → stacked prediction Dataset.
+  → LightningModule with Model → `AutoPipeline.from_training(module, datamodule)`.
+- [Predict](docs/guides/pipeline.md) with `pipeline(rasters=rasters)`
+  or `pipeline(region=region)` to fetch missing products. Both return
+  the task output. Call `output.publish(...)` to save it.
+  Pass execution settings directly to the pipeline. Scheduling, monitoring
+  and retries belong in the calling application.
+- Dense prediction runs temporal groups → chips → model → merged outputs
+  per group → temporal stacking → task-specific output.
 
 ## Coding and tests
 
+- Work in meaningful batches. Verify at natural checkpoints, when
+  the result informs the next decision, or when the task is complete.
+- Reuse context and keep tool output focused on what you need.
 - Start from a real caller. Try the dependency on a real object before
   adding a helper, fallback or abstraction. Return native objects or plain values.
 - When simplifying, sketch the shortest algorithm from the caller's inputs
@@ -109,6 +114,15 @@ from public call to source and tests. Before running a notebook, check its
   only when it protects a settled contract that existing tests miss.
   Test observable behaviour with small real inputs, including round trips,
   laziness and import boundaries where relevant.
+
+
+## Tests
+
+- Batch related changes before verification. Run only affected tests
+  once the implementation is complete. Run the full suite only when
+  explicitly requested.
+- During debugging, rerun only the failing test.
+- Skip tests for discussion, review and non-functional edits.
 
 ## Commands
 

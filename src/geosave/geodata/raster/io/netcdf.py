@@ -14,19 +14,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypedDict, Unpack, cast, overloa
 import xarray as xr
 from upath import UPath
 
-from geosave.geodata.raster.io.codecs.base import (
-    decode_dataset,
-    decode_tree,
-    encode_dataset,
-    encode_tree,
-)
-from geosave.geodata.raster.io.codecs.cf import (
-    PACKING,
-    PIXELS,
-    SPATIAL_AXES,
-    TIME_BOUNDS,
-)
-from geosave.geodata.raster.io.encoding import check_encoding, split_encoding
+from geosave.geodata.raster.io.codecs import cf
 from geosave.geodata.utils import storage
 from geosave.typing import StorageOptions, URLPath
 
@@ -37,9 +25,6 @@ if TYPE_CHECKING:
     from geosave.typing import Dataset, DataTree
 
 SUFFIXES = (".nc", ".nc4", ".cdf")
-
-# Cells are stored as CF bounds; coordinates carry no fill (CF §5, §7.1).
-CODECS = (PACKING, TIME_BOUNDS, SPATIAL_AXES)
 
 type NetCDFChunkSpec = (
     int | tuple[int, ...] | Mapping[str, int] | Literal["auto"] | None
@@ -104,14 +89,31 @@ class NetCDFWriteOptions(TypedDict, total=False):
     Attributes:
         encoding: Variable names mapped to storage settings such as `dtype`,
             `_FillValue`, `scale_factor`, compression, and chunk sizes.
-            If provided, xarray uses this mapping instead of existing encodings.
+            Settings replace the encoding of each named variable. Use the
+            stored coordinate name, such as `time_bounds` for time intervals.
         unlimited_dims: Dimensions stored as unlimited dimensions. This
             declares file structure; GeoSave still writes a new complete file.
         invalid_netcdf: Allow HDF5 features outside the netCDF standard.
     """
 
-    encoding: Mapping[Hashable, Mapping[str, Any]] | Mapping[str, Any]
+    encoding: cf.VariableEncodings
     unlimited_dims: Sequence[Hashable]
+    invalid_netcdf: bool
+
+
+class NetCDFTreeWriteOptions(TypedDict, total=False):
+    """Storage settings for a NetCDF hierarchy.
+
+    Attributes:
+        encoding: Variable names mapped to replacement storage settings.
+            Each setting applies to every group containing that variable.
+        unlimited_dims: Dimensions to leave unlimited, keyed by absolute
+            group path, for example `{"/optical": ["time"]}`.
+        invalid_netcdf: Allow HDF5 features outside the NetCDF standard.
+    """
+
+    encoding: cf.VariableEncodings
+    unlimited_dims: Mapping[str, Sequence[Hashable]]
     invalid_netcdf: bool
 
 
@@ -165,7 +167,7 @@ def write_netcdf(
 
     Raises:
         FileExistsError: The destination exists and overwrite is false.
-        KeyError: An encoding names no variable of the raster.
+        KeyError: An encoding key does not match a stored variable.
         ValueError: The destination path is invalid.
 
     Examples:
@@ -175,11 +177,15 @@ def write_netcdf(
     path = storage.create_upath(destination, storage_options)
     storage.check_destination(path, SUFFIXES, overwrite=overwrite)
 
-    encoding = write_options.get("encoding")
-    check_encoding(raster.variables, encoding)
-    encoded = encode_dataset(raster, CODECS, encoding=encoding)
+    encoding = write_options.get("encoding") or {}
+    group = cf.encode_netcdf_group(raster, encoding)
+    cf.reject_unmatched_encodings(set(encoding).difference(group.variables))
 
-    write = partial(_store, encoded, path, overwrite=overwrite, **write_options)
+    write_options["encoding"] = cf.encodings_for_group(group, encoding)
+    write = partial(
+        _write_netcdf_file, group, path, overwrite=overwrite, **write_options
+    )
+
     return storage.defer(write, compute=compute)
 
 
@@ -191,7 +197,7 @@ def write_netcdf_tree(
     compute: Literal[True] = True,
     overwrite: bool = False,
     storage_options: StorageOptions | None = None,
-    **write_options: Unpack[NetCDFWriteOptions],
+    **write_options: Unpack[NetCDFTreeWriteOptions],
 ) -> UPath: ...
 
 
@@ -203,7 +209,7 @@ def write_netcdf_tree(
     compute: Literal[False],
     overwrite: bool = False,
     storage_options: StorageOptions | None = None,
-    **write_options: Unpack[NetCDFWriteOptions],
+    **write_options: Unpack[NetCDFTreeWriteOptions],
 ) -> Delayed: ...
 
 
@@ -214,7 +220,7 @@ def write_netcdf_tree(
     compute: bool = True,
     overwrite: bool = False,
     storage_options: StorageOptions | None = None,
-    **write_options: Unpack[NetCDFWriteOptions],
+    **write_options: Unpack[NetCDFTreeWriteOptions],
 ) -> UPath | Delayed:
     """Write a raster tree as one netCDF file with a group per node.
 
@@ -226,15 +232,16 @@ def write_netcdf_tree(
             the file and returns its path.
         overwrite: Replace an existing destination when true.
         storage_options: Options for the filesystem a URL names.
-        **write_options: Supported xarray netCDF write options. `encoding` is
-            keyed by variable name and reaches every group holding it.
+        **write_options: Apply `encoding` by stored variable name across groups.
+            Set `unlimited_dims` by group path, such as `{"/s2": ["time"]}`.
 
     Returns:
         Path of the file written, or one delayed result.
 
     Raises:
         FileExistsError: The destination exists and overwrite is false.
-        KeyError: An encoding names no variable of the tree.
+        KeyError: An encoding key does not match a variable in any group.
+        TypeError: `unlimited_dims` does not map group paths to dimensions.
         ValueError: The destination path is invalid.
 
     Examples:
@@ -244,32 +251,48 @@ def write_netcdf_tree(
     path = storage.create_upath(destination, storage_options)
     storage.check_destination(path, SUFFIXES, overwrite=overwrite)
 
-    encoding = write_options.get("encoding")
-    encoded = encode_tree(tree, CODECS, encoding=encoding)
-    write_options["encoding"] = split_encoding(encoded, encoding)
+    unlimited_dims = write_options.get("unlimited_dims")
+    if unlimited_dims is not None and not isinstance(unlimited_dims, Mapping):
+        raise TypeError("unlimited_dims must map NetCDF group paths to dimension names")
 
+    encoding = write_options.get("encoding") or {}
+    unmatched = set(encoding)
+    groups = {}
+    encoding_by_group = {}
+
+    for node in tree.subtree:
+        group = cf.encode_netcdf_group(node.to_dataset(inherit=False), encoding)
+        groups[node.path] = group
+
+        encoding_by_group[node.path] = cf.encodings_for_group(group, encoding)
+        unmatched.difference_update(encoding_by_group[node.path])
+
+    cf.reject_unmatched_encodings(unmatched)
+
+    write_options["encoding"] = encoding_by_group
     write = partial(
-        _store,
-        encoded,
+        _write_netcdf_file,
+        xr.DataTree.from_dict(groups),
         path,
         overwrite=overwrite,
         # A group's grid mapping must sit in that group for its CF decoding.
         write_inherited_coords=True,
         **write_options,
     )
+
     return storage.defer(write, compute=compute)
 
 
-def _store(
+def _write_netcdf_file(
     encoded: xr.Dataset | xr.DataTree, path: UPath, *, overwrite: bool, **options: Any
 ) -> UPath:
     """Hand an encoded raster or tree to xarray's h5netcdf writer.
 
     HDF5 seeks back into its file, so the file is staged locally.
     """
-    storage.refuse_existing(path, overwrite=overwrite)
-    with storage.stage_file(path) as local:
+    with storage.stage_replacement(path, overwrite=overwrite) as local:
         encoded.to_netcdf(local, mode="w", engine="h5netcdf", compute=True, **options)
+
     return path
 
 
@@ -319,12 +342,14 @@ def open_netcdf(
         handles.callback(stored.close)
 
         decode = mask_and_scale and open_options.get("decode_cf") is not False
-        opened = decode_dataset(stored, (PIXELS, *CODECS) if decode else CODECS)
+        opened = cf.decode_netcdf_group(stored, mask_and_scale=decode)
 
         if opened is stored:
             opened = stored.copy(deep=False)
+
         opened.encoding["source"] = str(path.absolute())
         opened.set_close(handles.pop_all().close)
+
         return cast("Dataset", opened)
 
 
@@ -367,7 +392,12 @@ def open_netcdf_tree(
         handles.callback(stored.close)
 
         decode = mask_and_scale and open_options.get("decode_cf") is not False
-        opened = decode_tree(stored, (PIXELS, *CODECS) if decode else CODECS)
+        groups = {}
+        for node in stored.subtree:
+            group = node.to_dataset(inherit=False)
+            groups[node.path] = cf.decode_netcdf_group(group, mask_and_scale=decode)
 
+        opened = xr.DataTree.from_dict(groups)
         opened.set_close(handles.pop_all().close)
+
         return cast("DataTree", opened)

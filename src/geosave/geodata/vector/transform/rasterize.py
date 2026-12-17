@@ -11,7 +11,7 @@ import xarray as xr
 from odc.geo.geobox import GeoBox
 from rasterio import features
 
-from geosave.geodata.raster.utils.wrap import wrap_xr
+from geosave.geodata.raster.utils.wrap import wrap_raster
 
 if TYPE_CHECKING:
     from geosave.typing import Dataset
@@ -44,7 +44,7 @@ def rasterize(
         data = _pixel_values(column, fill)
         pixels = np.full(grid.shape, fill, dtype=data.dtype)
         pixels[covered] = data[source_rows]
-        variables[name] = wrap_xr(pixels, grid, nodata=fill)
+        variables[name] = wrap_raster(pixels, grid, nodata=fill)
 
     return cast("Dataset", xr.Dataset(variables))
 

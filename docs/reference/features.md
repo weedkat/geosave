@@ -18,7 +18,7 @@ assert indices["ndvi"].gs.geobox == scene.gs.geobox
 
 The [sample](../get-started/quickstart.md) contains red, green, blue and
 near-infrared bands. Its stored reflectance is decoded inside the index
-functions. [Compare the results](../guides/explore.md#compare-two-rasters)
+functions. [Explore the results](../guides/explore.md#work-with-multiple-layers)
 or [save selected bands](../guides/read-write.md#save-selected-bands).
 
 | Goal | Functions | Meaning |

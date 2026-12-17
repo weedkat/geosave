@@ -1,6 +1,6 @@
-"""Vector persistence: a GeoDataFrame to one file, and back.
+"""Read and write a GeoDataFrame as one vector file.
 
-GeoPandas writes and reads each format. Where a format has a slot for it,
-the frame's `attrs` travel with the file, so what is written reads back as it
-was; STAC Item tables go through the stac-geoparquet codec.
+GeoPandas handles GeoJSON, GeoPackage and GeoParquet. GeoPackage layers
+preserve frame attributes. STAC Item tables use stac-geoparquet to write
+Collection definitions alongside the rows.
 """

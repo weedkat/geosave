@@ -9,10 +9,20 @@ class ResizableHeight(pn.custom.JSComponent):
 
     object = pn.viewable.Child()
     footer = param.Boolean(False)
+    height_ratio = param.Number(default=None, allow_None=True)
     dragged_height = param.Integer(default=None, allow_None=True)
 
     _esm = """
     export function render({model, view}) {
+        // JupyterLab sees the output host instead of inputs in its shadow DOM.
+        // Let the focused editor handle keys such as 0, Backspace and Ctrl+A.
+        if (!model.footer) view.el.setAttribute("data-lm-suppress-shortcuts", "true")
+
+        // VS Code's notebook webview includes thousands of offscreen pixels.
+        // Its output height variable tracks the editor's actual cell limit.
+        if (model.height_ratio != null) {
+            view.el.style.height = `max(300px, calc(var(--notebook-cell-output-max-height, 100vh) * ${model.height_ratio}))`
+        }
         const frame = document.createElement("div")
         frame.className = model.footer ? "frame footer" : "frame"
         const content = document.createElement("div")
@@ -33,7 +43,7 @@ class ResizableHeight(pn.custom.JSComponent):
             start.preventDefault()
             handle.setPointerCapture(start.pointerId)
             const box = frame.getBoundingClientRect()
-            // Leave room in the enclosing Column for the map and player.
+            // Leave room in the enclosing Column for the map.
             const column = view.el.getRootNode().host
             const max = model.footer ? Math.max(80, column.clientHeight - 120) : Infinity
             let height = box.height
@@ -51,6 +61,8 @@ class ResizableHeight(pn.custom.JSComponent):
                 handle.removeEventListener("pointermove", move)
                 handle.removeEventListener("lostpointercapture", release)
                 guide.style.display = "none"
+                if (model.height_ratio != null) view.el.style.removeProperty("height")
+                if (model.footer) frame.style.setProperty("--geosave-table-height", "none")
                 model.dragged_height = Math.round(height)
             }
             move(start)
@@ -63,12 +75,11 @@ class ResizableHeight(pn.custom.JSComponent):
 
     _stylesheets = [
         """
-        :host { display: block; position: relative; }
         .frame { position: absolute; inset: 0; display: flex; flex-direction: column; }
         .content { flex: 1 1 0; min-height: 0; display: flex; }
         .content > * { flex: 1 1 auto; }
-        .footer { flex-direction: column-reverse; }
-        .footer .content { display: block; overflow: auto; }
+        .footer { position: relative; flex-direction: column-reverse; height: 100%; }
+        .footer .content { display: block; overflow: auto; flex-basis: auto; }
         .handle {
             flex: 0 0 10px; cursor: ns-resize; touch-action: none;
             background: linear-gradient(transparent 4px, #8886 4px, #8886 6px, transparent 6px)
@@ -84,4 +95,5 @@ class ResizableHeight(pn.custom.JSComponent):
 
     @param.depends("dragged_height", watch=True)
     def _follow_drag(self) -> None:
+        self.height_ratio = None
         self.height = self.dragged_height

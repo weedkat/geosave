@@ -4,25 +4,35 @@ import math
 
 import pytest
 import torch
-from torch import nn
+from tensordict import TensorDictBase
+from tensordict.nn import dispatch
 
-from geosave.geodata.raster.context.typing import Centroid
-from geosave.ml.torch import ModelChain
+from geosave.geodata.raster.context.spatial import read_centroid
+from geosave.ml.torch import Model, Module
 from geosave.ml.torch.tasks.segmentation.fixmatch import SemSegModule
-from geosave.ml.torch.typing import Image
 
 
-class PixelClassifier(nn.Module):
-    outputs = ("logits",)
+class PixelClassifier(Module):
+    in_keys = ["image", "centroid"]
+    out_keys = ["logits"]
+    context = {
+        "centroid": read_centroid,
+    }
 
-    def forward(self, image: Image, centroid: Centroid[torch.Tensor]) -> torch.Tensor:
+    @dispatch(auto_batch_size=False)
+    def forward(self, tensordict: TensorDictBase) -> TensorDictBase:
+        image = tensordict[self.in_keys[0]]
+        centroid = tensordict[self.in_keys[1]]
         score = image[:, 0] - centroid[:, 0, None, None]
-        return torch.stack((torch.zeros_like(score), score), dim=1)
+        tensordict[self.out_keys[0]] = torch.stack(
+            (torch.zeros_like(score), score), dim=1
+        )
+        return tensordict
 
 
 @pytest.fixture
 def module():
-    model = ModelChain(classifier=PixelClassifier())
+    model = Model({"model": PixelClassifier()})
     return SemSegModule(
         model, num_classes=2, nodata=255, confidence=0.95, unlabeled_weight=2.0
     )
@@ -35,7 +45,7 @@ def build_batch(weak, strong):
     centroid = torch.zeros(1, 2)
 
     return {
-        "labeled": (pixels, context, target, torch.tensor([0])),
+        "labeled": (pixels, context, target),
         "unlabeled": {
             "weak": {"image": weak, "centroid": centroid},
             "strong": {"image": strong, "centroid": centroid},

@@ -11,7 +11,6 @@ from odc.geo.geobox import GeoBox
 from pystac_client import Client
 from rasterio.transform import from_origin
 
-import geosave as gs
 from geosave.geodata.products.stac.sentinel.s2_l2a import (
     SCL_CLASS_MAP,
     Provider,
@@ -122,7 +121,7 @@ def test_tree_groups_shifted_bands_by_resolution_and_applies_product_stamps(tmp_
     for band, grid in grids.items():
         values = CLASSES if band == "SCL" else reflectance
         data = build_dataset({band: (("y", "x"), values)}, grid)
-        paths[band] = gs.io.write_cog(data, tmp_path / f"{band}.tif")
+        paths[band] = data.gs.to_cog(tmp_path / f"{band}.tif")
 
     product = Sentinel2L2A(bands=list(grids))
     item = next(create_file_items(paths, collection=product.collection))

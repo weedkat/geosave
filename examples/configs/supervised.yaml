@@ -1,0 +1,80 @@
+seed_everything: 0
+trainer:
+  logger:
+    class_path: lightning.pytorch.loggers.TensorBoardLogger
+    init_args: {save_dir: artifacts, name: segmentation-supervised}
+  devices: 1
+  max_steps: 16  # increase for a full fit
+  log_every_n_steps: 1
+  callbacks:
+  - class_path: lightning.pytorch.callbacks.ModelCheckpoint
+    init_args:
+      save_top_k: 0
+      save_last: true
+  - class_path: lightning.pytorch.callbacks.LearningRateMonitor
+    init_args:
+      logging_interval: epoch
+  - class_path: lightning.pytorch.callbacks.RichProgressBar
+
+model:
+  class_path: geosave.ml.torch.tasks.segmentation.supervised.SemSegModule
+  init_args:
+    # encoder -> decoder -> segmentation head
+    model:
+      class_path: geosave.create_torch_model
+      init_args:
+        task: segmentation
+        encoder: dinov3
+        decoder: dpt
+        encoder_weights: vit_small_patch16_dinov3.lvd1689m
+        pretrained: true
+        in_channels: 4
+        input_size: 224
+        num_classes: 2
+    num_classes: 2   # one logit band per class of data.class_map
+    nodata: 255      # data.nodata: target pixels the loss and metrics skip
+    optimizer:
+      class_path: torch.optim.AdamW
+      init_args:
+        lr: 0.001
+        weight_decay: 0.01
+    param_groups:
+    - params: module.encoder.*
+      lr: 0.0001
+    lr_scheduler:
+      class_path: torch.optim.lr_scheduler.StepLR
+      init_args: {step_size: 1, gamma: 0.5}
+    metrics:
+      - iou_macro
+      - f1_macro
+
+data:
+  class_path: geosave.ml.torch.tasks.segmentation.supervised.SemSegDataModule
+  init_args:
+    table: data/table.csv
+    raster_columns: [image]
+    nodata: 255
+    class_map: {0: background, 1: target}
+    ingestor:
+      image:
+        class_path: geosave.geodata.products.Sentinel2L2A
+        init_args: {bands: [B02, B03, B04, B08]}
+    preprocessing:
+      - class_path: geosave.ml.SelectBands
+        init_args: {targets: [image], bands: [B02, B03, B04, B08]}
+      - class_path: geosave.ml.MaskAndScale
+        init_args: {targets: [image]}
+      - class_path: geosave.ml.Stack
+        init_args: {inputs: [image], output: image, dtype: float32}
+    chip_size: 224
+    chip_overlap: 0.25
+    merge_window: hann
+    batch_size: 8
+    num_workers: 4
+    augmentations:
+      - class_path: kornia.augmentation.RandomHorizontalFlip
+        init_args: {p: 0.5}
+      - class_path: kornia.augmentation.RandomVerticalFlip
+        init_args: {p: 0.5}
+      - class_path: kornia.augmentation.RandomRotation90
+        init_args: {times: [1, 1], resample: nearest, p: 0.5}

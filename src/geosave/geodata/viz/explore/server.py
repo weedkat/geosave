@@ -37,7 +37,7 @@ def serve_explorer(explorer: Explorer, *, port: int, address: str | None, **opti
         explorer._create_session,
         port=port,
         address=address,
-        iframe_height=explorer.height,
+        iframe_height=explorer.pixel_height,
         **options,
     )
 

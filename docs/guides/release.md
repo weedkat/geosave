@@ -5,21 +5,34 @@ Choose what to share based on what the recipient will do. Use the
 
 | Goal | Files to keep | Entry point |
 | --- | --- | --- |
-| Resume a training run | Workspace, data and Lightning checkpoint | [Train](train.md#fit-and-test) |
-| Predict from a region or supplied images | Whole release directory | [`Pipeline.from_pretrained`](#load-and-inspect-the-release) |
-| Call the network on prepared tensors | `model/` inside the release | [`ModelChain.from_pretrained`](#save-and-load-a-model) |
+| Resume a training run | Workspace, data and Lightning checkpoint | [Train](train.md#resume-training) |
+| Predict from a region or supplied images | Whole release directory | [`AutoPipeline.from_pretrained`](#load-and-inspect-the-release) |
+| Call the network on prepared tensors | Whole release directory | [`pipeline.model`](#save-and-load-a-model) |
 
 ## Release a pipeline
 
-Start with your checkpoint from [Train](train.md#predict-and-release).
-Replace `version_0` with your run. Use the same method package as the
-training config, either `supervised` as below or `fixmatch`.
-The Lightning module restores the trained model. The DataModule restores
-ingestion, preprocessing, sampling, chipping and prediction settings,
-including the class legend. It can build the pipeline without opening
-the training table.
+```python title="After trainer.fit(module, datamodule=data)"
+from geosave.ml import AutoPipeline
+
+pipeline = AutoPipeline.from_training(module, data)
+pipeline.save_pretrained("my-pipeline")
+
+restored = AutoPipeline.from_pretrained("my-pipeline")
+```
+
+The DataModule pairs the trained network with its inference settings.
+Make any [task-specific adjustments](../reference/ml.md#task-outputs) on
+the pipeline you save. Rebuilding from training starts from the DataModule's
+settings again. Keep the trained model and its pipeline together for deployment.
+
+### From a workspace checkpoint
+
+Use the [method package](../reference/tasks.md) selected in the YAML.
+Restore the module and DataModule from the same trusted checkpoint.
+For example, the supervised segmentation workspace uses these classes.
 
 ```python title="From the workspace root with your own training checkpoint"
+from geosave.ml import AutoPipeline
 from geosave.ml.torch.tasks.segmentation.supervised import SemSegDataModule, SemSegModule
 
 checkpoint = "artifacts/segmentation-supervised/version_0/checkpoints/last.ckpt"
@@ -27,46 +40,89 @@ checkpoint = "artifacts/segmentation-supervised/version_0/checkpoints/last.ckpt"
 module = SemSegModule.load_from_checkpoint(checkpoint, weights_only=False)
 data = SemSegDataModule.load_from_checkpoint(checkpoint, weights_only=False)
 
-pipeline = data.create_pipeline(module.model)
+pipeline = AutoPipeline.from_training(module, data)
 pipeline.save_pretrained("landcover-s2")
 ```
 
-If you still have `module` and `data` after training in Python, use the last
-two lines directly. Keep the checkpoint to resume training. Distribute the
-whole release folder for prediction.
+For FixMatch, import both classes from `geosave.ml.torch.tasks.segmentation.fixmatch`
+and use its run directory. For regression, use `RegressionModule` and
+`RegressionDataModule` from `geosave.ml.torch.tasks.regression.supervised`.
+The built-in methods can create a pipeline without opening the training table.
+
+To restore a Python checkpoint, rebuild the network
+and pass it as `model=` to `SemSegModule.load_from_checkpoint`. LightningCLI
+checkpoints already include the network configuration.
 
 ```text
 landcover-s2/
-├── config.json         model class and configuration of each pipeline stage
-├── model/
-│   ├── config.json     model chain and constructor arguments
-│   ├── model.safetensors
-│   └── README.md
-└── README.md
+├── config.json         model and inference stages
+├── model.safetensors   trained weights
+└── README.md           model card
 ```
 
-The top-level `config.json` identifies each stage by `class_path` and
-`init_args`. The ingestor can fetch imagery for each key in
-`products`. The recipient supplies any other inputs as named
-rasters. A publisher lets the recipient write a prediction to a destination
-of their choice. Both stages are optional.
+The top-level `class_path` identifies the concrete pipeline. Its `init_args`
+hold the constructor settings, including the model, ingestor and preprocessor.
+Each component has its own `class_path` and `init_args`. Preserve the execution
+order in `init_args.model.init_args.modules`. The model's `selected_out_keys`
+specify the outputs it returns.
+
+### Rebuild a workflow from configuration
+
+Use `to_config()` to inspect or copy a workflow without its trained weights.
+Declare constructor parameters explicitly for automatic reconstruction.
+For each named parameter, GeoSave saves the current attribute with the same
+name. For example, assigning `pipeline.preprocessor` replaces the recipe in
+the next release. If the attribute is absent, GeoSave uses the original
+argument or its default. Inspect `pipeline.init_args` before saving.
+
+```python title="With a segmentation pipeline from the training guide"
+import json
+from geosave.ml import AutoPipeline
+
+config = json.loads(json.dumps(pipeline.to_config()))
+config["init_args"]["chip_overlap"] = 0.25
+
+rebuilt = AutoPipeline.from_config(config)
+assert rebuilt.chip_overlap == 0.25
+```
+
+`AutoPipeline` chooses the pipeline class from `class_path`. When you already
+know the task, you can call `SegmentationPipeline.from_config(config)`
+directly. Both calls construct a fresh model from its architecture. Use
+`AutoPipeline.from_pretrained` when you need the trained weights.
+Only load trusted configurations and releases. Their class paths identify
+Python code that runs during reconstruction.
+
+## Migrate a dense prediction release
+
+Keep the original release and a held-out prediction for comparison.
+`from_pretrained()` accepts an older layout with constructor fields beside
+`class_path`. If all components and weights still load, save to a new directory
+with `save_pretrained()` to write the nested layout. For `from_config()`,
+put the constructor fields under `init_args`.
+
+For older releases with missing classes or a separate `predictor`, rebuild
+the task pipeline with its current constructor and importable components.
+Check model keys, preprocessing outputs, chip settings and the legend.
+Renaming a class in JSON alone cannot guarantee compatible weight names.
+
+Compare the same scene's grid and scores before replacing the release.
+Rename `min_confidence` to [`thresholds`](../reference/ml.md#segmentation)
+in older segmentation configs. Preserve `null` to keep every valid winner.
+Omitting the field instead applies the current default of 0.5.
 
 ## Load and inspect the release
 
-Start a fresh Python session. Open the directory containing the top-level
+Start a fresh Python session. Open the directory containing the
 `config.json`. This also works with `sample-pipeline/` from the
 [CPU example](train.md#train-on-the-sample-pair).
 
 ```python title="With the local landcover-s2 release"
-from geosave.ml import Pipeline
+from geosave.ml import AutoPipeline
 
-pipeline = Pipeline.from_pretrained("landcover-s2")
-
-if pipeline.ingestor is not None:
-    for name, source in pipeline.ingestor.products.items():
-        print(name, type(source).__name__, source.bands)
-
-print(pipeline.predictor.class_map)
+pipeline = AutoPipeline.from_pretrained("landcover-s2")
+print(pipeline)
+print(pipeline.raster_sources)
 ```
 
 ### Check a held-out prediction
@@ -77,11 +133,9 @@ should cover the same grid as the supplied scene.
 
 ```python title="With the reloaded workspace pipeline and test raster"
 import geosave as gs
-from geosave.ml import PipelineData
-
 image = gs.open_raster("data/test/scene_d.tif")
-result = pipeline(PipelineData(rasters={"image": image}), device="cpu")
-class_ids = result.prediction["class_id"]
+output = pipeline(rasters=image, device="cpu")
+class_ids = output.class_ids
 
 assert class_ids.gs.geobox == image.gs.geobox
 assert class_ids.gs.flags.class_map == {0: "background", 1: "target"}
@@ -101,7 +155,7 @@ repository name so a recipient can load the exact release you tested.
 repo = "your-account/landcover-s2"
 commit = pipeline.push_to_hub(repo)
 
-reloaded = Pipeline.from_pretrained(repo, revision=commit.oid)
+reloaded = AutoPipeline.from_pretrained(repo, revision=commit.oid)
 ```
 
 ### Check a deployed release
@@ -114,128 +168,76 @@ checkpoint to catch dependencies on local training files.
 
 ## Save and load a model
 
-When you only need the trained `ModelChain`, you can load it directly
-from the release's local subdirectory.
+Access the trained network through `pipeline.model`. To share a
+`Model` for fine-tuning, save it in its own directory.
 
-```python title="With a local ModelChain release"
-from geosave.ml.torch import ModelChain
+```python title="With the local landcover-s2 pipeline"
+from geosave.ml import AutoPipeline
+from geosave.ml.torch import Model
 
-model = ModelChain.from_pretrained("landcover-s2/model")
+pipeline = AutoPipeline.from_pretrained("landcover-s2")
+pipeline.model.save_pretrained("landcover-network")
+
+model = Model.from_pretrained("landcover-network")
 model.eval()
 ```
 
-A chain saved on its own with `model.save_pretrained(...)` contains its
+A model saved on its own with `model.save_pretrained(...)` contains its
 architecture and weights. Keep the pipeline configuration to recover the
-source bands, preprocessing steps, sampling and output legend.
+source bands, preprocessing steps, temporal grouping and output legend.
 
-## Update older configurations
+## Save custom stages
 
-Column names refer to a training table. Raster names refer to keys a step
-selects from `PipelineData.rasters`. Update the keys in a copy of the config
-using the owner of each argument.
+[Notebook 04](../examples/04_pipeline.md#save-and-reload) saves a custom
+pipeline and its nested segmentation pipeline together.
 
-| Where | Old key | Current key |
-| --- | --- | --- |
-| Training YAML, `model.init_args.model` for `EncoderDecoderConfig` | `weights` | `encoder_weights` |
-| Training YAML, `data.init_args` | `rasters` | `raster_columns` |
-| Training YAML, `data.init_args` | `preprocessor` | `preprocessing_steps` |
-| Training YAML, `data.init_args` | `ingestor.inputs` | `ingestor.products`, keyed by raster name |
-| `Sentinel1RTC.init_args` in training YAML or a release's `config.json` | `provider: planetary_computer` | Remove `provider` for Sentinel-1 RTC. Keep the provider on Sentinel-2 products. |
-| Preprocessing steps | `raster_names` | `targets` for updates, `inputs` and `output` for Stack |
-| DataModule and predictor | `cloud_mask` | `invalid_mask`, with True for invalid pixels |
-| `RegressionHead` arguments in a training config or `model/config.json` | `units` | `shared_unit` |
+Inspect `pipeline.to_config()` before saving. A model using
+`ModelHubMixin` named `model` stores its weights at the root. Additional
+Hub models and nested pipelines, including lists of them, save their own
+files in numbered subdirectories. Load the outer workflow with
+`AutoPipeline.from_pretrained` to restore the components together.
 
-In a release, edit `preprocessor.init_args.steps`. In a training config,
-edit `preprocessing_steps`. Put the acquisition bands on each product
-and list the model bands in `SelectBands` for both file and region runs.
-Omit the ingestor for supplied-only files. Add `MaskAndScale` for inputs
-that used `decode: true`. Move grid alignment and compositing into the
-ordered steps, before filling gaps and stacking channels.
+Use importable classes for the pipeline and its components. Annotate
+nested stages with their types. For ordinary preprocessing steps and products,
+store constructor arguments under matching attribute names or provide
+`to_config()` with their constructor arguments. Pipeline subclasses capture
+their own arguments automatically. Keep execution settings on `__call__` so
+each run can choose a device or batch size.
 
-For each previous mask, request the required measurements and add a
-[mask step](pipeline.md#leave-clouds-out-of-the-prediction) before dropping
-the relevant bands. Preserve the old daily grouping explicitly with
-`groupby: solar_day` when required. Compare the prepared inputs on a known
-scene before releasing the new configuration.
-
-Keep `weights` on the encoder itself and `RegressionPredictor.units` as a
-list with one unit per output variable. The head's `shared_unit` is a
-single string or `null`.
-
-### Restore an older segmentation checkpoint
-
-If the checkpoint still loads and only the DataModule argument names
-changed, pass the original column names and recreate the steps in order.
-This example uses a single `image` column and four Sentinel-2 bands.
-
-```python title="With a trusted checkpoint from supervised segmentation"
-import geosave as gs
-from geosave.ml import FillMissing, Ingestor, MaskAndScale, SelectBands, Stack
-from geosave.ml.torch.tasks.segmentation.supervised import SemSegDataModule, SemSegModule
-
-checkpoint = "path/to/older.ckpt"
-module = SemSegModule.load_from_checkpoint(checkpoint, weights_only=False)
-
-bands = ["B02", "B03", "B04", "B08"]
-image = gs.products.Sentinel2L2A(bands=bands, groupby="solar_day")
-
-steps = [
-    SelectBands(bands, targets=["image"]),
-    MaskAndScale(targets=["image"]),
-    FillMissing(value=0.0, targets=["image"]),
-    Stack(inputs=["image"], output="image", dtype="float32"),
-]
-
-data = SemSegDataModule.load_from_checkpoint(
-    checkpoint,
-    weights_only=False,
-    raster_columns=["image"],
-    ingestor=Ingestor(products={"image": image}),
-    preprocessing_steps=steps,
-)
-
-pipeline = data.create_pipeline(module.model)
-pipeline.save_pretrained("landcover-s2-migrated")
-```
-
-Older releases with `pipeline.yaml` and a top-level `model.safetensors`
-need a fresh export. If the checkpoint references a retired Python class,
-use the original environment to export the model state and training
-settings. Rebuild the same architecture and stages in the current version,
-load the state with `strict=True`, and save the pipeline in a new directory.
-Check the band order, chip size, overlap and class map against the old
-release and compare predictions on the same raster before switching over.
-
-### Load an older regression chain
-
-Regression heads and the Granite biomass model now name their output
-`estimates`. A chain that ends with either module can use that default.
-If a downstream module still reads `logits`, the old name can appear as an
-unexpected argument in `model.inputs`. In a copy of `model/config.json`,
-add `"outputs": ["logits"]` to the producing module alongside its `name` or
-`class_path`. This preserves that connection. For a new chain use
-`"inputs": ["estimates"]` on the consuming module.
-
-For a module that instantiates `DenseHead` directly, rename
-`init_args.num_classes` to `init_args.out_channels`. Its default output is
-`raw_outputs`. Keep `num_classes` on `SegmentationHead` and `variables` on
-`RegressionHead`. These configuration edits leave the weights unchanged.
+A warning about `__main__` means another process may be unable to import a
+class. Put the implementation in an importable module and update its
+`class_path` in `config.json` or rebuild the release using the imported class.
+Input data and execution settings stay outside the recipe.
 
 ## Release a custom model
 
-Build a [model chain](models.md#compose-a-chain) with
-`ModelChain.from_config` so it has the recipe needed to reload the weights.
-The saved recipe sets `pretrained` to false for GeoSave encoders, so loading
-uses the released weights without downloading the original encoder weights.
+Training and prediction use a [Model](models.md#compose-live-modules)
+assembled from `Module` instances. The model reads constructor
+arguments from each module and saves the complete sequence's weights.
+Modules that load upstream checkpoints set `pretrained=False` in their
+reconstruction recipes so loading uses the saved weights.
 
-For a [third-party model](models.md#use-a-third-party-model), put it in a
-chain with named inputs and outputs to use the built-in dense predictors.
-They read the chain's pixel inputs and context. A custom predictor can
-support another model class that implements the Hugging Face
-`ModelHubMixin`, such as a PyTorch model inheriting `PyTorchModelHubMixin`.
+Wrap an importable [third-party network](models.md#use-a-third-party-model)
+with `Module.wrap`. Check that each pixel input matches a raster
+produced by the preprocessor.
+
+```python
+from geosave.ml.torch import Model
+from geosave.ml.torch.models.modules import SmallCNN
+
+model = Model({"encoder": SmallCNN(in_channels=4)})
+assert model.in_keys == ["image"]
+assert not model.context
+```
+
+Prithvi-TL declares readers for `centroid`, `year` and `day_of_year`.
+The model exposes them through `model.context`.
+The pipeline derives these tensors from each chip at prediction time.
+Verify that the prepared raster names and context keys together match
+`model.in_keys` before saving the release.
 
 Use public paths such as `geosave.ml.Stack` and
-`geosave.ml.torch.SegmentationPredictor` in configurations. Make custom
+`geosave.ml.torch.SegmentationPipeline` in configurations. Make custom
 classes importable wherever the release loads. The release stores their
 configuration and the model's weights, so distribute your Python code
 alongside it.

@@ -1,0 +1,22 @@
+:host { position: relative; color: var(--mui-palette-text-primary); }
+div { position: absolute; inset: 0; overflow: auto; }
+table { width: 100%; border-spacing: 0; font-variant-numeric: tabular-nums; }
+th, td {
+    padding: 4px 8px;
+    border-bottom: 1px solid var(--mui-palette-divider);
+    text-align: right;
+}
+th {
+    position: sticky;
+    top: 0;
+    background: var(--mui-palette-background-paper);
+    color: var(--mui-palette-text-secondary);
+    font-weight: 600;
+}
+:is(th, td):is(:first-child, :last-child) { text-align: left; }
+td:last-child { overflow-wrap: anywhere; }
+tbody tr, button { cursor: pointer; }
+tbody tr:hover { background: var(--mui-palette-action-hover); }
+tr:has([aria-current]) { background: var(--mui-palette-action-selected); }
+button { padding: 0; border: 0; background: none; text-align: left; font: inherit; color: inherit; }
+button[aria-current] { font-weight: 600; color: var(--mui-palette-primary-main); }

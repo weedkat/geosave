@@ -35,7 +35,7 @@ preview
 ```
 
 [Save and check the GeoTIFF](get-started/quickstart.md#save-and-reopen)
-or [compare the layers on an interactive map](guides/explore.md#compare-two-rasters).
+or [explore the layers on an interactive map](guides/explore.md#work-with-multiple-layers).
 
 ## Choose a workflow
 
@@ -44,11 +44,11 @@ or [compare the layers on an interactive map](guides/explore.md#compare-two-rast
 | A place and dates | [Find imagery](guides/find-imagery.md) and [prepare bands on a common grid](guides/prepare-imagery.md). |
 | Your own files | [Open rasters and vectors](guides/read-write.md), [publish a searchable STAC catalog](guides/catalogs.md) or [serve a map](guides/explore.md#serve-a-map-for-your-team). |
 | A trained pipeline | [Predict over a region](guides/pipeline.md#predict-over-a-region) or [supply local imagery](guides/pipeline.md#use-imagery-you-already-have). [Inspect the inputs](guides/pipeline.md#inspect-the-inputs-and-reuse-the-model) to reuse `pipeline.model`. |
-| Images and labels | [Try one training step on the CPU](guides/train.md#train-on-the-sample-pair). Then [pair your own files](guides/training-data.md) for supervised segmentation or add unlabelled images with [FixMatch](guides/train.md#train-with-fixmatch). |
-| Images and measurements | [Train a regression model](guides/train.md#train-a-regression-model) to estimate a continuous quantity such as canopy height. |
+| Images and labels | [Try one training step on the CPU](guides/train.md#train-on-the-sample-pair). Then [pair your own files](guides/training-data.md) for supervised segmentation or add unlabelled images with [FixMatch](reference/tasks.md#segmentationfixmatch). |
+| Images and measurements | [Train a regression model](reference/tasks.md#regressionsupervised) to estimate a continuous quantity such as canopy height. |
 | A model of your own | [Compose modules](guides/models.md), [customize training](guides/develop.md) and [release a pipeline](guides/release.md) locally or on the Hugging Face Hub. |
 
-Browse [guides by task](guides/index.md), [run the example notebooks](examples.md)
+Browse [guides by task](guides/index.md), [read the worked examples](examples.md)
 or [trace a workflow through the source and tests](walkthrough.md).
 
 GeoSave is in alpha. [Match your installation](get-started/install.md) to

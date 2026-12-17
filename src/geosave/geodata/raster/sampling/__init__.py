@@ -1,1 +1,1 @@
-"""Group observations into temporal samples, cut chips and merge dense predictions."""
+"""Group observations by time, cut spatial chips and merge dense predictions."""

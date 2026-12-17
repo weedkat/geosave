@@ -36,6 +36,7 @@ def configure_gdal(
     aws_s3_endpoint: str | None = None,
     aws_virtual_hosting: bool | None = None,
     aws_https: bool | None = None,
+    gdal_cachemax: int | str | None = None,
     gdal_disable_readdir_on_open: bool | Literal["EMPTY_DIR"] | None = None,
     gdal_http_max_retry: int | None = None,
     gdal_http_retry_delay: float | None = None,
@@ -46,7 +47,7 @@ def configure_gdal(
     vsi_cache_size: int | None = None,
     omp_num_threads: int | None = None,
 ) -> None:
-    """Set the environment used by remote GDAL-backed raster reads.
+    """Set the environment used by local and remote GDAL-backed raster reads.
 
     This is the single configuration adapter for rasterio and odc-stac
     reads. Settings are process-wide, so call it once during application
@@ -65,6 +66,10 @@ def configure_gdal(
             S3-compatible gateways need.
         aws_https: False reaches an S3-compatible service over plain HTTP,
             as a local one usually is.
+        gdal_cachemax: Decoded raster block cache limit per process. GDAL
+            interprets integers below 100000 as MiB and larger values as bytes.
+            A percentage such as `"5%"` refers to usable RAM. Set this before
+            the first raster read and before starting data loader workers.
         gdal_disable_readdir_on_open: True skips listing a remote folder
             before opening a file in it. `"EMPTY_DIR"` also skips probing
             for sidecar files, which makes remote COG reads far faster but
@@ -96,6 +101,7 @@ def configure_gdal(
         "aws_s3_endpoint": aws_s3_endpoint,
         "aws_virtual_hosting": aws_virtual_hosting,
         "aws_https": aws_https,
+        "gdal_cachemax": gdal_cachemax,
         "gdal_disable_readdir_on_open": gdal_disable_readdir_on_open,
         "gdal_http_max_retry": gdal_http_max_retry,
         "gdal_http_retry_delay": gdal_http_retry_delay,

@@ -1,7 +1,6 @@
 """Supervised segmentation: per-pixel class logits trained on chips and their targets."""
 
 from collections.abc import Callable
-from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -10,132 +9,73 @@ from lightning.pytorch.cli import LRSchedulerCallable, OptimizerCallable
 from lightning.pytorch.utilities.types import OptimizerLRScheduler
 from torch import nn
 
+from geosave.geodata.raster.sampling.merger import RasterMerger
 from geosave.ml.torch.metrics.base import has_updates
-from geosave.ml.torch.metrics.segmentation import SegmentationMetrics
-from geosave.ml.torch.model.chain.chain import ModelChain
+from geosave.ml.torch.metrics.segmentation import (
+    SegmentationMetric,
+    SegmentationMetrics,
+)
+from geosave.ml.torch.models.composition.model import Model
 from geosave.ml.torch.optim.param_groups import group_parameters
 
 if TYPE_CHECKING:
     from .datamodule import SemSegDataModule
 
 
-@dataclass
-class EncoderDecoderConfig:
-    """Settings for building a chain with an encoder, decoder and segmentation head.
-
-    A field left at its default is not passed, so each module keeps its own
-    default. `list_modules()` lists the registered modules and their arguments.
-
-    Args:
-        encoder: Registered encoder name, such as "dinov3".
-        decoder: Registered decoder name, such as "dpt".
-        encoder_weights: The encoder's `weights`; None keeps its default.
-        pretrained: Load the encoder's upstream weights.
-        in_channels: The encoder's input band count; None keeps its default.
-        input_size: Chip side in pixels, for modules that take it; None keeps their defaults.
-        encoder_args: Other encoder arguments, such as Prithvi's `bands`.
-        decoder_args: Decoder arguments.
-
-    Examples:
-        >>> EncoderDecoderConfig("dinov3", "dpt", encoder_weights="vit_large_patch16_dinov3.sat493m", pretrained=True)
-    """
-
-    encoder: str
-    decoder: str
-    pretrained: bool = False
-    in_channels: int | None = None
-    input_size: int | None = None
-    encoder_weights: str | None = None
-    encoder_args: dict[str, Any] = field(default_factory=dict)
-    decoder_args: dict[str, Any] = field(default_factory=dict)
-
-    def build(self, num_classes: int) -> ModelChain:
-        """Return the chain `encoder -> decoder -> segmentation head` with `num_classes` logit bands."""
-        encoder_args = dict(self.encoder_args)
-        if self.encoder_weights is not None:
-            encoder_args["weights"] = self.encoder_weights
-        if self.pretrained:
-            encoder_args["pretrained"] = True
-        if self.in_channels is not None:
-            encoder_args["in_channels"] = self.in_channels
-
-        config = {
-            "encoder": {"name": self.encoder, "init_args": encoder_args},
-            "decoder": {"name": self.decoder, "init_args": dict(self.decoder_args)},
-            "head": {"name": "segmentation"},
-        }
-
-        return ModelChain.from_config(
-            config, num_classes=num_classes, input_size=self.input_size
-        )
-
-
 class SemSegModule(LightningModule):
-    """Train a model chain on chips of class IDs: tensors in, logits, loss and metrics out.
+    """Train a segmentation model on chips of class IDs: tensors in, logits, loss and metrics out.
 
     ```text
-    training_step     in   (pixels, context, target, chip_indexes): {input: (batch, band, y, x)}, {name: tensor}, (batch, y, x) class IDs
+    training_step     in   (pixels, context, target): {input: (batch, band, y, x)}, {name: tensor}, (batch, y, x) class IDs
                       out  loss = criterion(model(...), target)
-    validation_step   in   the same, the val chips in order, as the release cuts them
-                      out  chip logits into a merger of the val chipper; a tile sample whose
-                           last chip arrives is scored whole: val_loss and metrics
+    validation_step   in   (pixels, context, chip_indexes) in spatial order
+                      out  merge chip logits on the source grid and score the whole
+                           group when its last chip arrives (val_loss and metrics)
     test              alike, on the test tiles
     ```
 
     Each training batch must contain at least one labelled pixel.
-    Each evaluation epoch uses the predictor's merger for chip logits.
+    Each evaluation epoch uses a separate merger for chip logits.
     The Dataset supplies the full target when a source is complete.
-    Model metrics precede the release's invalid masking and confidence thresholds.
+    Evaluation and prediction use the same merged logits.
 
     Args:
-        model: An encoder and decoder configuration for segmentation, or a
-            model chain built in Python, where a third-party model joins as
-            a `ModuleSpec`.
-        num_classes: Logit bands, one per class of the DataModule predictor's `class_map`.
+        model: A `Model` consuming named rasters and derived context.
+            Keep third-party networks inside a `Module`.
+        num_classes: Logit bands, one per class of the DataModule's `class_map`.
         nodata: Class ID of target pixels without a class, as the DataModule
             marks them; the loss and metrics skip it.
-        criterion: Loss class, called with `ignore_index=nodata`.
-        optimizer: Optimizer class and arguments. Its arguments are the
-            options of every parameter `param_groups` does not match.
-        param_groups: Optimizer options by glob over parameter names, as
-            `group_parameters` takes them.
-        lr_scheduler: Scheduler class and arguments; None keeps the learning rate.
-        metrics: Metric names, such as `iou_macro`; None selects the defaults.
+        criterion: Loss constructor called with `ignore_index=nodata`.
+            Defaults to `torch.nn.CrossEntropyLoss`.
+        optimizer: Optimizer class or configured callable, such as
+            `partial(torch.optim.AdamW, lr=1e-4)`. Defaults to AdamW
+            with a learning rate of 0.001.
+        param_groups: Override optimizer options by glob on parameter names.
+            The first matching pattern wins. Unmatched parameters use the
+            optimizer defaults. For example, `[{"params": "module.encoder.*", "lr": 1e-4}]`
+            sets the encoder learning rate. Use `"requires_grad": False`
+            to freeze a group.
+        lr_scheduler: Scheduler constructor called with the optimizer.
+            Omit to keep the learning rate fixed.
+        metrics: Names to score during training, validation and testing.
+            None or an empty list selects `iou_macro`, `iou_per_class`,
+            `accuracy_micro` and `f1_macro`. Other choices are `accuracy_macro`,
+            `f1_per_class`, `precision_macro` and `recall_macro`.
 
-    Attributes:
-        model: The model chain.
+    Raises:
+        TypeError: The supplied network is missing the GeoSave `Model` interface.
+        ValueError: The nodata value is a class ID.
 
     Examples:
-        # LightningCLI YAML:
-        model:
-          class_path: geosave.ml.torch.tasks.segmentation.supervised.SemSegModule
-          init_args:
-            model:
-              encoder: dinov3
-              decoder: dpt
-              encoder_weights: vit_large_patch16_dinov3.sat493m
-              pretrained: true
-              in_channels: 4
-              input_size: 224
-            num_classes: 2
-            nodata: 255
-            optimizer:
-              class_path: torch.optim.AdamW
-              init_args: {lr: 0.001}
-
-        # Python:
-        >>> module = SemSegModule(EncoderDecoderConfig("small_cnn", "unet", in_channels=4), num_classes=2, nodata=255)
+        >>> import geosave as gs
+        >>> model = gs.create_torch_model("segmentation", num_classes=2, in_channels=4)
+        >>> module = SemSegModule(model, num_classes=2, nodata=255)
         >>> trainer.fit(module, datamodule=data)
-
-        # A third-party model, as the chain's one module:
-        >>> unet = smp.Unet("resnet34", in_channels=4, classes=2)
-        >>> chain = ModelChain(model=ModuleSpec(unet, inputs=("image",), outputs=("logits",)))
-        >>> module = SemSegModule(chain, num_classes=2, nodata=255)
     """
 
     def __init__(
         self,
-        model: EncoderDecoderConfig | ModelChain,
+        model: Model,
         num_classes: int,
         *,
         nodata: int,
@@ -143,15 +83,22 @@ class SemSegModule(LightningModule):
         optimizer: OptimizerCallable = torch.optim.AdamW,
         param_groups: list[dict[str, Any]] | None = None,
         lr_scheduler: LRSchedulerCallable | None = None,
-        metrics: list[str] | None = None,
+        metrics: list[SegmentationMetric] | None = None,
     ) -> None:
         super().__init__()
-        self.save_hyperparameters()
+        if not isinstance(model, Model):
+            raise TypeError(
+                "Expected a geosave.ml.torch.Model. Use Module.wrap for a PyTorch network."
+            )
+
+        # Python supplies a live network. LightningCLI supplies a constructor
+        # recipe in the checkpoint hyperparameters, which can be saved safely.
+        self.save_hyperparameters(ignore="model")
+        if "_instantiator" in self.hparams:
+            self.save_hyperparameters("model")
 
         if nodata in range(num_classes):
             raise ValueError(f"nodata {nodata} is a class ID")
-        if isinstance(model, EncoderDecoderConfig):
-            model = model.build(num_classes)
 
         self.model = model
         self.num_classes = num_classes
@@ -169,11 +116,12 @@ class SemSegModule(LightningModule):
         self.test_metrics = task_metrics.clone(prefix="test_")
 
     def forward(self, **inputs: torch.Tensor) -> torch.Tensor:
+        context = self.model.context
+        pixels = next(tensor for key, tensor in inputs.items() if key not in context)
         logits = self.model(**inputs)
         if not isinstance(logits, torch.Tensor) or not logits.is_floating_point():
             raise TypeError("segmentation requires one floating tensor of logits")
 
-        pixels = inputs[self.model.pixel_inputs[0]]
         expected = (pixels.shape[0], self.num_classes, *pixels.shape[-2:])
         if logits.shape != expected:
             raise ValueError(
@@ -182,13 +130,20 @@ class SemSegModule(LightningModule):
         return logits
 
     def training_step(self, batch, batch_idx):
-        pixels, context, target, _ = batch
+        pixels, context, target = batch
 
         logits = self(**pixels, **context)
         loss = self.criterion(logits, target)
 
         self.train_metrics.update(logits, target)
-        self.log("train_loss", loss, prog_bar=True)
+        self.log(
+            "train_loss",
+            loss,
+            on_step=True,
+            on_epoch=True,
+            prog_bar=True,
+            batch_size=target.size(0),
+        )
 
         return loss
 
@@ -204,12 +159,12 @@ class SemSegModule(LightningModule):
         self.val_metrics.reset()
         data = cast("SemSegDataModule", getattr(self.trainer, "datamodule"))
         self.val_dataset = data.val_dataset
-        self.val_merger = data.predictor.create_merger(
-            self.val_dataset.chipper, store=None
+        self.val_merger = RasterMerger(
+            self.val_dataset.chipper, window=data.merge_window, store=None
         )
 
     def validation_step(self, batch, batch_idx):
-        pixels, context, _, chip_indexes = batch
+        pixels, context, chip_indexes = batch
         batch_logits = self(**pixels, **context).float().cpu().numpy()
 
         for chip_index, chip_logits in zip(
@@ -220,7 +175,7 @@ class SemSegModule(LightningModule):
                 continue
 
             source_logits = torch.from_numpy(self.val_merger.merge(source_index))
-            target = self.val_dataset.read_target(source_index)
+            target = self.val_dataset.targets[source_index].gs.to_tensor()
             if (target == self.nodata).all():
                 continue
 
@@ -250,12 +205,12 @@ class SemSegModule(LightningModule):
         self.test_metrics.reset()
         data = cast("SemSegDataModule", getattr(self.trainer, "datamodule"))
         self.test_dataset = data.test_dataset
-        self.test_merger = data.predictor.create_merger(
-            self.test_dataset.chipper, store=None
+        self.test_merger = RasterMerger(
+            self.test_dataset.chipper, window=data.merge_window, store=None
         )
 
     def test_step(self, batch, batch_idx):
-        pixels, context, _, chip_indexes = batch
+        pixels, context, chip_indexes = batch
         batch_logits = self(**pixels, **context).float().cpu().numpy()
 
         for chip_index, chip_logits in zip(
@@ -266,7 +221,7 @@ class SemSegModule(LightningModule):
                 continue
 
             source_logits = torch.from_numpy(self.test_merger.merge(source_index))
-            target = self.test_dataset.read_target(source_index)
+            target = self.test_dataset.targets[source_index].gs.to_tensor()
             if (target == self.nodata).all():
                 continue
 

@@ -6,7 +6,7 @@ state on its own: CF axes, each array's fill value, and member order.
 
 from __future__ import annotations
 
-from collections.abc import Hashable, Mapping, Sequence
+from collections.abc import Sequence
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, TypedDict, Unpack, cast, overload
 
@@ -19,16 +19,8 @@ from odc.geo.xr import xr_coords
 from upath import UPath
 from xarray.core.types import T_Chunks
 
-from geosave.geodata.raster.io.codecs.base import (
-    Codec,
-    decode_dataset,
-    decode_tree,
-    encode_dataset,
-    encode_tree,
-)
-from geosave.geodata.raster.io.codecs.cf import PACKING, PIXELS, SPATIAL_AXES
-from geosave.geodata.raster.io.encoding import check_encoding, split_encoding
-from geosave.geodata.raster.transform.packing import storage_packing
+from geosave.geodata.raster.io.codecs import cf
+from geosave.geodata.raster.io.codecs import zarr as zarr_codec
 from geosave.geodata.raster.utils.rasters import time_coordinates
 from geosave.geodata.utils import storage
 from geosave.typing import StorageOptions, URLPath
@@ -42,8 +34,6 @@ type ZarrChunkSpec = T_Chunks
 
 SUFFIXES = (".zarr",)
 _ZARR_FORMAT = 3
-_VARIABLE_ORDER_ATTR = "zarr_variable_order"
-_GROUP_ORDER_ATTR = "zarr_group_order"
 
 
 class ZarrOpenOptions(TypedDict, total=False):
@@ -89,12 +79,9 @@ class ZarrOpenOptions(TypedDict, total=False):
 class ZarrWriteOptions(TypedDict, total=False):
     """Optional xarray behavior supported when writing Zarr.
 
-    Layout options are absent on purpose: a store holds one raster at its
-    root, in the Zarr format this writer fixes. `region` is absent because this writer fixes `mode`, which it forbids;
-    `write_zarr_region` writes a piece into an existing store.
-
-    Omitted keys use xarray or Zarr defaults, except `consolidated=False`.
-    GeoSave writes Zarr format 3 and supplies per-variable fill encodings.
+    GeoSave writes a complete Dataset or DataTree as a Zarr v3 store.
+    It defaults to `consolidated=False` and supplies per-variable fills.
+    Use `write_zarr_region` to write a piece into an existing store.
 
     Attributes:
         encoding: Variable names mapped to storage settings such as `dtype`,
@@ -114,149 +101,13 @@ class ZarrWriteOptions(TypedDict, total=False):
             it. The current Zarr 3 library warns that this is unimplemented.
     """
 
-    encoding: Mapping[Hashable, Mapping[str, Any]] | Mapping[str, Any]
+    encoding: cf.VariableEncodings
     consolidated: bool | None
     safe_chunks: bool
     align_chunks: bool
     write_empty_chunks: bool | None
     chunkmanager_store_kwargs: dict[str, Any] | None
     synchronizer: Any
-
-
-def record_variable_order(raster: xr.Dataset) -> xr.Dataset:
-    """Write the Dataset's own variable order into its attrs.
-
-    Args:
-        raster: Raster about to be written.
-
-    Returns:
-        Raster with its variable order recorded in storage attrs, or `raster`
-        itself where it holds no variables to order.
-    """
-    if not raster.data_vars:
-        return raster
-    names = [str(name) for name in raster.data_vars]
-    return raster.assign_attrs({_VARIABLE_ORDER_ATTR: names})
-
-
-def restore_variable_order(raster: xr.Dataset) -> xr.Dataset:
-    """Put the variables back in the order the store was written in.
-
-    A Zarr group lists its members in no order, so the written one is read from
-    storage attrs. Variables it does not name trail the ones it does, which is
-    where a variable written by something else ends up.
-
-    Args:
-        raster: Dataset as the store listed it.
-
-    Returns:
-        Dataset holding the same variables, ordered as written and without
-        the order attr, or `raster` itself where the store names no order.
-    """
-    order = raster.attrs.get(_VARIABLE_ORDER_ATTR)
-    if order is None:
-        return raster
-    named = [name for name in order if name in raster.data_vars]
-    trailing = [name for name in raster.data_vars if name not in named]
-    ordered = raster[[*named, *trailing]].assign_coords(raster.coords)
-    # The order is restored, so the attr would only leak into other formats.
-    ordered.attrs = dict(raster.attrs)
-    del ordered.attrs[_VARIABLE_ORDER_ATTR]
-    return ordered
-
-
-def encode_fill_value(raster: xr.Dataset) -> xr.Dataset:
-    """State each variable's absent value as its Zarr array's own fill value.
-
-    A Zarr array carries a fill value of its own, defaulting to zero, and that
-    is what a GDAL reader masks on. The CF `_FillValue` attr rides alongside
-    for a CF reader but is not read as the array's own.
-
-    Args:
-        raster: Raster about to be written.
-
-    Returns:
-        Shallow copy whose variables declaring an absent value carry it as
-        `encoding["fill_value"]`; the others leave Zarr its default.
-
-    Examples:
-        >>> encode_fill_value(raster).red.encoding["fill_value"]
-        0
-    """
-    encoded = raster.copy(deep=False)
-
-    for variable in encoded.data_vars.values():
-        packing = storage_packing(variable)
-        if packing is not None and packing.nodata is not None:
-            variable.encoding["fill_value"] = packing.nodata
-
-    return encoded
-
-
-FILL_VALUE = Codec(encode_fill_value)
-VARIABLE_ORDER = Codec(record_variable_order, restore_variable_order)
-
-# Time cells stay start/end coordinates; Zarr stores datetimes as they are.
-CODECS = (FILL_VALUE, PACKING, SPATIAL_AXES, VARIABLE_ORDER)
-
-
-def _with_fill_values(
-    variables: Mapping[Hashable, xr.Variable], encoding: Mapping[Any, Any]
-) -> dict[Hashable, Any]:
-    """Keep each array's fill when xarray replaces a named variable's encoding."""
-    result = dict(encoding)
-    for name, settings in encoding.items():
-        stored = variables[name].encoding
-        if "fill_value" in stored:
-            result[name] = {"fill_value": stored["fill_value"], **settings}
-    return result
-
-
-def record_group_order(tree: xr.DataTree) -> xr.DataTree:
-    """Write each node's child order into its attrs.
-
-    A Zarr group lists its subgroups in no order either.
-
-    Args:
-        tree: Tree about to be written.
-
-    Returns:
-        Copy whose nodes with children name them, in order, in storage attrs.
-    """
-    recorded = tree.copy()
-    for node in recorded.subtree:
-        if node.children:
-            node.attrs[_GROUP_ORDER_ATTR] = list(node.children)
-    return recorded
-
-
-def restore_group_order(tree: xr.DataTree) -> xr.DataTree:
-    """Put every node's children back in the order the store was written in.
-
-    Children the stored order does not name trail the ones it does.
-
-    Args:
-        tree: Tree as the store listed it.
-
-    Returns:
-        Tree of the same groups, ordered as written and without the order attrs.
-    """
-    nodes: dict[str, xr.Dataset] = {}
-    _restore_node(tree, nodes)
-    return xr.DataTree.from_dict(nodes)
-
-
-def _restore_node(node: xr.DataTree, nodes: dict[str, xr.Dataset]) -> None:
-    """Add `node`, then its descendants in written order, to `nodes`."""
-    dataset = node.to_dataset(inherit=False)
-    order = dataset.attrs.pop(_GROUP_ORDER_ATTR, [])
-    nodes[node.path] = dataset
-    names = [name for name in order if name in node.children]
-    for name in node.children:
-        if name not in names:
-            names.append(name)
-    for name in names:
-        _restore_node(node.children[name], nodes)
 
 
 @overload
@@ -313,7 +164,7 @@ def write_zarr(
 
     Raises:
         FileExistsError: The destination exists and overwrite is false.
-        KeyError: An encoding names no variable of the raster.
+        KeyError: An encoding key does not match a stored variable.
         ValueError: The destination does not end in `.zarr`.
 
     Examples:
@@ -323,13 +174,15 @@ def write_zarr(
     store = storage.create_upath(destination, storage_options)
     storage.check_destination(store, SUFFIXES, overwrite=overwrite)
 
-    encoding = write_options.get("encoding")
-    check_encoding(raster.variables, encoding)
-    encoded = encode_dataset(raster, CODECS, encoding=encoding)
-    if encoding:
-        write_options["encoding"] = _with_fill_values(encoded.variables, encoding)
+    encoding = write_options.get("encoding") or {}
+    group = zarr_codec.encode_group(raster, encoding)
+    cf.reject_unmatched_encodings(set(encoding).difference(group.variables))
 
-    write = partial(_store, encoded, store, overwrite=overwrite, **write_options)
+    write_options["encoding"] = cf.encodings_for_group(group, encoding)
+    write = partial(
+        _write_zarr_store, group, store, overwrite=overwrite, **write_options
+    )
+
     return storage.defer(write, compute=compute)
 
 
@@ -387,7 +240,7 @@ def write_zarr_tree(
 
     Raises:
         FileExistsError: The destination exists and overwrite is false.
-        KeyError: An encoding names no variable of the tree.
+        KeyError: An encoding key does not match a variable in any group.
         ValueError: The destination does not end in `.zarr`.
 
     Examples:
@@ -397,24 +250,33 @@ def write_zarr_tree(
     store = storage.create_upath(destination, storage_options)
     storage.check_destination(store, SUFFIXES, overwrite=overwrite)
 
-    encoding = write_options.get("encoding")
-    encoded = encode_tree(tree, CODECS, encoding=encoding)
-    encoded = record_group_order(encoded)
-    if encoding:
-        grouped = split_encoding(encoded, encoding)
-        for node in encoded.subtree:
-            grouped[node.path] = _with_fill_values(node.variables, grouped[node.path])
-        write_options["encoding"] = grouped
+    encoding = write_options.get("encoding") or {}
+    unmatched = set(encoding)
+    groups = {}
+    encoding_by_group = {}
 
+    for node in tree.subtree:
+        group = zarr_codec.encode_group(
+            node.to_dataset(inherit=False), encoding, children=list(node.children)
+        )
+        groups[node.path] = group
+
+        encoding_by_group[node.path] = cf.encodings_for_group(group, encoding)
+        unmatched.difference_update(encoding_by_group[node.path])
+
+    cf.reject_unmatched_encodings(unmatched)
+
+    write_options["encoding"] = encoding_by_group
     write = partial(
-        _store,
-        encoded,
+        _write_zarr_store,
+        xr.DataTree.from_dict(groups),
         store,
         overwrite=overwrite,
         # A group's grid mapping must sit in that group for its CF decoding.
         write_inherited_coords=True,
         **write_options,
     )
+
     return storage.defer(write, compute=compute)
 
 
@@ -460,6 +322,7 @@ def create_zarr(
 
     height, width = geobox.shape
     whole = xr.Dataset(coords=xr_coords(geobox, always_yx=True), attrs=raster.attrs)
+
     # The axes are stated as the piece states them, over the whole grid.
     whole["y"].attrs = dict(raster["y"].attrs)
     whole["x"].attrs = dict(raster["x"].attrs)
@@ -468,14 +331,15 @@ def create_zarr(
             # The deferred pixel write below also skips lazy coordinates.
             whole.coords[name] = coord.variable.compute()
 
+    bands = {}
     for name, variable in raster.data_vars.items():
         shape = (*variable.shape[:-2], height, width)
         stored_chunks = (*variable.shape[:-2], chunks, chunks)
         # Lazy and never computed: only the array's shape and dtype are stored.
         pixels = dask.array.zeros(shape, dtype=variable.dtype, chunks=stored_chunks)
-        whole[name] = (variable.dims, pixels, variable.attrs)
+        bands[name] = xr.Variable(variable.dims, pixels, variable.attrs)
 
-    encoded = encode_dataset(whole, CODECS)
+    encoded = zarr_codec.encode_group(whole.assign(bands), {})
     encoded.to_zarr(
         str(store),
         mode="w" if overwrite else "w-",
@@ -484,6 +348,7 @@ def create_zarr(
         consolidated=False,
         compute=False,
     )
+
     return store.absolute()
 
 
@@ -571,7 +436,7 @@ def find_axis_slice(
     return slice(start, stop)
 
 
-def _store(
+def _write_zarr_store(
     encoded: xr.Dataset | xr.DataTree, store: UPath, *, overwrite: bool, **options: Any
 ) -> UPath:
     """Hand an encoded raster or tree to xarray's Zarr writer.
@@ -622,6 +487,7 @@ def open_zarr(
     options: dict[str, Any] = dict(open_options)
     options.setdefault("consolidated", False)
     options.setdefault("decode_coords", "all")
+
     store = storage.create_upath(source, storage_options)
     stored = xr.open_dataset(
         str(store),
@@ -634,14 +500,15 @@ def open_zarr(
         storage_options=dict(store.storage_options) or None,
         **options,
     )
+
     try:
         decode = mask_and_scale and options.get("decode_cf") is not False
-        opened = decode_dataset(stored, (PIXELS, *CODECS) if decode else CODECS)
+        opened = zarr_codec.decode_group(stored, mask_and_scale=decode)
 
-        opened.attrs.pop(_GROUP_ORDER_ATTR, None)
         opened.encoding["source"] = str(store.absolute())
         if opened is not stored:
             opened.set_close(stored.close)
+
         return cast("Dataset", opened)
     except BaseException:
         stored.close()
@@ -676,6 +543,7 @@ def open_zarr_tree(
     options: dict[str, Any] = dict(open_options)
     options.setdefault("consolidated", False)
     options.setdefault("decode_coords", "all")
+
     store = storage.create_upath(source, storage_options)
     stored = xr.open_datatree(
         str(store),
@@ -685,12 +553,14 @@ def open_zarr_tree(
         storage_options=dict(store.storage_options) or None,
         **options,
     )
+
     try:
         decode = mask_and_scale and options.get("decode_cf") is not False
-        decoded = decode_tree(stored, (PIXELS, *CODECS) if decode else CODECS)
+        groups = zarr_codec.iter_decoded_groups(stored, mask_and_scale=decode)
 
-        opened = restore_group_order(decoded)
+        opened = xr.DataTree.from_dict(dict(groups))
         opened.set_close(stored.close)
+
         return cast("DataTree", opened)
     except BaseException:
         stored.close()

@@ -1,4 +1,4 @@
-"""Deliver map updates to VS Code notebooks, whose widget renderer garbles binary buffers.
+"""Load Explorer resources and deliver map updates in VS Code notebooks.
 
 jupyter_bokeh sends each array of a document patch as a separate binary
 buffer. VS Code's notebook widget renderer garbles those buffers, so data that
@@ -6,7 +6,7 @@ changes after the first render (a checked row's outline, raster tiles after a
 pan) arrives with inconsistent column lengths and never draws. Browsers,
 JupyterLab and served pages decode the same buffers correctly.
 
-Remove this module once jupyter_bokeh or vscode-jupyter delivers buffers.
+Remove the inline array workaround once jupyter_bokeh or vscode-jupyter delivers buffers.
 """
 
 from __future__ import annotations
@@ -49,14 +49,19 @@ def send_patch_with_inline_arrays(
     self.send({"msg": "patch", "payload": message.content_json})
 
 
-def send_inline_arrays_in_vscode() -> None:
-    """Make jupyter_bokeh widgets send inline arrays when running in VS Code.
-
-    Detects VS Code as Panel does, by its environment variables.
-    """
+def prepare_vscode_notebook() -> None:
+    """Load the widget runtime in the Explorer cell and inline array updates."""
     if "VSCODE_PID" not in os.environ and "VSCODE_CWD" not in os.environ:
         return
 
+    import holoviews as hv
+    import panel as pn
+    from holoviews.plotting import Renderer
     from jupyter_bokeh.widgets import BokehModel
+
+    # After a plot, pn.extension sends only plugins. VS Code can discard the
+    # earlier output, leaving those plugins without Bokeh or Panel.
+    if hv.extension._loaded and Renderer.notebook_context:
+        Renderer.load_nb(inline=pn.config.inline)
 
     BokehModel._document_patched = send_patch_with_inline_arrays

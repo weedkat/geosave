@@ -1,12 +1,13 @@
-"""PyTorch: the model chain and its modules, the predictors that run it, and Lightning training.
+"""PyTorch: TensorDict models, task pipelines, and Lightning training.
 
 Public names load on first use, so importing this package pays for neither
 Transformers, Kornia nor Lightning. Each training method's classes are
 imported from `geosave.ml.torch.tasks.<task>.<method>` and the model modules
-from `geosave.ml.torch.model.modules`. A workspace's `main.py` runs LightningCLI.
+from `geosave.ml.torch.models.modules`.
+A workspace's `main.py` runs LightningCLI.
 
 Examples:
-    >>> from geosave.ml.torch import ModelChain, SegmentationPredictor, list_modules
+    >>> from geosave.ml.torch import Model, SegmentationPipeline, list_modules
     >>> from geosave.ml.torch import ImageAugmenter, SegmentationMetrics
 """
 
@@ -14,47 +15,70 @@ from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from geosave.ml.pipeline.prediction.torch.classification import (
-        ClassificationPredictor,
-    )
-    from geosave.ml.pipeline.prediction.torch.dense import DensePredictor
-    from geosave.ml.pipeline.prediction.torch.detection import DetectionPredictor
-    from geosave.ml.pipeline.prediction.torch.regression import RegressionPredictor
-    from geosave.ml.pipeline.prediction.torch.segmentation import (
-        SegmentationPredictor,
-    )
-
     from .criterion.ohem import ProbOhemCrossEntropy2d
     from .metrics.base import TaskMetrics
     from .metrics.classification import ClassificationMetrics
     from .metrics.regression import RegressionMetrics
     from .metrics.segmentation import SegmentationMetrics
-    from .model.chain.catalog import list_modules
-    from .model.chain.chain import ModelChain
-    from .model.chain.config import ModuleConfig
-    from .model.chain.published import Published
-    from .model.chain.registry import MODULES, Registry
-    from .model.chain.spec import ModuleSpec
+    from .models.catalog import (
+        ModuleInfo,
+        describe_module,
+        list_encoder_weights,
+        list_models,
+        list_modules,
+    )
+    from .models.composition.builder import ModelBuilder
+    from .models.composition.model import Model
+    from .models.composition.module import Module
+    from .models.composition.published import Published
+    from .models.factory.classification import create_classification_model
+    from .models.factory.detection import create_detection_model
+    from .models.factory.regression import create_regression_model
+    from .models.factory.segmentation import create_segmentation_model
+    from .models.registry import Registry
     from .optim.param_groups import group_parameters
-    from .transforms.augmenter import DataKey, ImageAugmenter
+    from .pipelines.classification import (
+        ClassificationInput,
+        ClassificationPipeline,
+    )
+    from .pipelines.regression import (
+        RegressionInput,
+        RegressionPipeline,
+    )
+    from .pipelines.segmentation import (
+        SegmentationInput,
+        SegmentationPipeline,
+    )
+    from .transforms.augmenter import (
+        DataKey,
+        ImageAugmenter,
+        create_augmentation_sequence,
+    )
     from .transforms.mixing import CutMix, draw_cutmix_masks
     from .transforms.views import Views, augment_views
 
 _LAZY = {
     # The model
-    "MODULES": ".model.chain.registry",
-    "ModelChain": ".model.chain.chain",
-    "ModuleConfig": ".model.chain.config",
-    "ModuleSpec": ".model.chain.spec",
-    "Published": ".model.chain.published",
-    "Registry": ".model.chain.registry",
-    "list_modules": ".model.chain.catalog",
-    # Predictors that run a model chain in a pipeline
-    "ClassificationPredictor": "geosave.ml.pipeline.prediction.torch.classification",
-    "DensePredictor": "geosave.ml.pipeline.prediction.torch.dense",
-    "DetectionPredictor": "geosave.ml.pipeline.prediction.torch.detection",
-    "RegressionPredictor": "geosave.ml.pipeline.prediction.torch.regression",
-    "SegmentationPredictor": "geosave.ml.pipeline.prediction.torch.segmentation",
+    "Model": ".models.composition.model",
+    "Module": ".models.composition.module",
+    "ModelBuilder": ".models.composition.builder",
+    "Published": ".models.composition.published",
+    "Registry": ".models.registry",
+    "ModuleInfo": ".models.catalog",
+    "describe_module": ".models.catalog",
+    "list_encoder_weights": ".models.catalog",
+    "list_models": ".models.catalog",
+    "list_modules": ".models.catalog",
+    "create_segmentation_model": ".models.factory.segmentation",
+    "create_regression_model": ".models.factory.regression",
+    "create_classification_model": ".models.factory.classification",
+    "create_detection_model": ".models.factory.detection",
+    "ClassificationInput": ".pipelines.classification",
+    "ClassificationPipeline": ".pipelines.classification",
+    "RegressionInput": ".pipelines.regression",
+    "RegressionPipeline": ".pipelines.regression",
+    "SegmentationInput": ".pipelines.segmentation",
+    "SegmentationPipeline": ".pipelines.segmentation",
     # Training
     "ClassificationMetrics": ".metrics.classification",
     "CutMix": ".transforms.mixing",
@@ -66,32 +90,42 @@ _LAZY = {
     "TaskMetrics": ".metrics.base",
     "Views": ".transforms.views",
     "augment_views": ".transforms.views",
+    "create_augmentation_sequence": ".transforms.augmenter",
     "draw_cutmix_masks": ".transforms.mixing",
     "group_parameters": ".optim.param_groups",
 }
 
 __all__ = [
-    "MODULES",
     "ClassificationMetrics",
-    "ClassificationPredictor",
+    "ClassificationInput",
+    "ClassificationPipeline",
     "CutMix",
     "DataKey",
-    "DensePredictor",
-    "DetectionPredictor",
     "ImageAugmenter",
-    "ModelChain",
-    "ModuleConfig",
-    "ModuleSpec",
+    "Model",
+    "ModelBuilder",
+    "Module",
+    "ModuleInfo",
     "ProbOhemCrossEntropy2d",
     "Published",
     "Registry",
     "RegressionMetrics",
-    "RegressionPredictor",
+    "RegressionInput",
+    "RegressionPipeline",
     "SegmentationMetrics",
-    "SegmentationPredictor",
+    "SegmentationInput",
+    "SegmentationPipeline",
     "TaskMetrics",
     "Views",
     "augment_views",
+    "describe_module",
+    "list_encoder_weights",
+    "list_models",
+    "create_augmentation_sequence",
+    "create_classification_model",
+    "create_detection_model",
+    "create_regression_model",
+    "create_segmentation_model",
     "draw_cutmix_masks",
     "group_parameters",
     "list_modules",

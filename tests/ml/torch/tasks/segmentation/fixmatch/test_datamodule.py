@@ -2,6 +2,7 @@
 
 from types import SimpleNamespace
 
+import kornia.augmentation as K
 import numpy as np
 import pytest
 import torch
@@ -9,7 +10,7 @@ from lightning.pytorch.cli import LightningCLI
 from odc.geo.geobox import GeoBox
 
 import geosave as gs
-from geosave.ml import Pipeline, PipelineData
+from geosave.ml import AutoPipeline
 from geosave.ml.torch.tasks.segmentation.fixmatch import SemSegDataModule, SemSegModule
 from tests.conftest import build_dataset
 from tests.ml.torch.tasks.segmentation.supervised.test_datamodule import (
@@ -21,8 +22,6 @@ from tests.ml.torch.tasks.segmentation.supervised.test_module import (
     write_tiles,
 )
 
-NOISE = [{"name": "RandomGaussianNoise", "init_args": {"std": 0.1, "p": 1.0}}]
-
 
 def build_data(strong_augmentations):
     return SemSegDataModule(
@@ -31,7 +30,7 @@ def build_data(strong_augmentations):
         raster_columns=["image"],
         nodata=255,
         class_map={0: "background", 1: "target"},
-        chipping=gs.Chipping(8),
+        chip_size=8,
         batch_size=2,
         augmentations=FLIP,
         strong_augmentations=strong_augmentations,
@@ -39,18 +38,18 @@ def build_data(strong_augmentations):
 
 
 def test_views_share_the_same_pixels_and_context_before_adding_noise():
-    data = build_data(NOISE)
+    data = build_data([K.RandomGaussianNoise(std=0.1, p=1.0)])
     data.trainer = SimpleNamespace(training=True)  # type: ignore[assignment]
-    pixels, context, target, indexes = build_batch()
+    pixels, context, target = build_batch()
     image = pixels["image"]
     sensors = {"s1": image, "s2": image + 10}
     batch = {
-        "labeled": (pixels, context, target, indexes),
-        "unlabeled": (sensors, context, indexes),
+        "labeled": (pixels, context, target),
+        "unlabeled": (sensors, context),
     }
 
     result = data.on_after_batch_transfer(batch, 0)
-    labeled, _, labels, _ = result["labeled"]
+    labeled, _, labels = result["labeled"]
     torch.testing.assert_close(labeled["image"], image.flip(-1))
     torch.testing.assert_close(labels, target.flip(-1))
 
@@ -67,7 +66,7 @@ def test_views_share_the_same_pixels_and_context_before_adding_noise():
 
 def test_strong_augmentation_must_preserve_geometry():
     with pytest.raises(ValueError, match="geometry"):
-        build_data(FLIP)
+        build_data([K.AugmentationSequential(*FLIP)])
 
 
 def test_fit_uses_an_imagery_only_table_and_releases_a_segmentation_pipeline(tmp_path):
@@ -84,9 +83,9 @@ def test_fit_uses_an_imagery_only_table_and_releases_a_segmentation_pipeline(tmp
     )
     for band in scene.data_vars.values():
         band.attrs["scale_factor"] = np.float32(0.0001)
-    gs.io.write_cog(scene, extra / "unlabeled.tif")
+    scene.gs.to_cog(extra / "unlabeled.tif")
     images = extra / "images.csv"
-    images.write_text("image\nunlabeled.tif\n")
+    images.write_text("image\nunlabeled.tif\nunlabeled.tif\n")
 
     method = "geosave.ml.torch.tasks.segmentation.fixmatch"
     cli = LightningCLI(
@@ -115,9 +114,10 @@ def test_fit_uses_an_imagery_only_table_and_releases_a_segmentation_pipeline(tmp
                     "raster_columns": ["image"],
                     "nodata": 255,
                     "class_map": {0: "low", 1: "high"},
-                    "chipping": {"size": 32, "overlap": 8},
+                    "chip_size": 32,
+                    "chip_overlap": 8,
                     "batch_size": 2,
-                    "preprocessing_steps": [
+                    "preprocessing": [
                         {
                             "class_path": "geosave.ml.SelectBands",
                             "init_args": {
@@ -131,10 +131,19 @@ def test_fit_uses_an_imagery_only_table_and_releases_a_segmentation_pipeline(tmp
                         },
                         {
                             "class_path": "geosave.ml.Stack",
-                            "init_args": {"output": "image", "inputs": ["image"]},
+                            "init_args": {
+                                "output": "image",
+                                "inputs": ["image"],
+                                "dtype": "float32",
+                            },
                         },
                     ],
-                    "strong_augmentations": NOISE,
+                    "strong_augmentations": [
+                        {
+                            "class_path": "kornia.augmentation.RandomGaussianNoise",
+                            "init_args": {"std": 0.1, "p": 1.0},
+                        }
+                    ],
                 },
             },
             "trainer": {
@@ -151,13 +160,13 @@ def test_fit_uses_an_imagery_only_table_and_releases_a_segmentation_pipeline(tmp
         },
     )
     cli.trainer.fit(cli.model, cli.datamodule)
-    pixels, _, _ = cli.datamodule.unlabeled_dataset[0]
+    pixels, _ = cli.datamodule.unlabeled_dataset[0]
     torch.testing.assert_close(pixels["image"][:, 0, 0], torch.tensor([0.2, 0.6]))
 
     metrics = cli.trainer.callback_metrics
     assert torch.isfinite(metrics["val_iou_macro"])
     torch.testing.assert_close(
-        metrics["train_loss"],
+        metrics["train_loss_step"],
         metrics["train_labeled_loss"] + 0.5 * metrics["train_unlabeled_loss"],
     )
 
@@ -174,10 +183,10 @@ def test_fit_uses_an_imagery_only_table_and_releases_a_segmentation_pipeline(tmp
     assert 0 <= scores["test_iou_macro"] <= 1
 
     release = tmp_path / "release"
-    data.create_pipeline(module.model).save_pretrained(release)
-    pipeline = Pipeline.from_pretrained(release, local_files_only=True)
+    AutoPipeline.from_training(module, data).save_pretrained(release)
+    pipeline = AutoPipeline.from_pretrained(release, local_files_only=True)
     scene = gs.open_raster(tmp_path / "image3.tif")
-    prediction = pipeline(PipelineData({"image": scene}), device="cpu").prediction
+    prediction = pipeline(rasters={"image": scene}, device="cpu").class_ids
     assert prediction is not None
-    assert prediction.class_id.gs.geobox == scene.gs.geobox
-    assert prediction.class_id.gs.flags.class_map == {0: "low", 1: "high"}
+    assert prediction.gs.geobox == scene.gs.geobox
+    assert prediction.gs.flags.class_map == {0: "low", 1: "high"}

@@ -10,7 +10,8 @@ import pandas as pd
 import xarray as xr
 from odc.geo.crs import CRS
 
-from geosave.geodata.conventions import TIME_COORDINATE
+from geosave.geodata.conventions import BAND_DIMENSION, TIME_COORDINATE
+from geosave.typing import Raster
 
 # Area a density is stated per, as in "Mg ha-1".
 type AreaUnit = Literal["m2", "ha", "km2"]
@@ -21,7 +22,7 @@ SQUARE_METRES: dict[AreaUnit, float] = {"m2": 1.0, "ha": 1e4, "km2": 1e6}
 
 def zonal_stats(
     features: gpd.GeoDataFrame,
-    raster: xr.Dataset,
+    raster: Raster,
     stats: Sequence[str],
     *,
     per_area: AreaUnit | None,
@@ -29,13 +30,16 @@ def zonal_stats(
     """Project polygons once and summarise each observation in source row order."""
     from exactextract import exact_extract
 
+    if isinstance(raster, xr.DataArray) and BAND_DIMENSION in raster.dims:
+        raster = raster.gs.to_dataset()
+
     crs = raster.odc.crs
     polygons = features.to_crs(crs.wkt)
 
     if per_area is not None:
         stats = _area_weighted_stats(stats, crs)
 
-    def summarize(observation: xr.Dataset) -> pd.DataFrame:
+    def summarize(observation: Raster) -> pd.DataFrame:
         table = cast(
             "pd.DataFrame",
             exact_extract(observation, polygons, stats, output="pandas"),
@@ -43,12 +47,15 @@ def zonal_stats(
         table.index = polygons.index
 
         # exactextract includes band names only for multiple bands.
-        if len(observation.data_vars) == 1:
+        if isinstance(observation, xr.DataArray):
+            if observation.name is not None:
+                table = table.add_prefix(f"{observation.name}_")
+        elif len(observation.data_vars) == 1:
             (band,) = observation.data_vars
             table = table.add_prefix(f"{band}_")
 
         if per_area is not None:
-            totals = table.columns.str.endswith(("_sum", "_count"))
+            totals = table.columns.str.rsplit("_", n=1).str[-1].isin(["sum", "count"])
             table.loc[:, totals] /= SQUARE_METRES[per_area]
 
         return table

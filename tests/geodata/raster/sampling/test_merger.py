@@ -11,7 +11,7 @@ from geosave.geodata.raster.sampling.merger import (
     MergeWindow,
     RasterMerger,
 )
-from tests.geodata.raster.sampling.conftest import GRID, build_scene, build_tree
+from tests.geodata.raster.sampling.conftest import GRID, build_scene
 from tests.geodata.raster.sampling.test_chipper import SMALL_GRID
 
 
@@ -45,7 +45,7 @@ def merge_scores(
 
 def read_last_date(chip):
     """Stand in for a model: return the bands of the chip's last date."""
-    return chip["image"].to_dataset().isel(time=-1).gs.to_numpy()
+    return chip.isel(time=-1).gs.to_numpy()
 
 
 @pytest.mark.parametrize(
@@ -60,8 +60,8 @@ def read_last_date(chip):
 def test_shuffled_chips_merge_back_to_each_raster(mode, window):
     even_grid = GRID[0:8, 0:8]
     rasters = [
-        *gs.iter_samples([build_tree(even_grid)], "MS", size=2),
-        build_tree(SMALL_GRID),
+        *gs.iter_temporal([build_scene(even_grid)], "MS", size=2),
+        build_scene(SMALL_GRID),
     ]
     chipper = RasterChipper(rasters, size=4, overlap=2, mode=mode)
 
@@ -77,7 +77,7 @@ def test_shuffled_chips_merge_back_to_each_raster(mode, window):
     assert sorted(merged) == list(range(len(rasters)))
     for source_index, raster in enumerate(rasters):
         scores = merged[source_index]
-        expected = raster["image"].to_dataset().isel(time=-1).gs.to_numpy()
+        expected = raster.isel(time=-1).gs.to_numpy()
         assert isinstance(scores, np.ndarray)
         assert scores.dtype == "float32"
         assert scores.shape == (2, *raster.gs.geobox.shape)
@@ -233,3 +233,19 @@ def test_a_staged_merger_refuses_an_existing_store(tmp_path):
         RasterMerger(chipper, store=tmp_path).add(
             0, chip_scores(chipper.locations[0], 4)
         )
+
+
+def test_merge_batch_returns_grids_as_their_last_chips_arrive():
+    wide = build_scene(GRID[:4, :8], times=None)
+    small = build_scene(GRID[:4, :4], times=None)
+    chipper = RasterChipper([wide, small], size=4)
+    merger = RasterMerger(chipper)
+    left, right, single = np.arange(48, dtype="float32").reshape(3, 1, 4, 4)
+
+    assert merger.merge_batch([1], right[None]) == []
+    first, second = merger.merge_batch([2, 0], np.stack([single, left]))
+
+    assert first.gs.geobox == small.gs.geobox
+    np.testing.assert_array_equal(first, single)
+    assert second.gs.geobox == wide.gs.geobox
+    np.testing.assert_array_equal(second, np.concatenate([left, right], axis=-1))

@@ -1,8 +1,7 @@
 """Open and write GeoParquet vector files.
 
-GeoPandas writes and reads the table through PyArrow on the UPath's
-filesystem. A STAC Item table is written by `stac_geoparquet`; reading
-restores its footer metadata here, since one reader opens both.
+GeoPandas reads both features and STAC Items through PyArrow. The STAC
+writer supplies extra footer metadata that this reader restores.
 """
 
 from __future__ import annotations
@@ -32,22 +31,15 @@ class ParquetFooter:
     """What a GeoParquet file's footer states, read without its rows.
 
     Attributes:
-        columns: Column names, in stored order.
+        has_item_columns: Whether the file holds all required STAC Item columns.
         geometry_column: The primary geometry column, or None for a table
             without GeoParquet metadata.
         stac: The `stac-geoparquet` metadata of an Item table, or None.
     """
 
-    columns: tuple[str, ...]
+    has_item_columns: bool
     geometry_column: str | None
     stac: dict[str, Any] | None
-
-    @property
-    def has_item_columns(self) -> bool:
-        """Return whether all required STAC Item columns are present."""
-        from geosave.geodata.stac.catalog.layout import ITEM_COLUMNS
-
-        return all(key in self.columns for key in ITEM_COLUMNS)
 
 
 def open_footer(path: UPath) -> ParquetFooter:
@@ -57,23 +49,29 @@ def open_footer(path: UPath) -> ParquetFooter:
         path: The Parquet file.
 
     Returns:
-        The footer's columns, geometry column and STAC metadata.
+        The primary geometry column and STAC catalog information.
 
     Examples:
-        >>> open_footer(create_upath("plots.parquet")).geometry_column
+        >>> open_footer(storage.create_upath("plots.parquet")).geometry_column
         'geometry'
     """
+    from geosave.geodata.stac.catalog.layout import ITEM_COLUMNS
+
     with path.open("rb") as handle:
         footer = pq.read_metadata(handle)
+
+    columns = footer.schema.to_arrow_schema().names
     metadata = footer.metadata or {}
     geometry_column = None
     if b"geo" in metadata:
         geometry_column = orjson.loads(metadata[b"geo"])["primary_column"]
+
     stac = None
     if b"stac-geoparquet" in metadata:
         stac = orjson.loads(metadata[b"stac-geoparquet"])
+
     return ParquetFooter(
-        columns=tuple(footer.schema.to_arrow_schema().names),
+        has_item_columns=all(name in columns for name in ITEM_COLUMNS),
         geometry_column=geometry_column,
         stac=stac,
     )
@@ -116,10 +114,9 @@ def open_geoparquet(
         **open_options: Supported GeoPandas and Parquet read options.
 
     Returns:
-        Native GeoDataFrame; Item rows also carry the `stac` accessor. Item
-        tables mirror the file's `stac-geoparquet` footer metadata in
-        `attrs` and state every asset by absolute href: one a file stores
-        relative is resolved against that file.
+        A GeoDataFrame with its primary geometry. For STAC Items, the
+        reader restores the `stac-geoparquet` footer in `attrs` and
+        resolves relative asset hrefs against the file path.
 
     Raises:
         TypeError: An option is unsupported, or repeated in `parquet_options`.
@@ -130,74 +127,58 @@ def open_geoparquet(
     """
     from geosave.geodata.stac.catalog.layout import FOOTER_KEY
 
-    # PyArrow accepts engine-specific keywords that GeoPandas cannot type.
-    parquet_options = cast(
-        "dict[str, Any]", dict(open_options.pop("parquet_options", {}))
-    )
     path = storage.create_upath(source, storage_options)
     footer = open_footer(path)
+
     columns = open_options.get("columns")
     if columns is not None:
-        open_options["columns"] = select_columns(columns, footer)
+        selected = list(columns)
+        geometry = footer.geometry_column
+        if geometry is not None and geometry not in selected:
+            selected.append(geometry)
+        open_options["columns"] = selected
+
     if footer.has_item_columns:
-        # Keep Arrow's own column types, so the table goes back to Arrow, and to
-        # stac-geoparquet, as it was stored.
+        # Preserve nested Arrow types when the catalog is written again.
         caller_kwargs = open_options.get("to_pandas_kwargs") or {}
         open_options["to_pandas_kwargs"] = {
             "types_mapper": pd.ArrowDtype,
             **caller_kwargs,
         }
+
+    parquet_options = cast("dict[str, Any]", open_options.pop("parquet_options", {}))
     frame = gpd.read_parquet(
         path.path, filesystem=path.fs, **open_options, **parquet_options
     )
     frame = cast("GeoDataFrame", frame)
+
     if footer.stac is not None:
         frame.attrs[FOOTER_KEY] = footer.stac
+
     if footer.has_item_columns and "assets" in frame:
         from .stac_geoparquet import resolve_hrefs
 
         frame = resolve_hrefs(frame, path.absolute())
+
     return frame
 
 
-def select_columns(columns: Sequence[str], footer: ParquetFooter) -> list[str]:
-    """Add the geometry column to a column selection that leaves it out.
-
-    Args:
-        columns: Attribute columns the caller selects.
-        footer: The file's footer.
-
-    Returns:
-        The selection, ending in the primary geometry column when it was absent.
-    """
-    selected = list(columns)
-    geometry = footer.geometry_column
-    if geometry is not None and geometry not in selected:
-        selected.append(geometry)
-    return selected
-
-
-# Closed: a keyword these options do not name is a type error, not a pass-through.
 class GeoParquetWriteOptions(typing_extensions.TypedDict, total=False, closed=True):
     """Optional GeoPandas behavior when writing GeoParquet.
 
-    Omitted keys use GeoPandas or PyArrow defaults. These options apply to
-    ordinary vectors and STAC catalogs; catalogs require WKB geometry, a bbox
-    column and no serialized pandas index.
+    Omitted keys use GeoPandas or PyArrow defaults. For a STAC catalog,
+    see `StacGeoParquetWriteOptions`.
 
     Attributes:
         index: Serialize the pandas index when True; False omits it. None
             follows GeoPandas' policy, keeping a RangeIndex in metadata only.
-            Catalogs always omit the index and reject True.
         compression: Named Parquet compression codec, or None for no compression.
         geometry_encoding: `"WKB"` for binary geometry or `"geoarrow"` for
-            native single-geometry-type encoding in GeoParquet 1.1. Catalogs
-            require WKB.
+            native single-geometry-type encoding in GeoParquet 1.1.
         write_covering_bbox: Write each feature's bounding box and covering
-            metadata, enabling filtered reads with `bbox=`. Catalogs require True.
-        schema_version: GeoParquet specification version to write. None delegates
-            to the selected encoder; encoding features must be supported by
-            that version. Catalogs support 1.0.0 and 1.1.0.
+            metadata, enabling filtered reads with `bbox=`.
+        schema_version: GeoParquet specification version. None leaves the
+            choice to GeoPandas.
         parquet_options: Extra `pyarrow.parquet.write_table` keywords. Do not
             repeat options already supplied directly. Disabling store_schema
             is refused because GeoParquet requires its geometry metadata.
@@ -211,6 +192,25 @@ class GeoParquetWriteOptions(typing_extensions.TypedDict, total=False, closed=Tr
     parquet_options: dict[str, object]
 
 
+class StacGeoParquetWriteOptions(typing_extensions.TypedDict, total=False, closed=True):
+    """Options for writing STAC Items with stac-geoparquet.
+
+    Each Item has WKB geometry and a bounding box. The pandas index is omitted.
+
+    Attributes:
+        compression: Parquet compression codec, or None for no compression.
+        schema_version: GeoParquet specification version. None leaves the
+            choice to stac-geoparquet.
+        parquet_options: Extra `pyarrow.parquet.ParquetWriter` keywords.
+            Use `row_group_size` to limit rows per batch. The writer
+            requires schema metadata to preserve Collections and geometry.
+    """
+
+    compression: Literal["snappy", "gzip", "brotli", "lz4", "zstd"] | None
+    schema_version: Literal["1.0.0", "1.1.0"] | None
+    parquet_options: dict[str, object]
+
+
 def write_geoparquet(
     gdf: gpd.GeoDataFrame,
     path: URLPath,
@@ -221,8 +221,7 @@ def write_geoparquet(
 ) -> UPath:
     """Write one feature table to local or fsspec-backed GeoParquet.
 
-    A STAC Item table is written by `write_stac_geoparquet`, which
-    `gdf.gs.to_geoparquet` selects from the frame's catalog metadata.
+    Use `rows.stac.to_geoparquet` or `write_stac_geoparquet` for STAC Items.
 
     Args:
         gdf: Feature table to write.
@@ -237,8 +236,8 @@ def write_geoparquet(
     Raises:
         FileExistsError: The path exists and `overwrite` is false.
         TypeError: An option is unsupported, or repeated in `parquet_options`.
-        ValueError: The rows are STAC Items, `store_schema` is disabled, or
-            the suffix is wrong.
+        VectorValidationError: The rows contain STAC Items or catalog metadata.
+        ValueError: `store_schema` is disabled or the suffix is wrong.
 
     Examples:
         >>> write_geoparquet(plots, "plots.parquet", compression="zstd")
@@ -247,21 +246,22 @@ def write_geoparquet(
     from geosave.geodata.vector.rules import catalog as catalog_rules
 
     gdf.gs.validate(catalog_rules.plain_features)
-    # PyArrow accepts engine-specific keywords that GeoPandas cannot type.
-    parquet_options = cast(
-        "dict[str, Any]", dict(write_options.pop("parquet_options", {}))
-    )
+
+    parquet_options = cast("dict[str, Any]", write_options.pop("parquet_options", {}))
     if not parquet_options.get("store_schema", True):
         raise ValueError(
             "GeoParquet requires store_schema=True to retain geometry metadata"
         )
+
     destination = storage.create_upath(path, storage_options)
     storage.check_destination(destination, SUFFIXES, overwrite=overwrite)
     storage.create_parent(destination)
+
     gdf.to_parquet(
         destination.path,
         filesystem=destination.fs,
         **write_options,
         **parquet_options,
     )
+
     return destination

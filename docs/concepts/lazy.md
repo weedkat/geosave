@@ -36,7 +36,7 @@ lazy. `.load()` loads the object you call it on in place.
 | Reads pixels | Stays lazy |
 | --- | --- |
 | rendering a plot or map, `.compute()`, `.load()` | selecting bands or areas, crop |
-| `.to_numpy()`, `.gs.to_tensor()`, `gs.summary` | `mask_and_scale`, indices, masks |
+| `.to_numpy()`, `.gs.to_tensor()`, `gs.raster_stats` | `mask_and_scale`, indices, masks |
 | writing a file (unless `compute=False`) | reproject, composite |
 
 A small window can still read a whole file block or chunk. For model inputs,

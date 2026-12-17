@@ -15,6 +15,15 @@ nav = [
         { "Installation" = "get-started/install.md" },
         { "First map" = "get-started/quickstart.md" },
     ] },
+    { "Examples" = [
+        "examples.md",
+        { "00 · Land cover" = "examples/00_quickstart.md" },
+        { "01 · Raster basics" = "examples/01_rasters.md" },
+        { "02 · Satellite imagery" = "examples/02_sources.md" },
+        { "03 · Custom models" = "examples/03_model.md" },
+        { "04 · Custom pipelines" = "examples/04_pipeline.md" },
+        { "05 · Custom training" = "examples/05_training.md" },
+    ] },
     { "Guides" = [
         "guides/index.md",
         { "Geospatial data" = [
@@ -28,7 +37,7 @@ nav = [
             { "Training data" = "guides/training-data.md" },
             { "Preprocess model inputs" = "guides/preprocessing.md" },
             { "Models" = "guides/models.md" },
-            { "Develop a model or method" = "guides/develop.md" },
+            { "Extend GeoSave" = "guides/develop.md" },
             { "Release a pipeline" = "guides/release.md" },
         ] },
         { "Publish and share" = [
@@ -41,6 +50,8 @@ nav = [
         { "Metadata" = "concepts/metadata.md" },
         { "Grids" = "concepts/grids.md" },
         { "Lazy execution" = "concepts/lazy.md" },
+        { "Models and training" = "concepts/training.md" },
+        { "Prediction lifecycle" = "concepts/prediction.md" },
     ] },
     { "Reference" = [
         "reference/index.md",
@@ -53,13 +64,12 @@ nav = [
         { "gs.attrs" = "reference/attrs.md" },
         { "geosave.errors" = "reference/errors.md" },
         { "geosave.typing" = "reference/typing.md" },
-        { "geosave.ml" = "reference/ml.md" },
-        { "geosave.ml.torch" = "reference/ml-torch.md" },
-        { "Modules" = "reference/modules.md" },
+        { "Pipelines and outputs" = "reference/ml.md" },
+        { "PyTorch models and pipelines" = "reference/ml-torch.md" },
+        { "Model components" = "reference/modules.md" },
         { "Training tasks" = "reference/tasks.md" },
         { "CLI" = "reference/cli.md" },
     ] },
-    { "Examples" = "examples.md" },
     { "Contributing" = [
         { "Code walkthrough" = "walkthrough.md" },
         { "Development and checks" = "contributing.md" },

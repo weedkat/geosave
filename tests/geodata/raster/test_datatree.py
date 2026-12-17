@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-import dask
+import dask.config
+from dask.local import get_sync
 import numpy as np
 import pandas as pd
 import pytest
@@ -8,6 +9,8 @@ import xarray as xr
 
 from geosave.errors import RasterValidationError
 from geosave.geodata.io.openers import open_raster_tree
+from geosave.geodata.raster.context.readers import read_context
+from geosave.geodata.raster.utils.tensor import as_tensors
 from geosave.geodata.raster.context.spatial import (
     read_centroid,
     read_epsg_code,
@@ -42,6 +45,7 @@ def test_to_dataset_inherits_coordinates_and_attrs_without_reading_pixels():
         }
     )
     node = tree["s2/image"]
+    assert isinstance(node, xr.DataTree)
     before = tree.copy(deep=False)
 
     with dask.config.set(scheduler=_refuse):
@@ -304,7 +308,7 @@ def test_a_reprojected_tree_chips_every_leaf_by_one_window():
     assert times == np.datetime64("2025-06-06")
 
 
-def test_a_tree_converts_to_tensors_that_carry_their_grid():
+def test_tree_pixels_and_context_reconstruct_the_grid():
     torch = pytest.importorskip("torch")
     from affine import Affine
     from odc.geo.geobox import GeoBox
@@ -313,9 +317,9 @@ def test_a_tree_converts_to_tensors_that_carry_their_grid():
     mask = (build_raster()[["red"]] > 1500).astype("uint8").rename(red="cover")
     tree = xr.DataTree.from_dict({"image": scene, "label": mask})
 
-    pixels, context = tree.gs.to_tensor(
-        context={"transform": read_transform, "epsg_code": read_epsg_code}
-    )
+    pixels = tree.gs.to_tensor()
+    readers = {"transform": read_transform, "epsg_code": read_epsg_code}
+    context = as_tensors(read_context(tree, readers))
 
     assert list(pixels) == ["image", "label"]
     assert list(context) == ["transform", "epsg_code"]
@@ -344,9 +348,8 @@ def test_a_tree_reads_pixels_by_node_path_and_context_by_key():
     mask = (build_raster()[["red"]] > 1500).astype("uint8").rename(red="cover")
     tree = xr.DataTree.from_dict({"image": scene, "label": mask})
 
-    pixels, context = tree.gs.to_numpy(
-        context={"latlon": read_centroid, "week": read_week}
-    )
+    pixels = tree.gs.to_numpy()
+    context = read_context(tree, {"latlon": read_centroid, "week": read_week})
 
     assert list(pixels) == ["image", "label"]
     assert list(context) == ["latlon", "week"]
@@ -365,7 +368,7 @@ def test_a_tree_sample_reads_its_nodes_in_one_computation():
 
     def count(*args, **kwargs):
         computations.append(args)
-        return dask.get(*args, **kwargs)
+        return get_sync(*args, **kwargs)
 
     with dask.config.set(scheduler=count):
         pixels = tree.gs.to_numpy()

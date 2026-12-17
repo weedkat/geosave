@@ -4,7 +4,6 @@ from datetime import UTC, datetime
 
 import pystac
 
-import geosave as gs
 from tests.geodata.conftest import build_raster, raster_item
 
 
@@ -25,7 +24,7 @@ def entry(collection: str | None = "optical"):
 
 def create_native_item(tmp_path, name="scene"):
     source = build_raster(times=1).isel(time=0)
-    saved = gs.io.write_cog(source, tmp_path / f"{name}.tif")
+    saved = source.gs.to_cog(tmp_path / f"{name}.tif")
     item = raster_item(
         {"reflectance": (saved, source)},
         id=name,

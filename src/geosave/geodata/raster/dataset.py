@@ -54,7 +54,6 @@ from geosave.geodata.conventions import (
 from geosave.geodata.raster.utils.bands import assign_band_attrs
 from geosave.geodata.raster.utils.tensor import (
     as_tensor,
-    as_tensors,
     find_numpy_dtype,
     resolve_torch_dtype,
 )
@@ -77,7 +76,6 @@ if TYPE_CHECKING:
     from odc.geo import SomeCRS, SomeResolution
     from upath import UPath
 
-    from geosave.geodata.raster.context.typing import ContextReader, ContextTensors
     from geosave.geodata.raster.io.geotiff import COGWriteOptions
     from geosave.geodata.raster.io.netcdf import NetCDFWriteOptions
     from geosave.geodata.raster.io.zarr import ZarrWriteOptions
@@ -457,7 +455,7 @@ class GeoDataset(GeoRaster["Dataset"]):
         )
 
     def _target_variables(self, target: list[str] | None) -> Sequence[Hashable]:
-        """Select variables for metadata writes without treating a name as characters."""
+        """Select variables without treating a name as characters."""
         if isinstance(target, str):
             raise TypeError(
                 "target must be a list of variable names, "
@@ -499,6 +497,43 @@ class GeoDataset(GeoRaster["Dataset"]):
         for name in self._target_variables(target):
             written[name] = self._data[name].gs.write_nodata(value)
         return written
+
+    def remap_flags(
+        self,
+        mapping: Mapping[int, int],
+        *,
+        nodata: int | None = None,
+        target: list[str] | None = None,
+    ) -> Dataset:
+        """Replace flag values in the selected bands using one mapping.
+
+        Dask-backed bands stay lazy. Use `write_flags` to name and colour
+        the new classes after remapping.
+
+        Args:
+            mapping: Stored values mapped to new values in each band's dtype.
+            nodata: New fill value for each band's existing nodata pixels.
+                If omitted, the mapping must cover them and the result has
+                no declared nodata.
+            target: Variable names to remap. None selects all data variables.
+
+        Returns:
+            New Dataset with the selected bands remapped and their old
+            flags and packing removed.
+
+        Raises:
+            TypeError: `target` is a string instead of a list of names.
+            KeyError: A named variable is absent.
+            ValueError: A pixel has no mapping when its block is read.
+            OverflowError: A mapped value lies outside the band's dtype.
+
+        Examples:
+            >>> labels.gs.remap_flags({1: 0, 2: 1, 3: 1}, nodata=255, target=["cover"])
+        """
+        remapped = self._data.copy()
+        for name in self._target_variables(target):
+            remapped[name] = self._data[name].gs.remap_flags(mapping, nodata=nodata)
+        return remapped
 
     def write_flags(
         self,
@@ -701,6 +736,7 @@ class GeoDataset(GeoRaster["Dataset"]):
         *,
         rgb: tuple[str, str, str] | None = None,
         basemap: str | None = None,
+        height: float = 1.0,
         cmap: str | None = None,
         alpha: float = 0.8,
     ) -> Explorer:
@@ -717,6 +753,7 @@ class GeoDataset(GeoRaster["Dataset"]):
                 first.
             basemap: Basemap under the layers, as `viz.explore.page.map.BASEMAPS` names it.
                 None uses the light basemap.
+            height: Fraction of notebook output height (0 to 1, default 1) or pixels.
             cmap: Colormap of bands without classes.
             alpha: Opacity of this raster over the basemap.
 
@@ -736,7 +773,7 @@ class GeoDataset(GeoRaster["Dataset"]):
         from geosave.geodata.viz.explore.layers.raster import RasterLayer
 
         layer = RasterLayer(self._data, band, rgb=rgb, cmap=cmap, alpha=alpha)
-        return Explorer(layers=[layer], basemap=basemap)
+        return Explorer(layers=[layer], basemap=basemap, height=height)
 
     def plot(
         self,
@@ -745,15 +782,17 @@ class GeoDataset(GeoRaster["Dataset"]):
         rgb: tuple[str, str, str] | None = None,
         cmap: str | Sequence[str] | None = None,
         clim: tuple[float, float] | None = None,
+        nodata_color: str = "black",
         cols: int = 4,
         title: str | None = None,
         xlabel: str | None = None,
+        show_location: bool = True,
     ) -> hv.Element | hv.Layout:
         """Draw one band of this raster, or a composite of three.
 
-        A band draws through `cmap`; one whose CF flags list classes draws
-        each class in its colour, named in a shared legend to the figure's
-        right. Repeated names and colours appear once. A composite draws its
+        A continuous band draws through `cmap`. A categorical band draws
+        each class in its colour with a shared legend on the right.
+        Repeated names and colours appear once. A composite draws its
         three variables red, green and blue. Naming neither draws the sole
         variable, else the composite `rgb` records.
 
@@ -764,11 +803,16 @@ class GeoDataset(GeoRaster["Dataset"]):
             cmap: Colormap of a band. Refused for classes and composites.
             clim: Colour limits of a band, or a composite's stretch onto
                 `[0, 1]`. Refused for classes.
+            nodata_color: Colour name or hex code for declared nodata pixels
+                and their legend entry in a class map. Defaults to black.
             cols: Columns a `time` axis lays panels into. Ignored otherwise.
             title: Panel title above the axes. None suppresses automatic
                 titles.
-            xlabel: Caption below the axes. None uses the raster's
-                reverse-geocoded location; an empty string suppresses it.
+            xlabel: Caption below the timestamp. Any string replaces the
+                automatic location caption and skips the lookup.
+            show_location: Show the WGS84 centroid and, when available,
+                its place name from OpenStreetMap Nominatim. Set to False
+                to skip the lookup and hide the location.
 
         Returns:
             Image or RGB element over this raster's grid, or a Layout of one
@@ -793,124 +837,63 @@ class GeoDataset(GeoRaster["Dataset"]):
             rgb=rgb,
             cmap=cmap,
             clim=clim,
+            nodata_color=nodata_color,
             cols=cols,
             title=title,
             xlabel=xlabel,
+            show_location=show_location,
         )
 
-    @overload
-    def to_numpy(
-        self, *, dtype: DTypeLike | None = None, context: None = None
-    ) -> np.ndarray: ...
-
-    @overload
-    def to_numpy(
-        self,
-        *,
-        dtype: DTypeLike | None = None,
-        context: Mapping[str, ContextReader[xr.Dataset]],
-    ) -> tuple[np.ndarray, dict[str, np.ndarray]]: ...
-
-    def to_numpy(
-        self,
-        *,
-        dtype: DTypeLike | None = None,
-        context: Mapping[str, ContextReader[xr.Dataset]] | None = None,
-    ) -> np.ndarray | tuple[np.ndarray, dict[str, np.ndarray]]:
-        """Read the variables stacked, as a model reads one sample, and the requested context.
+    def to_numpy(self, *, dtype: DTypeLike | None = None) -> np.ndarray:
+        """Read the variables stacked, as a model reads one sample.
 
         Every axis besides the grid leads, then the variables, then the grid
         pair — torchgeo's `[T, C, H, W]`. No batch axis is added, so one raster
         is one sample. Order the variables with xarray before stacking them.
-        Context is read before any pixel.
 
         Args:
             dtype: Cast applied to each variable before stacking. None keeps the
                 source dtype, which every variable must then share.
-            context: Model input names mapped to the readers of their arrays.
-                A reader is a function of this Dataset, such as
-                `CONTEXT_READERS[Centroid]`.
-                None reads no context.
 
         Returns:
-            Pixels shaped `(*axes, band, y, x)`; with `context`, the pixels and
-            the context arrays keyed as `context`.
+            Pixels shaped `(*axes, band, y, x)` with leading axes in input order.
 
         Raises:
             RasterValidationError: The raster lacks a grid or fails the
                 `stackable` check after the cast.
-            ValueError: A reader refuses the raster.
 
         Examples:
             >>> ds[["B04", "B08"]].gs.to_numpy().shape
             (2, 2, 256, 256)
-            >>> context_inputs = {"centroid": read_centroid}
-            >>> pixels, context = ds.gs.to_numpy(context=context_inputs)
         """
-        from geosave.geodata.raster.context.readers import read_context
-
         raster = self._data if dtype is None else self._data.astype(dtype)
         raster.gs.validate(dataset_rules.stackable)
-        context_arrays = None if context is None else read_context(self._data, context)
 
         spatial = cast("tuple[str, str]", self.spatial_dims)
         array = raster.to_array(dim=BAND_DIMENSION)
-        pixels = array.transpose(..., BAND_DIMENSION, *spatial).values
+        return array.transpose(..., BAND_DIMENSION, *spatial).values
 
-        if context_arrays is None:
-            return pixels
-
-        return pixels, context_arrays
-
-    @overload
-    def to_tensor(
-        self, *, dtype: str | torch.dtype | None = None, context: None = None
-    ) -> torch.Tensor: ...
-
-    @overload
-    def to_tensor(
-        self,
-        *,
-        dtype: str | torch.dtype | None = None,
-        context: Mapping[str, ContextReader[xr.Dataset]],
-    ) -> tuple[torch.Tensor, ContextTensors]: ...
-
-    def to_tensor(
-        self,
-        *,
-        dtype: str | torch.dtype | None = None,
-        context: Mapping[str, ContextReader[xr.Dataset]] | None = None,
-    ) -> torch.Tensor | tuple[torch.Tensor, ContextTensors]:
-        """Read the stacked variables and the requested context as `to_numpy` does, as tensors.
+    def to_tensor(self, *, dtype: str | torch.dtype | None = None) -> torch.Tensor:
+        """Read the pixels as a tensor in the same axis order as `to_numpy`.
 
         Args:
             dtype: Torch dtype or its string name. None keeps the pixel dtype.
                 A dtype NumPy cannot hold, such as bfloat16, reads as float32.
-            context: Model input names mapped to readers, as for `to_numpy`.
 
         Returns:
-            Pixel tensor shaped `(*axes, band, y, x)`; with `context`, the pixel
-            tensor and the context tensors keyed as `context`.
+            A tensor shaped `(*axes, band, y, x)`.
 
         Raises:
             RasterValidationError: As for `to_numpy`.
-            KeyError: As for `to_numpy`.
-            ValueError: A dtype name is unknown, or as for `to_numpy`.
-            TypeError: The dtype is invalid or an array has no tensor equivalent.
+            ValueError: A dtype name is unknown.
+            TypeError: The dtype is invalid or has no tensor equivalent.
 
         Examples:
             >>> pixels = raster.gs.to_tensor(dtype="float32")
-            >>> context_inputs = {"centroid": read_centroid}
-            >>> pixels, context = raster.gs.to_tensor(context=context_inputs)
         """
         target = resolve_torch_dtype(dtype)
         numpy_dtype = find_numpy_dtype(target)
-        if context is None:
-            return as_tensor(self.to_numpy(dtype=numpy_dtype), target)
-
-        pixels, context_arrays = self.to_numpy(dtype=numpy_dtype, context=context)
-
-        return as_tensor(pixels, target), as_tensors(context_arrays)
+        return as_tensor(self.to_numpy(dtype=numpy_dtype), target)
 
     def mask_and_scale(self) -> Dataset:
         """Decode the Dataset's CF values, coordinates and relationships lazily.
@@ -992,14 +975,15 @@ class GeoDataset(GeoRaster["Dataset"]):
                 writes the store and returns its path.
             overwrite: Replace an existing store.
             storage_options: Filesystem options merged into the destination UPath.
-            **write_options: Supported xarray Zarr write options.
+            **write_options: Zarr storage options. Each entry in `encoding`
+                replaces the settings of a named band or coordinate.
 
         Returns:
             Path of the store written, or one delayed result.
 
         Raises:
             ValueError: The destination does not end in .zarr.
-            KeyError: An encoding name is no variable of the raster.
+            KeyError: An encoding key does not match a stored variable.
             FileExistsError: The store exists and overwrite is false.
 
         Examples:
@@ -1055,14 +1039,16 @@ class GeoDataset(GeoRaster["Dataset"]):
                 writes the file and returns its path.
             overwrite: Replace an existing file.
             storage_options: Filesystem options merged into the destination UPath.
-            **write_options: Supported xarray netCDF write options.
+            **write_options: NetCDF storage options. Each entry in `encoding`
+                replaces the settings of a stored variable. Use `time_bounds`
+                for the start and end of each observation.
 
         Returns:
             Path of the file written, or one delayed result.
 
         Raises:
             ValueError: The destination does not end in a netCDF suffix.
-            KeyError: An encoding name is no variable of the raster.
+            KeyError: An encoding key does not match a stored variable.
             FileExistsError: The file exists and overwrite is false.
 
         Examples:

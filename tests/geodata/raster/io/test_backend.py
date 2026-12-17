@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import dask
+import dask.config
 import dask.array as da
 import numpy as np
 import pytest
 import xarray as xr
+from xarray.backends import list_engines
 
 from geosave.geodata.io.openers import open_raster_tree
 from tests.conftest import build_tree
@@ -61,10 +62,8 @@ def test_the_engine_opens_one_group_as_a_dataset(tmp_path, suffix):
 
 
 def test_the_engine_opens_a_banded_file_as_a_root_only_tree(tmp_path):
-    from geosave.geodata.io import write_cog
-
     source = build_raster()
-    path = write_cog(source, tmp_path / "scene.tif")
+    path = source.gs.to_cog(tmp_path / "scene.tif")
 
     with xr.open_datatree(path, engine="geosave") as opened:
         assert opened.groups == ("/",)
@@ -77,5 +76,5 @@ def test_the_engine_claims_no_file_unasked(tmp_path: Path) -> None:
 
     with xr.open_dataset(path) as opened:
         assert "gs" not in opened.encoding.get("engine", "")
-    assert "geosave" in xr.backends.list_engines()
-    assert not xr.backends.list_engines()["geosave"].guess_can_open(path)
+    assert "geosave" in list_engines()
+    assert not list_engines()["geosave"].guess_can_open(path)

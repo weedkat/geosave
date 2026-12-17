@@ -8,10 +8,13 @@ from dataclasses import dataclass, fields
 from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
-    import geopandas as gpd
     from geopy.location import Location
 
+from geosave.__about__ import __version__
 from geosave.geodata.utils.crs import validate_wgs84_coordinate
+from geosave.typing import GeoDataFrame, typed
+
+_USER_AGENT = f"GeoSave/{__version__} (+https://github.com/weedkat/geosave)"
 
 _ADMIN_SUFFIXES = re.compile(
     r"\s+(Province|State|Region|District|Prefecture|Department|Governorate|Oblast|Krai|County|Municipality)$",
@@ -173,8 +176,13 @@ def reverse_geocode(latitude: float, longitude: float) -> dict[str, str] | None:
     Raises:
         ValueError: Latitude is outside [-90, 90].
     """
+    from geopy.exc import GeopyError
+
     latitude, longitude = validate_wgs84_coordinate(latitude, longitude)
-    return _request_nominatim_address(round(latitude, 2), round(longitude, 2))
+    try:
+        return _request_nominatim_address(round(latitude, 2), round(longitude, 2))
+    except GeopyError:
+        return None
 
 
 @functools.lru_cache(maxsize=256)
@@ -182,26 +190,22 @@ def _request_nominatim_address(
     latitude: float,
     longitude: float,
 ) -> dict[str, str] | None:
-    """Ask Nominatim about one coordinate, None when it cannot answer."""
-    from geopy.exc import GeopyError
+    """Ask Nominatim about one coordinate, returning None for no match."""
     from geopy.geocoders import Nominatim
 
-    try:
-        client = Nominatim(user_agent="geosave")
-        # Geopy infers sentinel/bool defaults too narrowly; the default adapter is synchronous.
-        location = cast(
-            "Location | None",
-            client.reverse((latitude, longitude), timeout=5, language="en"),  # pyright: ignore[reportArgumentType]
-        )
-    except GeopyError:
-        return None
+    client = Nominatim(user_agent=_USER_AGENT)
+    # Geopy infers sentinel/bool defaults too narrowly; the default adapter is synchronous.
+    location = cast(
+        "Location | None",
+        client.reverse((latitude, longitude), timeout=5, language="en"),  # pyright: ignore[reportArgumentType]
+    )
     if location is None:
         return None
     address = location.raw.get("address", {})
     return {str(key): str(value) for key, value in address.items()}
 
 
-def search_places(query: str, *, limit: int = 5) -> gpd.GeoDataFrame:
+def search_places(query: str, *, limit: int = 5) -> GeoDataFrame:
     """Find places by name, each with its boundary from OpenStreetMap.
 
     Nominatim searches OpenStreetMap and ranks its matches, best first. A
@@ -244,7 +248,7 @@ def search_places(query: str, *, limit: int = 5) -> gpd.GeoDataFrame:
         features, crs="EPSG:4326", columns=pd.Index([*_NOMINATIM_COLUMNS, "geometry"])
     )
 
-    return places
+    return typed(places)
 
 
 _NOMINATIM_COLUMNS = ("display_name", "class", "type", "osm_type", "osm_id")
@@ -256,7 +260,7 @@ def _request_nominatim_places(query: str, limit: int) -> tuple[dict[str, Any], .
     from geopy.geocoders import Nominatim
 
     # Geopy types its sentinel defaults too narrowly for these arguments.
-    client: Any = Nominatim(user_agent="geosave")
+    client: Any = Nominatim(user_agent=_USER_AGENT)
     locations: list[Location] | None = client.geocode(
         query,
         exactly_one=False,

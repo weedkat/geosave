@@ -1,10 +1,8 @@
-"""URL paths: every local path or URL becomes one UPath carrying its filesystem's options.
+"""Resolve local and remote files and manage temporary copies for I/O.
 
-Each format reaches storage through the UPath: pyarrow through `path.fs`,
-Zarr through `str(path)` and `path.storage_options`, readers through
-`path.open()`, GDAL through Rasterio filesystem openers. Writers that need
-random access use `stage_file`. Writers that must finish a file before it
-becomes visible use `stage_replacement`.
+Use `local_read_path` when a library needs to reopen a file by name.
+Use `stage_replacement` to publish a single file only after writing succeeds.
+Zarr stores and Parquet tables can use the UPath filesystem directly.
 """
 
 from __future__ import annotations
@@ -96,32 +94,24 @@ def refuse_existing(path: UPath, *, overwrite: bool) -> None:
 
 
 @contextmanager
-def stage_file(path: UPath) -> Generator[Path]:
-    """Yield a local file to write, which ends up at `path`.
-
-    A writer that seeks back into its file or reopens it by name, as HDF5,
-    GDAL and SQLite do, cannot write an object store's forward-only stream.
-    A local destination is written in place; any other is written in a
-    temporary folder and put at `path` when the block ends without error.
+def local_read_path(path: UPath) -> Generator[Path]:
+    """Yield a filename a reader can reopen without downloading the file again.
 
     Args:
-        path: Destination of the finished file.
+        path: Local or remote file to read.
 
     Yields:
-        Local path named as `path`.
-
-    Examples:
-        >>> with stage_file(create_upath("s3://bucket/scene.nc")) as local:
-        ...     ds.to_netcdf(local)
+        The original local path or a temporary copy of a remote file. Finish
+        reading before leaving the context, when the copy is removed.
     """
-    create_parent(path)
     if getattr(path.fs, "local_file", False):
         yield Path(path.path)
         return
+
     with TemporaryDirectory() as folder:
         local = Path(folder) / path.name
+        path.fs.get_file(path.path, str(local))
         yield local
-        path.fs.put_file(str(local), path.path)
 
 
 @contextmanager
@@ -139,14 +129,19 @@ def stage_replacement(path: UPath, *, overwrite: bool) -> Generator[Path]:
     Yields:
         Temporary local path to write.
     """
+    create_parent(path)
+
     if not getattr(path.fs, "local_file", False):
-        with stage_file(path) as local:
+        with TemporaryDirectory() as folder:
+            local = Path(folder) / path.name
             yield local
 
             refuse_existing(path, overwrite=overwrite)
+            path.fs.put_file(str(local), path.path)
         return
 
-    create_parent(path)
+    # A deferred write may start after another process created the file.
+    refuse_existing(path, overwrite=overwrite)
     destination = Path(path.path)
     with TemporaryDirectory(dir=destination.parent, prefix=".geosave-") as folder:
         prepared = Path(folder) / path.name

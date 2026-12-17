@@ -19,6 +19,11 @@ def test_zonal_stats_totals_a_density_on_a_geographic_grid():
 
     stats = field.gs.zonal_stats(biomass, per_area="ha")
 
+    unnamed = field.gs.zonal_stats(biomass.agb.rename(None), per_area="ha")
+    pd.testing.assert_frame_equal(
+        unnamed, stats.rename(columns=lambda name: name.removeprefix("agb_"))
+    )
+
     hectares = field.to_crs(field.estimate_utm_crs()).area.iloc[0] / 1e4
     assert stats.loc[0, "agb_count"] == pytest.approx(hectares, rel=0.01)
     assert stats.loc[0, "agb_sum"] == pytest.approx(100 * hectares, rel=0.01)
@@ -36,6 +41,10 @@ def test_zonal_stats_joins_totals_and_density_quantiles_to_each_field():
     )
 
     stats = fields.gs.zonal_stats(densities, ["sum", "quantile(q=0.9)"], per_area="ha")
+    stacked = fields.gs.zonal_stats(
+        densities.gs.to_array(), ["sum", "quantile(q=0.9)"], per_area="ha"
+    )
+    pd.testing.assert_frame_equal(stacked, stats)
     summary = fields.join(stats)
 
     assert summary["agb_sum"].tolist() == [20.0, 40.0]
@@ -56,6 +65,9 @@ def test_zonal_stats_tracks_valid_pixel_coverage_and_mean_by_date():
 
     stats = field.gs.zonal_stats(biomass, ["mean", "count"])
 
+    pd.testing.assert_frame_equal(
+        stats, field.gs.zonal_stats(biomass.agb, ["mean", "count"])
+    )
     assert stats.loc[0].index.equals(times)
     assert stats.loc[0, "agb_count"].tolist() == [2.0, 3.0]
     assert stats.loc[0, "agb_mean"].tolist() == [4.0, 5.0]

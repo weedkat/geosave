@@ -4,11 +4,9 @@ import dask.config
 import numpy as np
 import torch
 
-import geosave as gs
 from geosave.geodata.raster.context.spatial import read_transform
-from geosave.ml import Preprocessor
-from geosave.ml.torch import RegressionPredictor
-from geosave.ml.torch.tasks.regression.supervised import RegressionDataset, open_target
+from geosave.ml import RasterPreprocessor
+from geosave.ml.torch.tasks.regression.supervised import RegressionDataset
 from tests.conftest import build_dataset
 from tests.geodata.conftest import _refuse
 
@@ -25,10 +23,18 @@ def test_target_decodes_packed_values_in_requested_variable_order(tmp_path, grid
     for band in stored.data_vars.values():
         band.attrs.update(scale_factor=np.float32(0.5), add_offset=np.float32(-1))
     path = tmp_path / "temperature.tif"
-    gs.io.write_cog(stored, path)
+    stored.gs.to_cog(path)
 
     with dask.config.set(scheduler=_refuse):
-        target = open_target(str(path), ["high", "low"])
+        chips = RegressionDataset(
+            [{"image": str(path)}],
+            [str(path)],
+            preprocessor=RasterPreprocessor(),
+            variables=["high", "low"],
+            chip_size=4,
+            context_readers={},
+        )
+        target = chips.targets[0]
 
     assert list(target.data_vars) == ["high", "low"]
     assert target.gs.geobox == grid
@@ -42,26 +48,25 @@ def test_single_variable_chips_keep_the_band_axis_and_match_the_source(tmp_path,
     height = values * 0.5
     height[-1, -1] = np.nan
     target = build_dataset({"height": (("y", "x"), height)}, grid)
-    gs.io.write_cog(image, tmp_path / "image.tif")
-    gs.io.write_cog(target, tmp_path / "height.tif")
+    image.gs.to_cog(tmp_path / "image.tif")
+    target.gs.to_cog(tmp_path / "height.tif")
 
     with dask.config.set(scheduler=_refuse):
         chips = RegressionDataset(
             [{"image": str(tmp_path / "image.tif")}],
             [str(tmp_path / "height.tif")],
-            preprocessor=Preprocessor([]),
-            predictor=RegressionPredictor(["height"], gs.Chipping(2)),
-            pixel_inputs=("image",),
-            context_inputs={"transform": read_transform},
+            preprocessor=RasterPreprocessor([]),
+            variables=["height"],
+            chip_size=2,
+            context_readers={"transform": read_transform},
         )
 
-    pixels, context, chip_target, index = chips[3]
-    source_target = chips.read_target(0)
+    pixels, context, index = chips[3]
+    source_target = chips.targets[0].gs.to_tensor()
 
     assert index == 3
-    assert chip_target.shape == (1, 2, 2)
-    assert chip_target.dtype == torch.float32
+    assert source_target.shape == (1, 4, 4)
+    assert source_target.dtype == torch.float32
     np.testing.assert_array_equal(pixels["image"][0], values[2:, 2:])
     np.testing.assert_array_equal(context["transform"], grid[2:, 2:].transform[:6])
     np.testing.assert_array_equal(source_target, height[None])
-    torch.testing.assert_close(chip_target, source_target[:, 2:, 2:], equal_nan=True)

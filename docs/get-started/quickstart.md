@@ -12,8 +12,8 @@ the folder containing the download. The 752 KiB [sample](../assets/README.md#sen
 was acquired on June 27, 2025. After downloading it you can work offline.
 
 In a checkout, the sample is already in `docs/assets/`. The
-[notebook](../examples.md) uses the Sentinel-2 L2A product to load the same
-area and date from Earth Search and needs internet access.
+[raster notebook](../examples.md) opens a different image and its land-cover
+labels directly from Hugging Face. It needs internet access.
 
 ## Open
 
@@ -77,12 +77,12 @@ cell. A Python script can go straight to the file below.
 
 ## Save and reopen
 
-[`gs.io.write_cog`](../reference/io.md#geosave.geodata.io.write_cog)
-takes a Dataset, so turn the named band into a one-variable Dataset.
+[`ndvi.gs.to_cog()`](../reference/accessors.md#geosave.geodata.raster.dataarray.GeoDataArray.to_cog)
+writes the named band as a Cloud Optimized GeoTIFF.
 Running this example again replaces the example output.
 
 ```python
-path = gs.io.write_cog(ndvi.to_dataset(), "output/ndvi.tif", overwrite=True)
+path = ndvi.gs.to_cog("output/ndvi.tif", overwrite=True)
 saved = gs.open_raster(path)
 
 assert saved.gs.geobox == scene.gs.geobox
@@ -100,7 +100,7 @@ original NDVI. You can now open the Cloud Optimized GeoTIFF (COG) in a GIS.
 
 ## Explore on a map
 
-For an interactive comparison, put both layers on one map. The optional
+Put both layers on one interactive map. The optional
 basemap needs internet access.
 
 ```python title="Optional notebook cell"
@@ -109,8 +109,8 @@ explorer
 ```
 
 In a script, call `explorer.serve()` after creating the layers to open the
-map in a browser. [Compare the two rasters](../guides/explore.md#compare-two-rasters)
-with the swipe control.
+map in a browser. Use [layer visibility and opacity](../guides/explore.md#work-with-multiple-layers)
+to inspect the image beneath NDVI.
 
 ## Use your own image
 

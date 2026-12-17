@@ -34,15 +34,15 @@ def test_an_sdk_product_can_run_ingestion_without_importing_stac():
     code = dedent("""
         import sys
         import geosave as gs
-        from geosave.ml import Ingestor, PipelineData
+        from geosave.ml import RasterIngestor
         from tests.geodata.raster.sampling.conftest import build_scene
 
         class Product(gs.products.RasterProduct):
             def load(self, region, *, geobox=None):
                 return build_scene()[self.bands]
 
-        ingestor = Ingestor({"image": Product(bands=["red"])})
-        result = ingestor(PipelineData(metadata={"region": build_scene().gs.region}))
+        ingestor = RasterIngestor({"image": Product(bands=["red"])})
+        result = ingestor(build_scene().gs.region)
         assert list(result.rasters["image"].data_vars) == ["red"]
         loaded = {"pystac", "odc.stac", "planetary_computer"}.intersection(sys.modules)
         assert not loaded, loaded
@@ -50,8 +50,7 @@ def test_an_sdk_product_can_run_ingestion_without_importing_stac():
     subprocess.run([sys.executable, "-c", code], check=True, timeout=60)
 
 
-def test_only_framework_predictors_import_their_framework():
-    pipeline = ML / "pipeline"
+def test_shared_pipeline_code_is_framework_independent():
     frameworks = {
         "torch",
         "lightning",
@@ -61,22 +60,24 @@ def test_only_framework_predictors_import_their_framework():
         "jax",
     }
 
-    for path in pipeline.rglob("*.py"):
+    for path in (ML / "pipeline").rglob("*.py"):
         for name in imported_names(path):
-            module = name.removeprefix("geosave.ml.").removeprefix(
-                "pipeline.prediction."
-            )
-            framework = module.partition(".")[0]
+            module = name.removeprefix("geosave.ml.")
+            assert module.partition(".")[0] not in frameworks, (path, name)
 
-            if framework in frameworks:
-                assert path.is_relative_to(pipeline / "prediction" / framework), (
-                    path,
-                    name,
-                )
+
+def test_torch_pipelines_do_not_depend_on_training():
+    for path in (ML / "torch" / "pipelines").rglob("*.py"):
+        for name in imported_names(path):
+            assert name.partition(".")[0] not in {"lightning", "pytorch_lightning"}, (
+                path,
+                name,
+            )
+            assert not f"{name}.".startswith("geosave.ml.torch.tasks."), (path, name)
 
 
 def test_the_model_imports_no_training_code():
-    for path in (ML / "torch" / "model").rglob("*.py"):
+    for path in (ML / "torch" / "models").rglob("*.py"):
         for name in imported_names(path):
             assert name.partition(".")[0] not in {"lightning", "pytorch_lightning"}, (
                 path,
@@ -85,7 +86,7 @@ def test_the_model_imports_no_training_code():
 
             if name.startswith("geosave.ml."):
                 module = name.removeprefix("geosave.ml.torch.").partition(".")[0]
-                assert module in {"model", "typing"}, (path, name)
+                assert module == "models", (path, name)
 
 
 @pytest.mark.slow
@@ -97,12 +98,9 @@ def test_discovering_and_building_a_model_loads_no_lightning():
 
         assert set(models.__all__) <= set(dir(models))
 
-        models.ModelChain.from_config({
-            "head": {
-                "name": "segmentation",
-                "init_args": {"feature_channels": 4, "num_classes": 2},
-            },
-        })
+        import geosave as gs
+
+        gs.create_torch_model("segmentation")
 
         loaded = {"lightning", "pytorch_lightning"}.intersection(sys.modules)
         assert not loaded, loaded

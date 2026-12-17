@@ -62,16 +62,29 @@ def test_a_store_reads_back_the_raster_written(tmp_path, write, suffix) -> None:
         assert_same_raster(restored, written)
 
 
-@pytest.mark.parametrize("write", [io.write_geotiff, io.write_cog])
+@pytest.mark.parametrize("write", ["to_geotiff", "to_cog"])
 def test_a_geotiff_reads_back_the_observation_written(tmp_path, write) -> None:
     written = build_described_raster()
 
-    restored = open_raster(write(written, tmp_path / "scene.tif"))
+    restored = open_raster(getattr(written.gs, write)(tmp_path / "scene.tif"))
 
     # GDAL states the pixel-area convention in the file's own tags.
     assert restored.attrs.pop("AREA_OR_POINT") == "Area"
     # A GeoTIFF holds one instant, so its time dim comes back as scalar coords.
     assert_same_raster(restored, written.squeeze("time"))
+
+
+@pytest.mark.parametrize(
+    ("write", "suffix"), [(io.write_zarr_tree, ".zarr"), (io.write_netcdf_tree, ".nc")]
+)
+def test_tree_rejects_unknown_encoding_names_before_scheduling(tmp_path, write, suffix):
+    tree = xr.DataTree.from_dict({"/optical": build_raster()})
+    path = tmp_path / f"scene{suffix}"
+
+    with pytest.raises(KeyError, match="reed"):
+        write(tree, path, encoding={"reed": {"dtype": "uint8"}}, compute=False)
+
+    assert not path.exists()
 
 
 @pytest.mark.parametrize(
@@ -173,6 +186,25 @@ def test_masked_measurements_require_a_fill_when_written_as_integers(tmp_path):
         xr.testing.assert_identical(stored.gs.mask_and_scale(), masked)
 
 
+@pytest.mark.parametrize(
+    ("write", "suffix"),
+    [("to_geotiff", ".tif"), ("to_cog", ".tif"), ("to_netcdf", ".nc")],
+)
+def test_failed_pixel_encoding_preserves_the_previous_file(tmp_path, write, suffix):
+    scene = build_raster()[["red"]]
+    path = getattr(scene.gs, write)(tmp_path / f"scene{suffix}")
+    original = path.read_bytes()
+
+    measurements = scene.astype("float32").chunk().where(scene.red != 1000)
+    measurements.red.encoding["dtype"] = "uint16"
+    pending = getattr(measurements.gs, write)(path, overwrite=True, compute=False)
+
+    with pytest.raises(ValueError, match="write_nodata"):
+        pending.compute()
+
+    assert path.read_bytes() == original
+
+
 def test_unsigned_missing_codes_are_checked_before_reinterpreting_the_sign(tmp_path):
     raw = build_raster()[["red"]].astype("int16")
     raw.red.values[:] = [[0, -3], [-2, -1]]
@@ -185,3 +217,24 @@ def test_unsigned_missing_codes_are_checked_before_reinterpreting_the_sign(tmp_p
     with open_raster(path) as stored:
         np.testing.assert_array_equal(stored.red, [[0, -3], [-1, -1]])
         xr.testing.assert_identical(stored.gs.mask_and_scale(), decoded)
+
+
+@pytest.mark.parametrize("write", ["to_geotiff", "to_cog"])
+def test_tiff_preserves_single_and_stacked_band_names_and_pixels(tmp_path, write):
+    scene = build_raster(packed=True).chunk()
+    for raster, names in [
+        (scene["red"], ["red"]),
+        (scene.gs.to_array(), list(scene.data_vars)),
+    ]:
+        path = tmp_path / f"{len(names)}.tif"
+        pending = getattr(raster.gs, write)(path, compute=False)
+        assert not path.exists()
+
+        with open_raster(pending.compute()) as saved:
+            assert list(saved.data_vars) == names
+            assert saved.gs.geobox == scene.gs.geobox
+            for name in names:
+                np.testing.assert_allclose(
+                    saved[name].gs.mask_and_scale(), scene[name].gs.mask_and_scale()
+                )
+                np.testing.assert_array_equal(saved[name], scene[name])

@@ -11,7 +11,7 @@ import xarray as xr
 from dask.base import compute
 
 
-def summary(
+def raster_stats(
     rasters: xr.Dataset | xr.DataArray | Iterable[xr.Dataset | xr.DataArray],
 ) -> pd.DataFrame:
     """Summarise each variable over the present pixels of every raster.
@@ -39,10 +39,10 @@ def summary(
             a variable holds no present pixel.
 
     Examples:
-        >>> gs.summary(scene)  # one row per variable
-        >>> gs.summary(scene["B04"])  # one row for one band
+        >>> gs.raster_stats(scene)  # one row per variable
+        >>> gs.raster_stats(scene["B04"])  # one row for one band
         >>> tiles = [gs.open_raster(path) for path in paths]
-        >>> gs.summary(tiles)
+        >>> gs.raster_stats(tiles)
              minimum  maximum  mean  stddev  valid_percent
         B04   0.0001   1.6528  0.12    0.08          100.0
         B08   0.0001   1.5872  0.25    0.08           99.9
@@ -57,7 +57,7 @@ def summary(
     for raster in variables[1:]:
         if set(raster) != set(names):
             raise ValueError(
-                f"summary pools variables by name, but a raster holds "
+                f"raster_stats pools variables by name, but a raster holds "
                 f"{list(raster)} where the first holds {names}"
             )
 

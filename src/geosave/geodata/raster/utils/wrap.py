@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from datetime import datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import dask.array as da
 import numpy as np
@@ -13,6 +13,7 @@ import xarray as xr
 from odc.geo.xr import wrap_xr as wrap_odc_xr
 
 from geosave.geodata.conventions import BAND_DIMENSION
+from geosave.typing import DataArray
 
 if TYPE_CHECKING:
     import torch
@@ -24,7 +25,7 @@ if TYPE_CHECKING:
 type TimeLabel = str | datetime | np.datetime64
 
 
-def wrap_xr(
+def wrap_raster(
     pixels: np.ndarray | da.Array | torch.Tensor,
     grid: GeoBox | GCPGeoBox,
     *,
@@ -42,7 +43,7 @@ def wrap_xr(
     dims: tuple[str, ...] | None = None,
     axis: int | None = None,
     **attrs: Any,
-) -> xr.DataArray:
+) -> DataArray:
     """Wrap pixels whose last two axes are a grid as a georeferenced DataArray.
 
     `odc.geo.xr.wrap_xr` with GeoSave metadata: the inverse of `.gs.to_numpy()`
@@ -70,7 +71,7 @@ def wrap_xr(
         DataArray on `grid`.
 
     Examples:
-        >>> predicted = gs.wrap_xr(
+        >>> predicted = gs.wrap_raster(
         ...     class_ids, image.gs.geobox, name="class_id", nodata=255,
         ...     class_map={0: "water", 1: "trees"},
         ... )
@@ -108,4 +109,4 @@ def wrap_xr(
     if class_map is not None:
         raster = raster.gs.write_flags(class_map, color_map)
 
-    return raster
+    return cast(DataArray, raster)

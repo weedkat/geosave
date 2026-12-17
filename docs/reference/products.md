@@ -81,7 +81,7 @@ for leaf in tree.leaves:
 Leaves are named `grid_0`, `grid_1` and so on, finest first. The first
 Item defines the band layout for all observations. ODC crops each mosaic
 to the region and can resample grids with different pixel origins.
-Use `load()` to choose one output grid, as the pipeline's `Ingestor` does.
+Use `load()` to choose one output grid, as the pipeline's `RasterIngestor` does.
 
 ## Overlapping Items
 
@@ -132,7 +132,7 @@ with `s2.client.search_items()` and pass the resulting Items to `load` or
 
 `eo:cloud_cover` describes the whole Item. SCL describes individual pixels.
 Derive flags from the acquired Dataset with [features](features.md), or
-choose a [preprocessing step](../guides/pipeline.md#leave-clouds-out-of-the-prediction)
+choose a [preprocessing step](../guides/preprocessing.md#identify-cloudy-observations)
 to repeat the operation in training and prediction.
 
 ```python

@@ -1,1 +1,1 @@
-"""The pipeline's contract for running a model on prepared rasters."""
+"""Task outputs returned by prediction pipelines."""

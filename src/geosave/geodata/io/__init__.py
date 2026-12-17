@@ -7,6 +7,7 @@ by suffix. For a known format, call its reader directly, such as
 
 from typing import TYPE_CHECKING, Any
 
+from geosave.geodata.io.gdal_env import configure_gdal
 from geosave.geodata.raster.io.geotiff import (
     COGWriteOptions,
     GeoTIFFOpenOptions,
@@ -18,6 +19,7 @@ from geosave.geodata.raster.io.geotiff import (
 )
 from geosave.geodata.raster.io.netcdf import (
     NetCDFOpenOptions,
+    NetCDFTreeWriteOptions,
     NetCDFWriteOptions,
     open_netcdf,
     open_netcdf_tree,
@@ -37,6 +39,7 @@ from geosave.geodata.raster.io.zarr import (
 from geosave.geodata.vector.io.geoparquet import (
     GeoParquetOpenOptions,
     GeoParquetWriteOptions,
+    StacGeoParquetWriteOptions,
     open_geoparquet,
     write_geoparquet,
 )
@@ -68,6 +71,7 @@ def __dir__() -> list[str]:
 
 
 __all__ = [
+    "configure_gdal",
     "open_geotiff",
     "write_geotiff",
     "write_cog",
@@ -93,6 +97,7 @@ __all__ = [
     "GeoTIFFOpenOptions",
     "SharedTIFFWriteOptions",
     "NetCDFOpenOptions",
+    "NetCDFTreeWriteOptions",
     "NetCDFWriteOptions",
     "ZarrOpenOptions",
     "ZarrWriteOptions",
@@ -100,4 +105,5 @@ __all__ = [
     "OGRWriteOptions",
     "GeoParquetOpenOptions",
     "GeoParquetWriteOptions",
+    "StacGeoParquetWriteOptions",
 ]

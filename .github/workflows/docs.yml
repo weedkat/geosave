@@ -6,13 +6,14 @@ on:
     paths:
       - "docs/**"
       - "README.md"
-      - "examples/01_rasters.ipynb"
+      - "examples/*.ipynb"
+      - "examples/configs/**"
+      - "scripts/render_examples.py"
       - "tests/examples/test_notebooks.py"
       - "zensical.toml"
       - "src/geosave/**/*.py"
       - "scripts/opener_docstrings.py"
       - "scripts/check_doc_examples.py"
-      - "scripts/references/storage-options.txt"
       - "pyproject.toml"
       - "uv.lock"
       - ".github/workflows/docs.yml"
@@ -43,8 +44,11 @@ jobs:
       - name: Check opener docstring freshness
         run: uv run python scripts/opener_docstrings.py --check
 
-      - name: Check introductory examples
+      - name: Check offline documentation examples
         run: uv run python scripts/check_doc_examples.py
+
+      - name: Render saved notebook examples
+        run: uv run python scripts/render_examples.py
 
       - name: Build site
         run: uv run zensical build
@@ -60,8 +64,8 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
-      - name: Run the Sentinel-2 map section of Raster basics
-        run: uv run --group dev pytest -m integration tests/examples/test_notebooks.py::test_raster_map_runs
+      - name: Run Raster basics
+        run: uv run --group dev pytest -m integration tests/examples/test_notebooks.py::test_rasters_runs
 
   deploy:
     needs: build

@@ -41,7 +41,7 @@ def observation(tmp_path):
         {"red": (("y", "x"), np.arange(16, dtype="uint16").reshape(4, 4))}, grid
     )
     raster = raster.assign_coords(time=np.datetime64("2025-01-15"))
-    path = gs.io.write_cog(raster, tmp_path / "red.tif")
+    path = raster.gs.to_cog(tmp_path / "red.tif")
     item = next(create_file_items({"red": path}))
     item.collection_id = "local"
     item.properties["eo:cloud_cover"] = 20.0
@@ -55,7 +55,7 @@ def _add_coarse_asset(item, raster, tmp_path):
         raster.gs.geobox.zoom_out(2),
     )
     coarse = coarse.assign_coords(time=np.datetime64("2025-01-15"))
-    path = gs.io.write_cog(coarse, tmp_path / "swir.tif")
+    path = coarse.gs.to_cog(tmp_path / "swir.tif")
     for key, asset in next(create_file_items({"swir": path})).assets.items():
         item.add_asset(key, asset)
     return coarse
@@ -173,7 +173,7 @@ def test_native_multiband_load_uses_asset_defaults_and_band_overrides(
 ):
     _, raster = observation
     pair = raster.assign(nir=raster.red.copy())
-    path = gs.io.write_cog(pair, tmp_path / "reflectance.tif")
+    path = pair.gs.to_cog(tmp_path / "reflectance.tif")
     item = next(create_file_items({"reflectance": path}, collection="local"))
     fields = item.assets["reflectance"].extra_fields
     del fields["raster:bands"], fields["eo:bands"]
@@ -265,7 +265,7 @@ def test_resampling_preserves_valid_zeros_and_converts_missing_pixels(
     item, raster = observation
     # Only the second file marks zero as missing.
     tagged = raster.gs.write_nodata(0).assign_coords(time=np.datetime64("2025-01-16"))
-    path = gs.io.write_cog(tagged, tmp_path / "tagged.tif")
+    path = tagged.gs.to_cog(tmp_path / "tagged.tif")
     second = next(create_file_items({"red": path}, collection="local"))
 
     grid = raster.gs.geobox
@@ -609,7 +609,7 @@ def test_native_load_mosaics_neighboring_tiles_at_the_same_resolution(
     east_grid = raster.gs.geobox.translate_pix(4, 0)
     east_pixels = np.full((4, 4), 99, dtype="uint16")
     east_raster = build_dataset({"red": (("y", "x"), east_pixels)}, east_grid)
-    path = gs.io.write_cog(east_raster, tmp_path / "east.tif")
+    path = east_raster.gs.to_cog(tmp_path / "east.tif")
     east = next(
         create_file_items({"red": path}, collection="local", datetime=west.datetime)
     )

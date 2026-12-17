@@ -103,6 +103,30 @@ def test_header_download_survives_server_shutdown(scene, port, tmp_path):
                 arg=[page.locator("canvas").first.element_handle(), original_width],
                 timeout=5000,
             )
+            page.get_by_title("Draw a region", exact=False).last.click()
+            box = page.locator("canvas").first.bounding_box()
+            x = box["x"] + box["width"] / 2
+            y = box["y"] + box["height"] / 2
+
+            # Long press starts and finishes a region. Give each intermediate
+            # corner its own tap, outside Bokeh's double-click interval.
+            page.mouse.click(x + 80, y - 80, delay=450)
+            page.mouse.click(x + 80, y + 80)
+            page.wait_for_timeout(400)
+            page.mouse.click(x - 80, y + 80)
+            page.wait_for_timeout(400)
+            page.mouse.click(x - 80, y - 80, delay=450)
+
+            page.wait_for_function(
+                """() => [...Bokeh.documents[0].all_models].some(m =>
+                    m.type === 'PolyDrawTool' &&
+                    m.renderers[0].data_source.data.xs[0]?.length === 4
+                )""",
+                timeout=5000,
+            )
+            geometry = viewer.drawn_geometry
+            assert geometry is not None
+            assert geometry.area > 0
             page.close()
             viewer.close()
 
@@ -144,9 +168,9 @@ def test_header_download_survives_server_shutdown(scene, port, tmp_path):
         viewer.close()
 
 
-def test_resizing_the_time_series_keeps_the_map_and_player_live(monthly, port):
+def test_resizing_a_table_keeps_the_map_and_player_live(monthly, fields, port):
     playwright = pytest.importorskip("playwright.sync_api")
-    viewer = monthly.gs.explore("B04", basemap="None")
+    viewer = monthly.gs.explore("B04", basemap="None") * fields.gs.explore()
     viewer.serve(port=port, threaded=True, open=False, verbose=False)
     try:
         with playwright.sync_playwright() as runtime:
@@ -157,11 +181,14 @@ def test_resizing_the_time_series_keeps_the_map_and_player_live(monthly, port):
             page = browser.new_page(viewport={"width": 1400, "height": 1000})
             page.goto(f"http://localhost:{port}/")
             page.get_by_text("2024-03-05", exact=True).wait_for(timeout=60000)
+            # The data panel fits its contents once Tabulator renders its rows.
+            page.locator(".tabulator-row").first.wait_for()
             wait_for_raster(page)
 
             canvas = page.locator("canvas").first
-            height = canvas.bounding_box()["height"]
             handle = page.get_by_title("Drag to resize the map and tables")
+            handle.wait_for()
+            height = canvas.bounding_box()["height"]
             box = handle.bounding_box()
             x = box["x"] + box["width"] / 2
             page.mouse.move(x, box["y"] + 1)
@@ -183,6 +210,7 @@ def test_resizing_the_time_series_keeps_the_map_and_player_live(monthly, port):
             wait_for_raster(page)
 
             # April's values are twice March's, so the server must refit the legend.
+            page.get_by_role("tab", name="Legend", exact=True).click()
             limits = page.locator("small").filter(has_text=" — ")
             march = limits.inner_text()
             page.get_by_role("button", name="Next frame").click()
@@ -343,15 +371,43 @@ def test_native_catalog_selection_renders_and_removes_raster(
                 errors = []
                 page.on("pageerror", lambda error: errors.append(str(error)))
                 page.goto(f"http://localhost:{port}/catalog_only")
-                # The first row's raster column, a tick toggled by a click
-                check = page.locator(
-                    '.tabulator-row .tabulator-cell[tabulator-field="raster"]'
-                ).first
+                check = page.locator('.tabulator-row input[type="checkbox"]').first
                 check.wait_for(timeout=60000)
-                for _ in range(2):
+                filters = page.get_by_text("Filters", exact=True)
+                metadata = page.get_by_text("STAC metadata", exact=True)
+                search = page.locator(
+                    '.tabulator-header [tabulator-field="id"] .tabulator-header-filter input'
+                )
+                version = page.locator(
+                    '.tabulator-row [tabulator-field="stac_version"]'
+                ).first
+                assert not search.is_visible()
+                assert not version.is_visible()
+                filters.click()
+                search.wait_for(timeout=5000)
+                metadata.click()
+                version.wait_for(timeout=5000)
+                filters.click()
+                search.wait_for(state="hidden", timeout=5000)
+                metadata.click()
+                version.wait_for(state="hidden", timeout=5000)
+
+                page.get_by_role("button", name="Collapse data panel").click()
+                check.wait_for(state="hidden", timeout=5000)
+                page.get_by_role("button", name="Close drawer").click()
+                page.get_by_role("button", name="Open drawer").wait_for()
+                assert not check.is_visible()
+                page.get_by_role("button", name="Open drawer").click()
+                page.get_by_role("button", name="Open data panel", exact=True).click()
+                check.wait_for(timeout=5000)
+
+                page.locator('.tabulator-row [tabulator-field="id"]').first.click()
+                assert not check.is_checked()
+                select_all = page.locator('.tabulator-header input[type="checkbox"]')
+                for checkbox in (check, select_all):
                     frame_sizes.clear()
                     started = time.perf_counter()
-                    check.click()
+                    checkbox.check()
                     page.wait_for_function("""() => Bokeh.documents.some(doc =>
                         [...doc._all_models.values()].some(model =>
                             model.type === 'GlyphRenderer' && model.visible
@@ -366,11 +422,6 @@ def test_native_catalog_selection_renders_and_removes_raster(
                             "websocket_payload_bytes": sum(frame_sizes),
                         }
                     )
-                    # Footprints and raster loading are independent browser controls.
-                    footprint = page.locator(
-                        '.tabulator-row input[type="checkbox"]'
-                    ).first
-                    footprint.uncheck()
                     page.wait_for_function("""() => Bokeh.documents.every(doc =>
                         [...doc._all_models.values()].every(model =>
                             model.type !== 'GlyphRenderer' || !model.visible
@@ -378,8 +429,7 @@ def test_native_catalog_selection_renders_and_removes_raster(
                             || !model.data_source.data.xs?.length
                         ))""")
                     wait_for_raster(page)
-                    footprint.check()
-                    check.click()
+                    checkbox.uncheck()
                     page.wait_for_function("""() => Bokeh.documents.every(doc =>
                         [...doc._all_models.values()].every(model =>
                             model.type !== 'GlyphRenderer' || !model.visible
@@ -505,3 +555,45 @@ def wait_for_raster(page):
             return
         time.sleep(0.05)
     pytest.fail("the map has no colored raster pixels")
+
+
+@pytest.mark.integration
+def test_vscode_explorer_loads_after_plot_output_is_cleared():
+    """The Explorer cell must load Bokeh even when the plot cell is gone."""
+    nbformat = pytest.importorskip("nbformat")
+    nbclient = pytest.importorskip("nbclient")
+    playwright = pytest.importorskip("playwright.sync_api")
+    notebook = nbformat.v4.new_notebook(
+        cells=[
+            nbformat.v4.new_code_cell("""
+import os
+os.environ["VSCODE_PID"] = "1"
+import geosave as gs
+from IPython.utils.capture import capture_output
+
+image = gs.open_raster("sample-scene.tif")
+with capture_output():
+    image.gs.plot("red", show_location=False)
+"""),
+            nbformat.v4.new_code_cell('image["red"].gs.explore()'),
+        ]
+    )
+    assets = Path(__file__).resolve().parents[4] / "docs/assets"
+    nbclient.NotebookClient(notebook, kernel_name="python3", timeout=90).execute(
+        cwd=str(assets)
+    )
+
+    with playwright.sync_playwright() as runtime:
+        browser = runtime.chromium.launch(
+            executable_path=os.environ.get("GEOSAVE_BROWSER")
+        )
+        page = browser.new_page()
+        errors = []
+        page.on("pageerror", lambda exc: errors.append(str(exc)))
+        for output in notebook.cells[-1].outputs:
+            script = output.get("data", {}).get("application/javascript")
+            if script:
+                page.add_script_tag(content=script)
+        page.wait_for_function("!!window.Bokeh?.Panel", timeout=15000)
+        assert not errors
+        browser.close()

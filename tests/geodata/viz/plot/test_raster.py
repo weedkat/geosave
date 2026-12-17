@@ -10,6 +10,8 @@ from matplotlib.axes import Axes
 from odc.geo.geobox import GeoBox
 
 from geosave.geodata.raster import attrs
+from geosave.geodata.region.geocode import Place
+from geosave.geodata.region.region import GeoRegion
 from tests.conftest import build_dataset as build_raster
 
 matplotlib.use("agg")
@@ -100,7 +102,7 @@ class TestClassMap:
         ]
         hv.render(drawn)
 
-    def test_absent_pixels_draw_as_no_class(self) -> None:
+    def test_declared_nodata_draws_black_by_default(self) -> None:
         class_ids = np.array(
             [[0, 1, 8, 0], [1, 8, 0, 1], [8, 0, 1, 8], [0, 1, 8, 0]], dtype="uint8"
         )
@@ -109,9 +111,43 @@ class TestClassMap:
             {1: "trees", 8: "snow"}, {1: "#397d49", 8: "#b39fe1"}, target=["cover"]
         )
 
-        drawn = map_of(raster.gs.plot("cover"))
+        plot = raster.gs.plot("cover")
+        drawn = map_of(plot)
 
-        assert np.isnan(drawn.dimension_values("R")).any()
+        for channel in "RGB":
+            assert drawn.dimension_values(channel, flat=False)[0, 0] == 0
+        legend = hv.render(plot).legends[0]
+        assert [text.get_text() for text in legend.get_texts()] == [
+            "trees",
+            "snow",
+            "nodata",
+        ]
+        np.testing.assert_array_equal(
+            legend.legend_handles[-1].get_facecolor()[0], [0, 0, 0, 1]
+        )
+
+    def test_custom_nodata_color_keeps_the_label_and_changes_only_the_plot(
+        self, labels: xr.Dataset
+    ) -> None:
+        cover = labels.landcover.gs.write_nodata(0).gs.write_flags(
+            {0: "unlabelled", 1: "trees", 8: "snow"}, {0: "#000000"}
+        )
+
+        plot = cover.gs.plot(nodata_color="#ff0080")
+        drawn = map_of(plot)
+        pixel = [drawn.dimension_values(c, flat=False)[0, 0] for c in "RGB"]
+        np.testing.assert_allclose(pixel, [1, 0, 128 / 255])
+        assert cover.gs.color_map[0] == "#000000"
+
+        legend = hv.render(plot).legends[0]
+        assert [text.get_text() for text in legend.get_texts()] == [
+            "unlabelled",
+            "trees",
+            "snow",
+        ]
+        np.testing.assert_allclose(
+            legend.legend_handles[0].get_facecolor()[0], [1, 0, 128 / 255, 1]
+        )
 
 
 class TestConstraints:
@@ -132,6 +168,33 @@ class TestConstraints:
 
 
 class TestOutput:
+    def test_location_includes_the_centroid_even_offline(
+        self, rgb: xr.Dataset, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        place = Place(city="Semarang", state="Central Java", country="Indonesia")
+        monkeypatch.setattr(GeoRegion, "locate", lambda _: place)
+        longitude, latitude = rgb.gs.region.lonlat
+        centroid = f"{abs(latitude):.4f}°S  {longitude:.4f}°E"
+        caption = panel_axes(rgb.gs.plot())[0].get_xlabel()
+        assert caption == f"Semarang, Central Java, Indonesia\n{centroid}"
+
+        monkeypatch.setattr(GeoRegion, "locate", lambda _: None)
+        caption = panel_axes(rgb.B04.gs.plot())[0].get_xlabel()
+        assert caption == f"Place unavailable\n{centroid}"
+
+    def test_location_can_be_skipped_without_hiding_dates(
+        self, rgb: xr.Dataset, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            GeoRegion, "locate", lambda _: pytest.fail("unexpected lookup")
+        )
+        dated = rgb.assign_coords(time=np.datetime64("2024-03-05"))
+        plot = dated.gs.plot(show_location=False) + dated.B04.gs.plot(xlabel="Tile A")
+
+        first, second = panel_axes(plot)
+        assert first.get_xlabel().startswith("2024-03-05")
+        assert second.get_xlabel() == first.get_xlabel() + "\nTile A"
+
     def test_saves_a_png(self, labels: xr.Dataset, tmp_path) -> None:
         written = tmp_path / "landcover.png"
         hv.save(labels.gs.plot("landcover"), written, backend="matplotlib", fmt="png")

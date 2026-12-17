@@ -56,23 +56,22 @@ def test_checking_a_raster_row_adds_its_layer(catalog, monthly):
     table = viewer.tables["Scenes"]
     assert table.is_catalog is True
 
-    table.raster_rows = [0]
-    assert list(table.rasters) == [0]
-    raster = table.rasters[0]
+    table.selection = [0]
+    (raster,) = viewer.visible_rasters()
     assert isinstance(raster, RasterLayer)
     assert raster.time == monthly.time.values[0]
     viewer.close()
 
 
-def test_panning_and_status_changes_reuse_glyphs_until_the_style_changes(fields):
+def test_panning_reuses_glyphs_until_the_style_changes(fields):
     viewer = Explorer(tables={"Fields": fields}, basemap="None")
     try:
         table = viewer.tables["Fields"]
         table.selection = [0]
         layer = table.footprints
+        assert layer is not None
         original = layer.draw(None)
 
-        table.error = "Unable to open raster"
         panned = create_view((0, 1000), (0, 1000), shape=(500, 500))
         assert layer.draw(panned) is original
 
@@ -127,7 +126,8 @@ def test_catalog_display_aligns_every_grid_onto_the_finest_node(tmp_path, shifte
     viewer = Explorer(catalogs={"Scenes": catalog}, basemap="None")
     table = viewer.tables["Scenes"]
     # Nested or shifted, the display resamples onto the finest node grid.
-    opened = table.open_row_raster(0)
+    table.selection = [0]
+    (opened,) = viewer.visible_rasters()
     assert opened.data.gs.geobox == fine.gs.geobox
     assert opened.data.height.chunks is not None
     expected = np.full((4, 4), 7)

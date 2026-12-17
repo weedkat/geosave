@@ -1,21 +1,20 @@
 """Read labelled images and release the classifier with its input preparation."""
 
-from typing import TYPE_CHECKING, Any, cast
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Literal, cast
 
 from lightning import LightningDataModule
 from torch.utils.data import DataLoader
 
 import geosave as gs
-from geosave.geodata.raster.sampling.typing import Sampling
+from geosave.geodata.products.base import RasterProduct
+from geosave.geodata.utils.datetime import Freq
 from geosave.geodata.utils.storage import create_upath
-from geosave.ml.pipeline.ingestion.ingestor import Ingestor
-from geosave.ml.pipeline.pipeline import Pipeline
-from geosave.ml.pipeline.prediction.torch.classification import ClassificationPredictor
-from geosave.ml.pipeline.preprocessing.preprocessor import Preprocessor
-from geosave.ml.pipeline.preprocessing.steps.base import Step
-from geosave.ml.pipeline.publishing.base import Publisher
-from geosave.ml.torch.model.chain.chain import ModelChain
-from geosave.ml.torch.transforms.augmenter import ImageAugmenter
+from geosave.ml.pipeline.ingestion.raster.base import RasterIngestor
+from geosave.ml.pipeline.preprocessing.raster.base import RasterPreprocessor, RasterStep
+from geosave.ml.torch.models.composition.model import Model
+from geosave.ml.torch.pipelines.classification import ClassificationPipeline
+from geosave.ml.torch.transforms.augmenter import Augmentation, ImageAugmenter
 
 from .dataset import ClassificationDataset
 
@@ -26,40 +25,62 @@ if TYPE_CHECKING:
 class ClassificationDataModule(LightningDataModule):
     """Pair whole images with integer class IDs and build the released pipeline.
 
-    Each row holds one temporal sample. Prepare images at the intended model
+    Each row holds one temporal group. Prepare images at the intended model
     size before batching. Spatial augmentation applies to training imagery
-    only. The class ID describes the full sample.
+    only. The class ID describes the full group.
 
     Args:
         table: CSV or Parquet table. Image paths are relative to the table.
         raster_columns: Names of the input raster columns.
         target_column: Column containing an integer class ID for each row.
         split_column: Column containing train, val or test.
+        ingestor: Products keyed by raster name, for example
+            `{"image": gs.products.Sentinel2L2A(bands=["B04", "B08"])}`.
+            Regional prediction uses them to fetch missing rasters. Omit
+            for supplied rasters only.
+        preprocessing: Input preparation shared with the release.
+        preprocessing_outputs: Raster names to keep or a mapping from prepared
+            keys to model keys. Omit to use all prepared rasters.
+        temporal_freq: Calendar bucket frequency, daily ("D") by default.
+            Use "MS" for calendar months.
+        temporal_size: Consecutive buckets per group (default 1). Set to 3 with
+            `temporal_freq="MS"` for a three-month window.
+        temporal_stride: Buckets between window starts. Defaults to 1.
+        temporal_keep: Which observation to keep per raster in each bucket,
+            "first" or "last" (default).
+        temporal_missing: Skip windows missing any dated input in any
+            bucket ("skip", default) or raise an error ("raise").
+            Each labelled row must yield exactly one group.
         class_map: Consecutive IDs from zero mapped to class names.
-        preprocessing_steps: Input preparation shared with the release.
-        sampling: Temporal sampling of each row and released input.
-        batch_size: Whole samples per batch.
+        augmentations: Training-only Kornia transforms shared across image inputs.
+        batch_size: Whole groups per batch.
         num_workers: DataLoader worker count. Zero loads in the main process.
-        augmentations: Training augmentations shared across image inputs.
-        ingestor: Fetches missing rasters by name during regional prediction.
-        publisher: Optional writer for whole-sample classification results.
     """
 
     def __init__(
         self,
         table: str,
         *,
+        # Table
         raster_columns: list[str],
         target_column: str = "target",
         split_column: str = "split",
+        # Input preparation
+        ingestor: dict[str, RasterProduct] | None = None,
+        preprocessing: Sequence[RasterStep] | None = None,
+        preprocessing_outputs: list[str] | dict[str, str] | None = None,
+        temporal_freq: Freq = "D",
+        temporal_size: int = 1,
+        temporal_stride: int = 1,
+        temporal_keep: Literal["first", "last"] = "last",
+        temporal_missing: Literal["skip", "raise"] = "skip",
+        # Targets
         class_map: dict[int, str],
-        preprocessing_steps: list[Step] | None = None,
-        sampling: Sampling | None = None,
+        # Training
+        augmentations: Sequence[Augmentation] | None = None,
         batch_size: int,
         num_workers: int = 0,
-        augmentations: list[dict[str, Any]] | None = None,
-        ingestor: Ingestor | None = None,
-        publisher: Publisher | None = None,
+        # Evaluation and prediction
     ) -> None:
         super().__init__()
         self.save_hyperparameters()
@@ -72,28 +93,47 @@ class ClassificationDataModule(LightningDataModule):
         self.num_workers = num_workers
         self.augmenter = ImageAugmenter(augmentations) if augmentations else None
 
-        self.ingestor = ingestor
-        self.preprocessor = Preprocessor(preprocessing_steps or [])
-        self.predictor = ClassificationPredictor(class_map, sampling)
-        self.publisher = publisher
+        self.ingestor = RasterIngestor(ingestor) if ingestor else None
 
-    def create_pipeline(self, model: ModelChain) -> Pipeline:
-        """Build a classifier release without opening any training files."""
-        return Pipeline(
+        if not preprocessing and preprocessing_outputs is None:
+            preprocessing_outputs = raster_columns
+        self.preprocessor = RasterPreprocessor(
+            preprocessing or [], outputs=preprocessing_outputs
+        )
+
+        if len(class_map) < 2 or set(class_map) != set(range(len(class_map))):
+            raise ValueError(
+                "class_map needs at least two consecutive class IDs from 0"
+            )
+
+        self.class_map = class_map
+        self.temporal_freq = temporal_freq
+        self.temporal_size = temporal_size
+        self.temporal_stride = temporal_stride
+        self.temporal_keep: Literal["first", "last"] = temporal_keep
+        self.temporal_missing: Literal["skip", "raise"] = temporal_missing
+
+    def create_pipeline(self, model: Model) -> ClassificationPipeline:
+        """Pair the trained model with the data preparation and task settings."""
+        return ClassificationPipeline(
             model,
-            self.predictor,
-            preprocessor=self.preprocessor,
             ingestor=self.ingestor,
-            publisher=self.publisher,
+            preprocessor=self.preprocessor,
+            class_map=self.class_map,
+            temporal_freq=self.temporal_freq,
+            temporal_size=self.temporal_size,
+            temporal_stride=self.temporal_stride,
+            temporal_keep=self.temporal_keep,
+            temporal_missing=self.temporal_missing,
         )
 
     def setup(self, stage: str) -> None:
         """Open train and val for fit, or the requested evaluation split."""
         module = cast("ClassificationModule", getattr(self.trainer, "lightning_module"))
-        if module.num_classes != len(self.predictor.class_map):
+        if module.num_classes != len(self.class_map):
             raise ValueError(
                 f"module num_classes={module.num_classes} differs from "
-                f"the {len(self.predictor.class_map)} classes in class_map"
+                f"the {len(self.class_map)} classes in class_map"
             )
 
         rows = gs.open_table(self.table)
@@ -106,7 +146,6 @@ class ClassificationDataModule(LightningDataModule):
         for column in self.raster_columns:
             rows[column] = [str(folder / path) for path in rows[column]]
 
-        model = module.model
         if stage == "fit":
             train = rows.loc[splits == "train"]
             if train.empty:
@@ -116,9 +155,7 @@ class ClassificationDataModule(LightningDataModule):
                 train[self.raster_columns].to_dict("records"),
                 train[self.target_column].tolist(),
                 preprocessor=self.preprocessor,
-                predictor=self.predictor,
-                pixel_inputs=model.pixel_inputs,
-                context_inputs=model.context_inputs,
+                context_readers=module.model.context,
                 ingestor=self.ingestor,
             )
 
@@ -131,9 +168,7 @@ class ClassificationDataModule(LightningDataModule):
                 val[self.raster_columns].to_dict("records"),
                 val[self.target_column].tolist(),
                 preprocessor=self.preprocessor,
-                predictor=self.predictor,
-                pixel_inputs=model.pixel_inputs,
-                context_inputs=model.context_inputs,
+                context_readers=module.model.context,
                 ingestor=self.ingestor,
             )
 
@@ -146,9 +181,7 @@ class ClassificationDataModule(LightningDataModule):
                 test[self.raster_columns].to_dict("records"),
                 test[self.target_column].tolist(),
                 preprocessor=self.preprocessor,
-                predictor=self.predictor,
-                pixel_inputs=model.pixel_inputs,
-                context_inputs=model.context_inputs,
+                context_readers=module.model.context,
                 ingestor=self.ingestor,
             )
 

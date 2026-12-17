@@ -28,7 +28,7 @@ def test_hls_preserves_raw_values_and_describes_each_measurement(
     paths = {}
     for name, values in bands.items():
         data = build_dataset({name: (("y", "x"), values)}, grid)
-        paths[name] = gs.io.write_cog(data, tmp_path / f"{name}.tif")
+        paths[name] = data.gs.to_cog(tmp_path / f"{name}.tif")
 
     product = product_class(bands=list(bands))
     item = next(create_file_items(paths, collection=product.collection))

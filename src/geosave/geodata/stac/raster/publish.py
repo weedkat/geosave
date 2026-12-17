@@ -26,6 +26,7 @@ from geosave.geodata.utils import storage
 from .assets import asset_bands, attach_raster
 
 if TYPE_CHECKING:
+    import geopandas as gpd
     import numpy as np
     from odc.geo.geobox import GeoBox
     from upath import UPath
@@ -250,3 +251,26 @@ def write_assets(
         geotiff.write_files(
             files, driver="COG", compute=True, overwrite=overwrite, **options
         )
+
+
+def publish_catalog(
+    assets: Mapping[str, xr.Dataset],
+    destination: URLPath,
+    *,
+    id_template: str,
+    overwrite: bool,
+) -> gpd.GeoDataFrame:
+    """Write dated COGs under a fresh prefix and commit the catalog last."""
+    from uuid import uuid4
+    from geosave.geodata.stac.catalog.table import create_catalog
+    from geosave.geodata.vector.io.stac_geoparquet import stage_catalog
+
+    root = storage.create_upath(destination)
+    items, files = prepare_items(
+        assets, root / "assets" / uuid4().hex, id_template=id_template
+    )
+    catalog = create_catalog(items)
+    with stage_catalog(catalog, root / "catalog.parquet", overwrite=overwrite):
+        write_assets(files)
+
+    return catalog

@@ -56,5 +56,18 @@ objects in the landing page and quickstart. Reproduce them from a source checkou
 uv run python scripts/check_doc_examples.py --figures
 ```
 
-`explorer-comparison.png` is a browser capture of the running explorer from
-the [explore guide](../guides/explore.md).
+`explorer-ndvi.png` shows the NDVI style controls in the
+[explore guide](../guides/explore.md) with the basemap set to **None**.
+
+`explorer-biomass.png`, `explorer-biomass-trend.png` and
+`explorer-biomass-records.png` show the [map and analysis dialog](../guides/explore.md#biomass-over-time).
+The selected Riverbend pass is at 07:45 UTC on 26 August.
+
+## Notebook screenshots
+
+The [quickstart](../examples/00_quickstart.md) uses two screenshots from the
+saved run. `examples/tensorboard.png` shows run `0` with tags
+filtered to `loss`. `examples/landcover.png` shows the first Item selected
+in the published KHDTK catalog with the basemap set to **None**.
+[Render the gallery](../contributing.md#render-the-gallery) to refresh the
+other figures from the notebooks.

@@ -25,7 +25,7 @@ if TYPE_CHECKING:
     from typing_extensions import Unpack
     from upath import UPath
 
-    from geosave.typing import Dataset, URLPath
+    from geosave.typing import Dataset, Raster, StorageOptions, URLPath
     from geosave.geodata.vector.io.geoparquet import GeoParquetWriteOptions
     from geosave.geodata.vector.io.ogr import OGRWriteOptions
     from geosave.geodata.utils.datetime import DateRange
@@ -170,6 +170,7 @@ class GeoVector:
         self,
         *,
         basemap: str | None = None,
+        height: float = 1.0,
         color: str = "tab:blue",
         alpha: float = 0.3,
     ) -> Explorer:
@@ -177,13 +178,13 @@ class GeoVector:
 
         Hovering a feature shows its attributes. Property and date filters
         narrow the table and map. Rows start unselected. Selecting a row
-        draws its geometry. For catalog footprints, use `rows.stac.explore()`.
-        To view the pixels, load the selected Items with `rows.stac.to_dataset()`
-        and call `.gs.explore()` on the result.
+        draws its geometry, including Item footprints for a catalog.
+        Use `rows.stac.explore()` to browse the catalog's raster pixels.
 
         Args:
             basemap: Basemap under the layers, as `viz.explore.page.map.BASEMAPS` names it.
                 None uses the light basemap.
+            height: Fraction of notebook output height (0 to 1, default 1) or pixels.
             color: Colour of the features.
             alpha: Opacity of polygon fill; 0 draws boundaries only.
 
@@ -201,8 +202,11 @@ class GeoVector:
         from matplotlib.colors import to_hex
         from geosave.geodata.viz.explore.explorer import Explorer
 
-        viewer = Explorer(tables={"Features": self._data}, basemap=basemap)
+        viewer = Explorer(
+            tables={"Features": self._data}, basemap=basemap, height=height
+        )
         layer = viewer.tables["Features"].footprints
+        assert layer is not None
         layer.color = to_hex(color)
         layer.alpha = alpha
         return viewer
@@ -283,7 +287,7 @@ class GeoVector:
 
     def zonal_stats(
         self,
-        raster: xr.Dataset,
+        raster: Raster,
         stats: Sequence[str] = ("sum", "mean", "count"),
         *,
         per_area: AreaUnit | None = None,
@@ -295,8 +299,8 @@ class GeoVector:
         the fraction covered. Decode packed values before calling.
 
         Args:
-            raster: Dataset with one variable per band, on one grid, with an
-                optional time axis, such as `catalog.stac.to_dataset(...)`.
+            raster: A single DataArray, a labelled band stack or a Dataset
+                with one variable per band. All may have a time axis.
             stats: One or more exactextract operations to apply to every band,
                 such as "mean", "quantile(q=0.9)" or "frac" (the share of each
                 class).
@@ -306,7 +310,8 @@ class GeoVector:
 
         Returns:
             A DataFrame indexed like the polygons, with one column per band
-            and statistic, such as `agb_mean` or `agb_quantile_90`. A time
+            and statistic, such as `agb_mean` or `agb_quantile_90`. An unnamed
+            single band uses the statistic alone, such as `mean`. A time
             dimension adds a row per observation with index (polygon, time).
 
         Raises:
@@ -314,7 +319,7 @@ class GeoVector:
                 not metres.
 
         Examples:
-            >>> stats = fields.gs.zonal_stats(raster[["ndvi"]], "mean")
+            >>> stats = fields.gs.zonal_stats(raster["ndvi"], ["mean"])
             >>> fields.join(stats).gs.explore()
             >>> totals = fields.gs.zonal_stats(biomass, ["sum"], per_area="ha")
         """
@@ -327,6 +332,7 @@ class GeoVector:
         path: URLPath,
         *,
         overwrite: bool = False,
+        storage_options: StorageOptions | None = None,
         **options: Unpack[OGRWriteOptions],
     ) -> UPath:
         """Write this vector as one GeoJSON file.
@@ -338,6 +344,7 @@ class GeoVector:
         Args:
             path: Output path or URL ending in `.geojson` or `.json`.
             overwrite: Replace an existing file when true.
+            storage_options: Filesystem options merged into the destination UPath.
             **options: GeoJSON write options.
 
         Returns:
@@ -354,7 +361,13 @@ class GeoVector:
         """
         from geosave.geodata.vector.io import ogr
 
-        return ogr.write_geojson(self._data, path, overwrite=overwrite, **options)
+        return ogr.write_geojson(
+            self._data,
+            path,
+            overwrite=overwrite,
+            storage_options=storage_options,
+            **options,
+        )
 
     def to_geopackage(
         self,
@@ -362,14 +375,16 @@ class GeoVector:
         *,
         layer: str | None = None,
         overwrite: bool = False,
+        storage_options: StorageOptions | None = None,
         **options: Unpack[OGRWriteOptions],
     ) -> UPath:
-        """Write this vector as one layer in a GeoPackage.
+        """Write a GeoPackage containing this vector as its only layer.
 
         Args:
             path: Output path or URL ending in `.gpkg`.
             layer: Layer name. None names the layer after the file stem.
-            overwrite: Replace an existing file when true.
+            overwrite: Replace the entire file, including all existing layers.
+            storage_options: Filesystem options merged into the destination UPath.
             **options: GeoPackage write options.
 
         Returns:
@@ -387,7 +402,12 @@ class GeoVector:
         from geosave.geodata.vector.io import ogr
 
         return ogr.write_geopackage(
-            self._data, path, layer=layer, overwrite=overwrite, **options
+            self._data,
+            path,
+            layer=layer,
+            overwrite=overwrite,
+            storage_options=storage_options,
+            **options,
         )
 
     def to_geoparquet(
@@ -395,6 +415,7 @@ class GeoVector:
         path: URLPath,
         *,
         overwrite: bool = False,
+        storage_options: StorageOptions | None = None,
         **options: Unpack[GeoParquetWriteOptions],
     ) -> UPath:
         """Write features to one GeoParquet file with GeoPandas encoding.
@@ -402,7 +423,8 @@ class GeoVector:
         Args:
             path: Output path or URL ending in `.parquet` or `.geoparquet`.
             overwrite: Replace an existing file when true.
-            **options: GeoParquet/storage options.
+            storage_options: Filesystem options merged into the destination UPath.
+            **options: GeoParquet write options.
 
         Returns:
             UPath of the file, carrying its filesystem options.
@@ -420,5 +442,9 @@ class GeoVector:
         from geosave.geodata.vector.io import geoparquet
 
         return geoparquet.write_geoparquet(
-            self._data, path, overwrite=overwrite, **options
+            self._data,
+            path,
+            overwrite=overwrite,
+            storage_options=storage_options,
+            **options,
         )

@@ -89,6 +89,6 @@ def local_catalog(tmp_path):
     path = gs.stac.create_catalog([item]).stac.to_geoparquet(
         tmp_path / "local.parquet", collections=[collection]
     )
-    client = gs.StacTable(path)
+    client = gs.stac.StacTable(path)
     options = dict(bands=["red", "nir"], groupby="time", chunks={})
     return client, region, grid, options

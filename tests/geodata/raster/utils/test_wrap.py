@@ -10,7 +10,7 @@ def test_wrap_xr_round_trips_to_numpy():
     grid = geobox(shape=(4, 6))
     class_ids = np.arange(24, dtype="uint8").reshape(4, 6)
 
-    predicted = gs.wrap_xr(
+    predicted = gs.wrap_raster(
         class_ids,
         grid,
         name="class_id",
@@ -30,7 +30,7 @@ def test_wrap_xr_stacks_a_leading_axis_on_band_and_stays_lazy():
     grid = geobox(shape=(4, 6))
     logits = da.zeros((3, 4, 6), dtype="float32")
 
-    wrapped = gs.wrap_xr(logits, grid)
+    wrapped = gs.wrap_raster(logits, grid)
 
     assert wrapped.dims == ("band", *grid.dimensions)
     assert isinstance(wrapped.data, da.Array)
@@ -40,7 +40,7 @@ def test_wrap_xr_gives_one_time_label_a_time_dimension():
     grid = geobox(shape=(4, 6))
     instant = xr.DataArray(np.datetime64("2019-07-01T10:23:29"))
 
-    wrapped = gs.wrap_xr(np.zeros((4, 6)), grid, time=instant)
+    wrapped = gs.wrap_raster(np.zeros((4, 6)), grid, time=instant)
 
     assert wrapped.dims == ("time", *grid.dimensions)
     assert wrapped.time.values[0] == np.datetime64("2019-07-01T10:23:29")

@@ -8,20 +8,19 @@ from lightning.pytorch.cli import LRSchedulerCallable, OptimizerCallable
 from lightning.pytorch.utilities.types import OptimizerLRScheduler
 from torch.nn import functional as F
 
-from geosave.ml.torch.model.chain.chain import ModelChain
+from geosave.ml.torch.models.composition.model import Model
 from geosave.ml.torch.optim.param_groups import group_parameters
-from geosave.ml.torch.tasks.regression.supervised.module import EncoderDecoderConfig
 
 
 class MIMModule(LightningModule):
-    """Pretrain a model chain by minimizing absolute error on hidden pixels.
+    """Pretrain a model by minimizing absolute error on hidden pixels.
 
     The DataModule supplies masked inputs, context, the original values and
     a boolean mask. Each chip is scored independently with the same mask
     across all bands and dates of the input being reconstructed.
 
     Args:
-        model: Encoder and decoder settings for a regression head, or a built chain.
+        model: Built regression model for band reconstruction.
         variables: Output names in the prepared input's channel order. For a
             series, name every band of the first date, then the second and so on.
         optimizer: Optimizer class and arguments.
@@ -31,7 +30,7 @@ class MIMModule(LightningModule):
 
     def __init__(
         self,
-        model: EncoderDecoderConfig | ModelChain,
+        model: Model,
         variables: list[str],
         *,
         optimizer: OptimizerCallable = torch.optim.AdamW,
@@ -39,10 +38,9 @@ class MIMModule(LightningModule):
         lr_scheduler: LRSchedulerCallable | None = None,
     ) -> None:
         super().__init__()
-        self.save_hyperparameters()
-
-        if isinstance(model, EncoderDecoderConfig):
-            model = model.build(variables)
+        self.save_hyperparameters(ignore="model")
+        if "_instantiator" in self.hparams:
+            self.save_hyperparameters("model")
 
         self.model = model
         self.variables = variables
@@ -56,7 +54,8 @@ class MIMModule(LightningModule):
         if not isinstance(estimates, torch.Tensor) or not estimates.is_floating_point():
             raise TypeError("MIM requires one floating tensor of reconstructed pixels")
 
-        image = inputs[self.model.pixel_inputs[0]]
+        context = self.model.context
+        image = next(tensor for key, tensor in inputs.items() if key not in context)
         expected = (image.shape[0], len(self.variables), *image.shape[-2:])
         if estimates.shape != expected:
             raise ValueError(
@@ -68,7 +67,14 @@ class MIMModule(LightningModule):
         pixels, context, target, hidden = batch
         estimates = self(**pixels, **context)
         loss = F.l1_loss(estimates[hidden], target[hidden])
-        self.log("train_loss", loss, prog_bar=True)
+        self.log(
+            "train_loss",
+            loss,
+            on_step=True,
+            on_epoch=True,
+            prog_bar=True,
+            batch_size=target.size(0),
+        )
         return loss
 
     def validation_step(self, batch, batch_idx):

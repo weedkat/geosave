@@ -13,12 +13,12 @@ def group_parameters(
 
     ```text
     param_groups                                  optimizer groups
-      {params: "encoder.model.patch_embed.*",     frozen, left out
+      {params: "module.encoder.model.patch_embed.*",     frozen, left out
        requires_grad: false}
-      {params: "encoder.model.blocks.2[0-3].*",   [1] lr 1e-4    encoder.model.blocks.20.attn.qkv.weight, ...
+      {params: "module.encoder.model.blocks.2[0-3].*",   [1] lr 1e-4    module.encoder.model.blocks.20.attn.qkv.weight, ...
        lr: 0.0001}
-      {params: "encoder.*", lr: 0.00001}          [2] lr 1e-5    encoder.model.blocks.0.norm1.weight, ...
-      (unmatched)                                 [0] optimizer  decoder.*, head.*
+      {params: "module.encoder.*", lr: 0.00001}          [2] lr 1e-5    module.encoder.model.blocks.0.norm1.weight, ...
+      (unmatched)                                 [0] optimizer  module.decoder.*, module.head.*
     ```
 
     A parameter joins the first pattern matching its name; `*` crosses dots.
@@ -35,19 +35,9 @@ def group_parameters(
 
     Examples:
         >>> [name for name, _ in model.named_parameters()][:2]
-        ['encoder.model.cls_token', 'encoder.model.patch_embed.proj.weight']
-        >>> groups = group_parameters(model, [{"params": "encoder.*", "lr": 1e-5}])
+        ['module.encoder.model.cls_token', 'module.encoder.model.patch_embed.proj.weight']
+        >>> groups = group_parameters(model, [{"params": "module.encoder.*", "lr": 1e-5}])
         >>> torch.optim.AdamW(groups, lr=1e-3)
-
-        # LightningCLI YAML, as a task module takes it:
-        optimizer:
-          class_path: torch.optim.AdamW
-          init_args: {lr: 0.001, weight_decay: 0.05}       # unmatched parameters
-        param_groups:
-          - {params: "encoder.model.patch_embed.*", requires_grad: false}
-          - {params: "encoder.model.blocks.2[0-3].*", lr: 0.0001}
-          - {params: "encoder.*", lr: 0.00001}
-          - {params: "*norm*", weight_decay: 0.0}          # decoder and head norms
     """
     unmatched_params = dict(model.named_parameters())
 

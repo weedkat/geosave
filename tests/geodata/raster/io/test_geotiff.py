@@ -64,6 +64,23 @@ def test_external_band_tags_cannot_change_the_grid(tmp_path):
         open_raster(path)
 
 
+def test_each_band_uses_its_own_gdal_scale_offset_and_unit(tmp_path):
+    path = tmp_path / "measurements.tif"
+    geotiff.write_geotiff(build_raster(), path)
+
+    with rasterio.open(path, "r+") as stored:
+        stored.scales = (0.01, 0.1)
+        stored.offsets = (1.0, -2.0)
+        stored.set_band_unit(1, "m")
+        stored.set_band_unit(2, "K")
+
+    with open_raster(path, mask_and_scale=True) as decoded:
+        assert decoded.red.attrs["units"] == "m"
+        assert decoded.nir.attrs["units"] == "K"
+        np.testing.assert_allclose(decoded.red, [[11, 21], [31, 1]])
+        np.testing.assert_allclose(decoded.nir, [[98, 198], [298, -2]])
+
+
 def test_an_instant_is_stated_by_the_tiff_datetime_tag(tmp_path: Path) -> None:
     instant = np.datetime64("2024-03-05T06:07:08")
     written = build_raster(times=0).assign_coords(time=instant)
@@ -188,6 +205,27 @@ def test_a_later_invalid_raster_prevents_every_write(tmp_path):
     }
 
     with pytest.raises(ValueError, match="one instant"):
+        geotiff.write_files(files)
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_scalar_cannot_be_broadcast_into_a_geotiff_band(tmp_path):
+    raster = build_raster().assign(quality=np.uint16(1))
+
+    with pytest.raises(ValueError, match="quality.*spatial dimensions"):
+        geotiff.write_geotiff(raster, tmp_path / "scene.tif")
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_an_extra_band_axis_fails_before_the_first_file_is_written(tmp_path):
+    files = {
+        UPath(tmp_path / "a.tif"): build_raster(),
+        UPath(tmp_path / "b.tif"): build_raster().expand_dims(level=[1, 2]),
+    }
+
+    with pytest.raises(ValueError, match="spatial dimensions"):
         geotiff.write_files(files)
 
     assert list(tmp_path.iterdir()) == []

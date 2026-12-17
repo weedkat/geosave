@@ -234,4 +234,8 @@ lightning_logs/
 
 # Local inputs and outputs of the example notebooks
 examples/data/
+examples/model/
 examples/output/
+
+# Generated from saved notebook cells by scripts/render_examples.py
+/docs/examples/

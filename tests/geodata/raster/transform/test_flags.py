@@ -39,3 +39,19 @@ def test_remap_flags_refuses_a_value_the_mapping_does_not_list():
 
     with pytest.raises(ValueError, match=r"flag values \[3\]"):
         label.gs.remap_flags({1: 0, 2: 1}, nodata=255).compute()
+
+
+def test_dataset_remaps_only_the_selected_bands():
+    label = build_label(np.array([[0, 1], [2, 3]], dtype="uint8"), chunks=1)
+    targets = label.to_dataset().assign(other=label)
+    mapping = {1: 0, 2: 1, 3: 1}
+
+    selected = targets.gs.remap_flags(mapping, nodata=255, target=["label"])
+
+    assert isinstance(selected.label.data, da.Array)
+    assert selected.label.identical(label.gs.remap_flags(mapping, nodata=255))
+    assert selected.other.identical(targets.other)
+
+    both = targets.gs.remap_flags(mapping, nodata=255)
+    assert both.label.identical(selected.label)
+    assert both.other.identical(selected.label.rename("other"))

@@ -13,9 +13,9 @@ Examples:
     >>> def save_ndvi(scene: Dataset, destination: URLPath) -> None: ...
 """
 
-from collections.abc import Mapping
+from collections.abc import Hashable, Iterable, Mapping
 from os import PathLike
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Self, overload
 
 import geopandas as gpd
 import xarray as xr
@@ -30,7 +30,10 @@ from upath.types.storage_options import (
     S3StorageOptions,
 )
 
+from geosave.geodata.raster.sampling.typing import ChippingOptions, TemporalOptions
+
 __all__ = [
+    "ChippingOptions",
     "DataArray",
     "DataTree",
     "Dataset",
@@ -39,6 +42,7 @@ __all__ = [
     "Raster",
     "RasterLike",
     "StorageOptions",
+    "TemporalOptions",
     "URLPath",
 ]
 
@@ -63,7 +67,7 @@ type NamedRasters = Mapping[str, Raster]
 """Rasters keyed by name, as pipeline stages pass them, such as `{"s2": ..., "s1": ...}`."""
 
 type RasterLike = Raster | xr.DataTree | NamedRasters
-"""What sampling takes as one input: a raster, a raster tree, or named rasters."""
+"""One input for temporal grouping or cropping, either a raster, a raster tree, or named rasters."""
 
 if TYPE_CHECKING:
     from geosave.geodata.raster.dataarray import GeoDataArray
@@ -82,10 +86,23 @@ if TYPE_CHECKING:
 
         gs: GeoDataset
 
+        @overload
+        def __getitem__(self, key: Hashable) -> DataArray: ...
+
+        # Match xarray's order. A string is both hashable and iterable.
+        @overload
+        def __getitem__(self, key: Iterable[Hashable]) -> Self: ...  # pyright: ignore[reportOverlappingOverload]
+
+        def __getitem__(
+            self, key: Hashable | Iterable[Hashable]
+        ) -> Self | DataArray: ...
+
     class DataTree(xr.DataTree):
         """Xarray DataTree carrying GeoSave's `gs` accessor."""
 
         gs: GeoDataTree
+
+        def __getitem__(self, key: str) -> Self | DataArray: ...
 
     class GeoDataFrame(gpd.GeoDataFrame):
         """GeoPandas GeoDataFrame carrying GeoSave's `gs` and `stac` accessors."""
@@ -98,3 +115,41 @@ else:
     Dataset = xr.Dataset
     DataTree = xr.DataTree
     GeoDataFrame = gpd.GeoDataFrame
+
+
+@overload
+def typed(obj: xr.DataArray) -> DataArray: ...
+
+
+@overload
+def typed(obj: xr.Dataset) -> Dataset: ...
+
+
+@overload
+def typed(obj: xr.DataTree) -> DataTree: ...
+
+
+@overload
+def typed(obj: gpd.GeoDataFrame) -> GeoDataFrame: ...
+
+
+def typed(
+    obj: xr.DataArray | xr.Dataset | xr.DataTree | gpd.GeoDataFrame,
+) -> xr.DataArray | xr.Dataset | xr.DataTree | gpd.GeoDataFrame:
+    """Expose GeoSave accessor hints on an existing xarray or GeoPandas object.
+
+    Args:
+        obj: A DataArray, Dataset, DataTree or GeoDataFrame.
+
+    Returns:
+        The same object with static hints for `.gs` and, on GeoDataFrames,
+        `.stac`. No data is read, copied or validated.
+
+    Examples:
+        >>> import geosave as gs
+        >>> import xarray as xr
+        >>> scene = gs.typed(xr.Dataset({"red": (("y", "x"), [[1]])}))
+        >>> scene["red"].gs.nodata is None
+        True
+    """
+    return obj

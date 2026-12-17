@@ -8,16 +8,13 @@ import pytest
 import torch
 from odc.geo.geobox import GeoBox
 
-from geosave.geodata.io import write_cog
 from geosave.geodata.raster.context.spatial import read_centroid
 from geosave.geodata.raster.context.temporal import read_day_of_year
-from geosave.geodata.raster.sampling.typing import Chipping, Sampling
 from geosave.geodata.raster.transform.extent import Padding
-from geosave.ml import MaskAndScale, Preprocessor, SelectBands, Stack
-from geosave.ml.pipeline.prediction.torch.segmentation import SegmentationPredictor
+from geosave.ml import MaskAndScale, RasterPreprocessor, SelectBands, Stack
 from geosave.ml.torch.tasks.segmentation.supervised.dataset import (
+    RandomSemSegDataset,
     SemSegDataset,
-    open_target,
 )
 from tests.conftest import build_dataset
 from tests.geodata.conftest import _refuse
@@ -33,60 +30,64 @@ def write_raster(path):
     )
     for variable in raster.data_vars.values():
         variable.attrs.update(scale_factor=np.float32(0.0001), add_offset=np.float32(0))
-    write_cog(raster, path)
+    raster.gs.to_cog(path)
     return str(path)
 
 
 def write_tile(folder, flags):
     raster_paths = {"image": write_raster(folder / "image.tif")}
     target = folder / "target.tif"
-    write_cog(build_dataset({"flag": (("y", "x"), flags)}, GRID), target)
+    build_dataset({"flag": (("y", "x"), flags)}, GRID).gs.to_cog(target)
     return raster_paths, str(target)
+
+
+def build_target_dataset(paths, target_path, remap=None):
+    return SemSegDataset(
+        [paths],
+        [target_path],
+        preprocessor=RasterPreprocessor(),
+        remap=remap,
+        chip_size=4,
+        context_readers={},
+    )
 
 
 def test_a_target_opens_as_class_ids_with_nodata(tmp_path):
     flags = np.eye(8, dtype="uint8") * 10
     flags[0, 0] = 30
-    _, target_path = write_tile(tmp_path, flags)
+    paths, target_path = write_tile(tmp_path, flags)
 
-    target = open_target(target_path, {0: 0, 10: 1, 30: 255}, 255)
+    target = (
+        build_target_dataset(paths, target_path, {0: 0, 10: 1, 30: 255})
+        .targets[0]
+        .gs.to_tensor()
+    )
 
     expected = np.eye(8, dtype="int64")
     expected[0, 0] = 255
-    assert target.dtype == np.int64
-    np.testing.assert_array_equal(target.values, expected)
+    assert target.dtype == torch.int64
+    np.testing.assert_array_equal(target, expected)
 
 
 def test_a_target_of_class_ids_opens_unchanged_without_remap(tmp_path):
     flags = np.eye(8, dtype="uint8")
     flags[0, 0] = 255
-    _, target_path = write_tile(tmp_path, flags)
+    paths, target_path = write_tile(tmp_path, flags)
 
-    target = open_target(target_path, None, 255)
+    target = build_target_dataset(paths, target_path).targets[0].gs.to_tensor()
 
-    assert target.dtype == np.int64
-    np.testing.assert_array_equal(target.values, flags)
+    assert target.dtype == torch.int64
+    np.testing.assert_array_equal(target, flags)
 
 
 def test_raw_class_ids_are_read_lazily_and_passed_to_the_loss(tmp_path):
     flags = np.full((8, 8), 255, dtype="uint8")
     flags[-1, -1] = 2
     paths, target_path = write_tile(tmp_path, flags)
-    predictor = SegmentationPredictor({0: "low", 1: "high"}, Chipping(4), nodata=255)
-
     with dask.config.set(scheduler=_refuse):
-        chips = SemSegDataset(
-            [paths],
-            [target_path],
-            preprocessor=Preprocessor([]),
-            remap=None,
-            predictor=predictor,
-            pixel_inputs=("image",),
-            context_inputs={},
-        )
+        chips = build_target_dataset(paths, target_path)
 
-    assert torch.all(chips[0][2] == 255)
-    target = chips[3][2]
+    target = chips.targets[0].gs.to_tensor()[-4:, -4:]
     assert target[-1, -1] == 2
     with pytest.raises(IndexError, match="out of bounds"):
         torch.nn.CrossEntropyLoss(ignore_index=255)(
@@ -97,11 +98,11 @@ def test_raw_class_ids_are_read_lazily_and_passed_to_the_loss(tmp_path):
 def test_a_target_must_be_one_integer_spatial_band(tmp_path):
     image = write_raster(tmp_path / "bands.tif")
     with pytest.raises(ValueError, match="bands.tif.*one band"):
-        open_target(image, None, 255)
+        build_target_dataset({"image": image}, image)
 
-    _, fractional = write_tile(tmp_path, np.full((8, 8), 0.9, dtype="float32"))
+    paths, fractional = write_tile(tmp_path, np.full((8, 8), 0.9, dtype="float32"))
     with pytest.raises(ValueError, match="target.tif.*integer"):
-        open_target(fractional, None, 255)
+        build_target_dataset(paths, fractional)
 
     dated = build_dataset(
         {"flags": (("time", "y", "x"), np.ones((2, 8, 8), dtype="uint8"))},
@@ -110,10 +111,10 @@ def test_a_target_must_be_one_integer_spatial_band(tmp_path):
     )
     dated.gs.to_netcdf(tmp_path / "targets.nc")
     with pytest.raises(ValueError, match="targets.nc.*spatial"):
-        open_target(str(tmp_path / "targets.nc"), None, 255)
+        build_target_dataset(paths, str(tmp_path / "targets.nc"))
 
 
-def build_series_chips(folder, sampling):
+def build_series_chips(folder):
     dates = np.array(["2025-01-01T10:00", "2025-02-01T10:00"], dtype="datetime64[s]")
     values = np.arange(2 * 8 * 8, dtype="uint16").reshape(2, 8, 8)
     image = build_dataset({"red": (("time", "y", "x"), values)}, GRID, time=dates)
@@ -124,113 +125,119 @@ def build_series_chips(folder, sampling):
         GRID,
         time=np.datetime64("2025-02-01", "s"),
     )
-    write_cog(target, folder / "target.tif")
+    target.gs.to_cog(folder / "target.tif")
 
-    predictor = SegmentationPredictor(
-        {0: "low", 1: "high"}, Chipping(4), sampling, nodata=255
-    )
     with dask.config.set(scheduler=_refuse):
         return SemSegDataset(
             [{"image": str(folder / "image.nc")}],
             [str(folder / "target.tif")],
-            preprocessor=Preprocessor([]),
+            preprocessor=RasterPreprocessor([]),
             remap=None,
-            predictor=predictor,
-            pixel_inputs=("image",),
-            context_inputs={"day_of_year": read_day_of_year},
+            chip_size=4,
+            context_readers={"day_of_year": read_day_of_year},
         )
 
 
 def test_one_row_can_pair_several_frames_with_one_target_and_yield_many_chips(tmp_path):
-    chips = build_series_chips(tmp_path, Sampling("MS", size=2))
+    chips = build_series_chips(tmp_path)
 
     assert len(chips) == 4
-    pixels, context, target, _ = chips[0]
+    pixels, context, _ = chips[0]
     assert pixels["image"].shape == (2, 1, 4, 4)
     assert pixels["image"][:, 0, 0, 0].tolist() == [0, 64]
     assert context["day_of_year"].tolist() == [1, 32]
-    torch.testing.assert_close(target, torch.eye(4, dtype=torch.int64))
+    torch.testing.assert_close(
+        chips.targets[0].gs.to_tensor(), torch.eye(8, dtype=torch.int64)
+    )
 
 
-@pytest.mark.parametrize(("size", "count"), [(1, 2), (3, 0)])
-def test_a_row_must_yield_exactly_one_temporal_sample(tmp_path, size, count):
-    with pytest.raises(
-        ValueError, match=rf"one temporal sample.*target.tif.*got {count}"
-    ):
-        build_series_chips(tmp_path, Sampling("MS", size=size))
+def test_random_training_crop_pairs_pixels_and_labels_by_row(tmp_path):
+    rows = []
+    targets = []
+    for i in range(2):
+        folder = tmp_path / str(i)
+        folder.mkdir()
+        flags = np.arange(64, dtype="uint8").reshape(8, 8) + 64 * i
+        paths, target = write_tile(folder, flags)
+        rows.append({"image": target})
+        targets.append(target)
+
+    with dask.config.set(scheduler=_refuse):
+        dataset = RandomSemSegDataset(
+            rows,
+            targets,
+            preprocessor=RasterPreprocessor(),
+            chip_size=4,
+            context_readers={"centroid": read_centroid},
+        )
+
+    assert len(dataset) == len(rows)
+    for index in [1, 0]:
+        pixels, context, labels = dataset[index]
+        assert labels.shape == (4, 4)
+        assert labels.min() >= 64 * index
+        assert context["centroid"].shape == (2,)
+        torch.testing.assert_close(pixels["image"][0].long(), labels)
 
 
 def test_a_model_input_cannot_be_overwritten_by_the_target(tmp_path):
     paths, target = write_tile(tmp_path, np.eye(8, dtype="uint8"))
-    predictor = SegmentationPredictor({0: "low", 1: "high"}, Chipping(4), nodata=255)
+    chips = build_target_dataset({"target": paths["image"]}, target)
+    pixels, _, _ = chips[0]
+    labels = chips.targets[0].gs.to_tensor()
 
-    with pytest.raises(ValueError, match="target.*reserved"):
-        SemSegDataset(
-            [{"target": paths["image"]}],
-            [target],
-            preprocessor=Preprocessor([]),
-            remap=None,
-            predictor=predictor,
-            pixel_inputs=("target",),
-            context_inputs={},
-        )
+    assert torch.all(pixels["target"] == 2000)
+    torch.testing.assert_close(labels, torch.eye(8, dtype=torch.int64))
 
 
-def test_without_steps_a_chip_holds_the_raw_numbers_as_float32(tmp_path):
+def test_without_steps_a_chip_holds_the_stored_dtype(tmp_path):
     flags = np.eye(8, dtype="uint8")
     raster_paths, target_path = write_tile(tmp_path, flags)
-    predictor = SegmentationPredictor({0: "low", 1: "high"}, Chipping(4), nodata=255)
 
     chips = SemSegDataset(
         [raster_paths],
         [target_path],
-        preprocessor=Preprocessor([]),
+        preprocessor=RasterPreprocessor([]),
         remap=None,
-        predictor=predictor,
-        pixel_inputs=("image",),
-        context_inputs={},
+        chip_size=4,
+        context_readers={},
     )
-    pixels, _, target, _ = chips[0]
+    pixels, _, _ = chips[0]
+    target = chips.targets[0].gs.to_tensor()
 
-    assert pixels["image"].dtype == torch.float32
+    assert pixels["image"].dtype == torch.uint16
     assert pixels["image"].shape == (len(BANDS), 4, 4)
     assert torch.all(pixels["image"] == 2000)
     assert target.dtype == torch.int64
 
 
 def build_chips(
-    tmp_path, flags, chip_size, context_inputs=None, mode: Padding = "reflect"
+    tmp_path, flags, chip_size, context_readers=None, mode: Padding = "reflect"
 ):
     raster_paths, target_path = write_tile(tmp_path, flags)
-    predictor = SegmentationPredictor(
-        {0: "low", 1: "high"},
-        Chipping(chip_size, mode=mode),
-        Sampling(),
-        nodata=255,
-    )
 
     return SemSegDataset(
         [raster_paths],
         [target_path],
-        preprocessor=Preprocessor(
+        preprocessor=RasterPreprocessor(
             [
                 SelectBands(BANDS, targets=["image"]),
                 MaskAndScale(targets=["image"]),
-                Stack(output="image", inputs=["image"]),
+                Stack(output="image", inputs=["image"], dtype="float32"),
             ]
         ),
         remap={0: 0, 1: 1},
-        predictor=predictor,
-        pixel_inputs=("image",),
-        context_inputs=context_inputs or {},
+        chip_size=chip_size,
+        chip_padding=mode,
+        context_readers=context_readers or {},
     )
 
 
-def test_a_chip_holds_the_pixels_context_and_target_under_it(tmp_path):
+def test_evaluation_chip_returns_pixels_context_and_index(tmp_path):
     flags = np.arange(64, dtype="uint8").reshape(8, 8) % 2
 
     chips = build_chips(tmp_path, flags, 4, {"centroid": read_centroid})
-    pixels, context, target, chip_index = chips[3]
+    pixels, context, chip_index = chips[3]
 
     assert len(chips) == 4
     assert chip_index == 3
@@ -239,17 +246,15 @@ def test_a_chip_holds_the_pixels_context_and_target_under_it(tmp_path):
     torch.testing.assert_close(pixels["image"], torch.full((4, 4, 4), 0.2))
     assert set(context) == {"centroid"}
     assert context["centroid"].shape == (2,)
-    np.testing.assert_array_equal(target.numpy(), flags[4:8, 4:8])
+    np.testing.assert_array_equal(chips.targets[0].values, flags)
 
 
-def test_a_target_is_padded_as_its_pixels(tmp_path):
+def test_evaluation_pads_only_the_inputs(tmp_path):
     flags = np.arange(64, dtype="uint8").reshape(8, 8) % 2
-
     chips = build_chips(tmp_path, flags, 6)
-    _, _, target, _ = chips[3]
-
-    padded = np.pad(flags, ((0, 4), (0, 4)), mode="reflect")
-    np.testing.assert_array_equal(target.numpy(), padded[6:12, 6:12])
+    pixels, _, _ = chips[3]
+    assert pixels["image"].shape[-2:] == (6, 6)
+    np.testing.assert_array_equal(chips.targets[0].values, flags)
 
 
 def test_a_batch_reads_as_its_chips_do_one_by_one(tmp_path):
@@ -258,12 +263,11 @@ def test_a_batch_reads_as_its_chips_do_one_by_one(tmp_path):
 
     batch = chips.__getitems__([2, 0])
 
-    for (pixels, context, target, chip_index), expected_index in zip(batch, [2, 0]):
+    for (pixels, context, chip_index), expected_index in zip(batch, [2, 0]):
         expected = chips[expected_index]
         assert chip_index == expected_index
         torch.testing.assert_close(pixels["image"], expected[0]["image"])
         torch.testing.assert_close(context["centroid"], expected[1]["centroid"])
-        torch.testing.assert_close(target, expected[2])
 
 
 def test_a_dataset_pickles_into_dataloader_workers(tmp_path):
@@ -272,14 +276,19 @@ def test_a_dataset_pickles_into_dataloader_workers(tmp_path):
 
     unpickled = pickle.loads(pickle.dumps(chips))
 
-    torch.testing.assert_close(unpickled[3][2], chips[3][2])
+    torch.testing.assert_close(unpickled[3][0]["image"], chips[3][0]["image"])
 
 
-def test_constant_padding_is_refused_for_targets(tmp_path):
-    flags = np.zeros((8, 8), dtype="uint8")
-
-    with pytest.raises(ValueError, match="constant padding"):
-        build_chips(tmp_path, flags, 4, mode="constant")
+def test_random_crop_must_fit_the_row(tmp_path):
+    paths, target = write_tile(tmp_path, np.zeros((8, 8), dtype="uint8"))
+    with pytest.raises(ValueError, match="must fit"):
+        RandomSemSegDataset(
+            [paths],
+            [target],
+            preprocessor=RasterPreprocessor(),
+            context_readers={},
+            chip_size=9,
+        )
 
 
 def test_each_sensor_is_its_own_pixel_input(tmp_path):
@@ -287,15 +296,12 @@ def test_each_sensor_is_its_own_pixel_input(tmp_path):
     s2 = write_raster(tmp_path / "s2.tif")
     s1 = write_raster(tmp_path / "s1.tif")
     target = tmp_path / "target.tif"
-    write_cog(build_dataset({"flag": (("y", "x"), flags)}, GRID), target)
-    predictor = SegmentationPredictor(
-        {0: "low", 1: "high"}, Chipping(4), Sampling(), nodata=255
-    )
+    build_dataset({"flag": (("y", "x"), flags)}, GRID).gs.to_cog(target)
 
     chips = SemSegDataset(
         [{"s2": s2, "s1": s1}],
         [str(target)],
-        preprocessor=Preprocessor(
+        preprocessor=RasterPreprocessor(
             [
                 SelectBands(BANDS, targets=["s2", "s1"]),
                 MaskAndScale(targets=["s2", "s1"]),
@@ -304,13 +310,12 @@ def test_each_sensor_is_its_own_pixel_input(tmp_path):
             ]
         ),
         remap={0: 0, 1: 1},
-        predictor=predictor,
-        pixel_inputs=("s2", "s1"),
-        context_inputs={"centroid": read_centroid},
+        chip_size=4,
+        context_readers={"centroid": read_centroid},
     )
-    pixels, context, target_chip, _ = chips[3]
+    pixels, context, _ = chips[3]
 
     assert list(pixels) == ["s2", "s1"]
     assert pixels["s1"].shape == (4, 4, 4)
     assert context["centroid"].shape == (2,)
-    np.testing.assert_array_equal(target_chip.numpy(), flags[4:8, 4:8])
+    np.testing.assert_array_equal(chips.targets[0].values, flags)

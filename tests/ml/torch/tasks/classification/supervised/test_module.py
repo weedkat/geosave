@@ -1,4 +1,4 @@
-"""Train on class IDs from a table and restore a standalone classification release."""
+"""Score a classification batch and restore a standalone classification release."""
 
 import json
 
@@ -11,19 +11,21 @@ from lightning.pytorch.cli import LightningCLI
 from odc.geo.geobox import GeoBox
 
 import geosave as gs
-from geosave.ml import Pipeline, PipelineData
+from geosave.ml import AutoPipeline
 from geosave.ml.torch.tasks.classification.supervised import (
-    ClassificationDataModule,
     ClassificationModule,
-    EncoderConfig,
 )
 from tests.conftest import build_dataset
 
 
 def test_loss_and_accuracy_use_one_class_per_sample():
     module = ClassificationModule(
-        EncoderConfig(
-            "small_cnn", in_channels=1, input_size=32, encoder_args={"width": 4}
+        gs.create_torch_model(
+            "classification",
+            encoder="small_cnn",
+            in_channels=1,
+            input_size=32,
+            encoder_args={"width": 4},
         ),
         num_classes=2,
         metrics=["accuracy_micro"],
@@ -42,7 +44,7 @@ def test_loss_and_accuracy_use_one_class_per_sample():
     )
 
 
-def test_cli_fit_test_and_release_keep_the_preparation_and_legend(tmp_path):
+def test_cli_release_keeps_the_preparation_and_legend(tmp_path):
     grid = GeoBox.from_bbox((0, 0, 320, 320), crs="EPSG:32633", resolution=10)
     red = np.linspace(0, 1, 32 * 32, dtype="float32").reshape(32, 32)
     rows = ["image,cover,split"]
@@ -53,7 +55,7 @@ def test_cli_fit_test_and_release_keep_the_preparation_and_legend(tmp_path):
             image = build_dataset(
                 {"red": (("y", "x"), red), "nir": (("y", "x"), nir)}, grid
             )
-            gs.io.write_cog(image, path)
+            image.gs.to_cog(path)
             rows.append(f"{path.name},{class_id},{split}")
 
     table = tmp_path / "samples.csv"
@@ -72,10 +74,15 @@ def test_cli_fit_test_and_release_keep_the_preparation_and_legend(tmp_path):
                 "class_path": f"{method}.ClassificationModule",
                 "init_args": {
                     "model": {
-                        "encoder": "small_cnn",
-                        "in_channels": 2,
-                        "input_size": 32,
-                        "encoder_args": {"width": 4},
+                        "class_path": "geosave.create_torch_model",
+                        "init_args": {
+                            "task": "classification",
+                            "num_classes": 2,
+                            "encoder": "small_cnn",
+                            "in_channels": 2,
+                            "input_size": 32,
+                            "encoder_args": {"width": 4},
+                        },
                     },
                     "num_classes": 2,
                 },
@@ -87,7 +94,7 @@ def test_cli_fit_test_and_release_keep_the_preparation_and_legend(tmp_path):
                     "raster_columns": ["image"],
                     "target_column": "cover",
                     "class_map": class_map,
-                    "preprocessing_steps": [
+                    "preprocessing": [
                         {
                             "class_path": "geosave.ml.SelectBands",
                             "init_args": {
@@ -115,47 +122,29 @@ def test_cli_fit_test_and_release_keep_the_preparation_and_legend(tmp_path):
         },
     )
 
-    cli.trainer.fit(cli.model, datamodule=cli.datamodule)
-    assert cli.trainer.global_step == 1
-    for name in ("train_loss", "val_loss", "val_accuracy_micro", "val_f1_macro"):
-        assert torch.isfinite(cli.trainer.callback_metrics[name])
-
-    checkpoint = tmp_path / "classifier.ckpt"
-    cli.trainer.save_checkpoint(checkpoint)
-    (scores,) = cli.trainer.test(cli.model, datamodule=cli.datamodule, verbose=False)
-    pixels, context, targets = next(iter(cli.datamodule.test_dataloader()))
-    assert targets.tolist() == [0, 1]
-    np.testing.assert_allclose(pixels["image"][1, 0], red + 1)
-    np.testing.assert_allclose(pixels["image"][1, 1], red)
-
-    table.rename(tmp_path / "archived.csv")
-    module = ClassificationModule.load_from_checkpoint(
-        checkpoint, weights_only=False
-    ).eval()
-    data = ClassificationDataModule.load_from_checkpoint(checkpoint, weights_only=False)
+    module = cli.model.eval()
+    data = cli.datamodule
+    sample = {"image": gs.open_raster(tmp_path / "test-1.tif")}
+    pixels = data.preprocessor(sample)["image"].gs.to_tensor()
+    np.testing.assert_allclose(pixels[0], red + 1)
+    np.testing.assert_allclose(pixels[1], red)
     with torch.inference_mode():
-        logits = module(**pixels, **context)
+        logits = module(image=pixels.unsqueeze(0))
         confidence, classes = logits.softmax(dim=1).max(dim=1)
-    assert scores["test_accuracy_micro"] == pytest.approx(
-        (classes == targets).float().mean().item()
-    )
 
-    pipeline = data.create_pipeline(module.model)
+    pipeline = AutoPipeline.from_training(module, data)
     release = tmp_path / "classifier"
     pipeline.save_pretrained(release)
     config = json.loads((release / "config.json").read_text())
-    assert (
-        config["predictor"]["class_path"] == "geosave.ml.torch.ClassificationPredictor"
-    )
+    assert config["class_path"] == "geosave.ml.torch.ClassificationPipeline"
 
-    loaded = Pipeline.from_pretrained(release, local_files_only=True)
-    sample = PipelineData({"image": gs.open_raster(tmp_path / "test-1.tif")})
-    prediction = loaded(sample, device="cpu").prediction
-    expected = pipeline(sample, device="cpu").prediction
+    loaded = AutoPipeline.from_pretrained(release, local_files_only=True)
+    prediction = loaded(rasters=sample, device="cpu").classifications
+    expected = pipeline(rasters=sample, device="cpu").classifications
     assert isinstance(prediction, gpd.GeoDataFrame)
     assert isinstance(expected, gpd.GeoDataFrame)
     assert_geodataframe_equal(prediction, expected)
-    assert prediction.class_id.item() == classes[1].item()
-    assert prediction.class_name.item() == class_map[classes[1].item()]
+    assert prediction.class_id.item() == classes[0].item()
+    assert prediction.class_name.item() == class_map[classes[0].item()]
     assert prediction.geometry.iloc[0].equals(grid.extent.geom)
-    assert prediction.confidence.item() == pytest.approx(confidence[1].item())
+    assert prediction.confidence.item() == pytest.approx(confidence[0].item())

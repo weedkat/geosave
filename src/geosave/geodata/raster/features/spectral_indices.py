@@ -13,8 +13,12 @@ are treated as reflectance. Execution stays lazy where the inputs are.
 
 from __future__ import annotations
 
+from typing import cast
+
 import numpy as np
 import xarray as xr
+
+from geosave.typing import DataArray
 
 
 def _ratio(numerator: xr.DataArray, denominator: xr.DataArray) -> xr.DataArray:
@@ -22,17 +26,15 @@ def _ratio(numerator: xr.DataArray, denominator: xr.DataArray) -> xr.DataArray:
     return numerator / denominator.where(denominator != 0)
 
 
-def _normalized_difference(
-    raster: xr.Dataset, a: str, b: str, eps: float
-) -> xr.DataArray:
+def _normalized_difference(raster: xr.Dataset, a: str, b: str, eps: float) -> DataArray:
     """Return `(a - b) / (a + b + eps)` over prepared bands."""
     bands = raster[[a, b]].gs.mask_and_scale().astype(np.float32)
     a_band, b_band = bands[a], bands[b]
     result = _ratio(a_band - b_band, a_band + b_band + eps)
-    return result.drop_attrs(deep=False).rename(None)
+    return cast(DataArray, result.drop_attrs(deep=False).rename(None))
 
 
-def ndvi(raster: xr.Dataset, *, nir: str, red: str, eps: float = 0.0) -> xr.DataArray:
+def ndvi(raster: xr.Dataset, *, nir: str, red: str, eps: float = 0.0) -> DataArray:
     """Derive the normalized difference vegetation index.
 
     Formula:
@@ -69,7 +71,7 @@ def evi(
     c2: float = 7.5,
     L: float = 1.0,
     eps: float = 0.0,
-) -> xr.DataArray:
+) -> DataArray:
     """Derive the enhanced vegetation index.
 
     Formula:
@@ -98,7 +100,7 @@ def evi(
     result = g * _ratio(
         nir_band - red_band, nir_band + c1 * red_band - c2 * blue_band + L + eps
     )
-    return result.drop_attrs(deep=False).rename(None)
+    return cast(DataArray, result.drop_attrs(deep=False).rename(None))
 
 
 def evi2(
@@ -110,7 +112,7 @@ def evi2(
     c: float = 2.4,
     L: float = 1.0,
     eps: float = 0.0,
-) -> xr.DataArray:
+) -> DataArray:
     """Derive the two-band enhanced vegetation index.
 
     Formula:
@@ -135,12 +137,12 @@ def evi2(
     bands = raster[[nir, red]].gs.mask_and_scale().astype(np.float32)
     nir_band, red_band = bands[nir], bands[red]
     result = g * _ratio(nir_band - red_band, nir_band + c * red_band + L + eps)
-    return result.drop_attrs(deep=False).rename(None)
+    return cast(DataArray, result.drop_attrs(deep=False).rename(None))
 
 
 def savi(
     raster: xr.Dataset, *, nir: str, red: str, L: float = 0.5, eps: float = 0.0
-) -> xr.DataArray:
+) -> DataArray:
     """Derive the soil-adjusted vegetation index.
 
     Formula:
@@ -163,10 +165,10 @@ def savi(
     bands = raster[[nir, red]].gs.mask_and_scale().astype(np.float32)
     nir_band, red_band = bands[nir], bands[red]
     result = _ratio(nir_band - red_band, nir_band + red_band + L + eps) * (1 + L)
-    return result.drop_attrs(deep=False).rename(None)
+    return cast(DataArray, result.drop_attrs(deep=False).rename(None))
 
 
-def msavi2(raster: xr.Dataset, *, nir: str, red: str) -> xr.DataArray:
+def msavi2(raster: xr.Dataset, *, nir: str, red: str) -> DataArray:
     """Derive the modified soil-adjusted vegetation index.
 
     Formula:
@@ -189,12 +191,10 @@ def msavi2(raster: xr.Dataset, *, nir: str, red: str) -> xr.DataArray:
     nir_band, red_band = bands[nir], bands[red]
     term = np.clip((2 * nir_band + 1) ** 2 - 8 * (nir_band - red_band), 0.0, None)
     result = (2 * nir_band + 1 - np.sqrt(term)) / 2
-    return result.drop_attrs(deep=False).rename(None)
+    return cast(DataArray, result.drop_attrs(deep=False).rename(None))
 
 
-def ndre(
-    raster: xr.Dataset, *, nir: str, red_edge: str, eps: float = 0.0
-) -> xr.DataArray:
+def ndre(raster: xr.Dataset, *, nir: str, red_edge: str, eps: float = 0.0) -> DataArray:
     """Derive the normalized difference red-edge index.
 
     Formula:
@@ -224,7 +224,7 @@ def bsi(
     nir: str,
     blue: str,
     eps: float = 0.0,
-) -> xr.DataArray:
+) -> DataArray:
     """Derive the bare soil index.
 
     Formula:
@@ -253,10 +253,10 @@ def bsi(
         (swir1_band + red_band) - (nir_band + blue_band),
         (swir1_band + red_band) + (nir_band + blue_band) + eps,
     )
-    return result.drop_attrs(deep=False).rename(None)
+    return cast(DataArray, result.drop_attrs(deep=False).rename(None))
 
 
-def ndbi(raster: xr.Dataset, *, swir1: str, nir: str, eps: float = 0.0) -> xr.DataArray:
+def ndbi(raster: xr.Dataset, *, swir1: str, nir: str, eps: float = 0.0) -> DataArray:
     """Derive the normalized difference built-up index.
 
     Formula:
@@ -278,7 +278,7 @@ def ndbi(raster: xr.Dataset, *, swir1: str, nir: str, eps: float = 0.0) -> xr.Da
     return _normalized_difference(raster, swir1, nir, eps)
 
 
-def ndwi(raster: xr.Dataset, *, green: str, nir: str, eps: float = 0.0) -> xr.DataArray:
+def ndwi(raster: xr.Dataset, *, green: str, nir: str, eps: float = 0.0) -> DataArray:
     """Derive the normalized difference water index.
 
     Formula:
@@ -300,9 +300,7 @@ def ndwi(raster: xr.Dataset, *, green: str, nir: str, eps: float = 0.0) -> xr.Da
     return _normalized_difference(raster, green, nir, eps)
 
 
-def mndwi(
-    raster: xr.Dataset, *, green: str, swir1: str, eps: float = 0.0
-) -> xr.DataArray:
+def mndwi(raster: xr.Dataset, *, green: str, swir1: str, eps: float = 0.0) -> DataArray:
     """Derive the modified normalized difference water index.
 
     Formula:
@@ -324,9 +322,7 @@ def mndwi(
     return _normalized_difference(raster, green, swir1, eps)
 
 
-def ndci(
-    raster: xr.Dataset, *, red_edge: str, red: str, eps: float = 0.0
-) -> xr.DataArray:
+def ndci(raster: xr.Dataset, *, red_edge: str, red: str, eps: float = 0.0) -> DataArray:
     """Derive the normalized difference chlorophyll index.
 
     Formula:
@@ -348,7 +344,7 @@ def ndci(
     return _normalized_difference(raster, red_edge, red, eps)
 
 
-def ndmi(raster: xr.Dataset, *, nir: str, swir1: str, eps: float = 0.0) -> xr.DataArray:
+def ndmi(raster: xr.Dataset, *, nir: str, swir1: str, eps: float = 0.0) -> DataArray:
     """Derive the normalized difference moisture index.
 
     Formula:
@@ -370,7 +366,7 @@ def ndmi(raster: xr.Dataset, *, nir: str, swir1: str, eps: float = 0.0) -> xr.Da
     return _normalized_difference(raster, nir, swir1, eps)
 
 
-def nbr(raster: xr.Dataset, *, nir: str, swir2: str, eps: float = 0.0) -> xr.DataArray:
+def nbr(raster: xr.Dataset, *, nir: str, swir2: str, eps: float = 0.0) -> DataArray:
     """Derive the normalized burn ratio.
 
     Formula:
@@ -392,9 +388,7 @@ def nbr(raster: xr.Dataset, *, nir: str, swir2: str, eps: float = 0.0) -> xr.Dat
     return _normalized_difference(raster, nir, swir2, eps)
 
 
-def ndsi(
-    raster: xr.Dataset, *, green: str, swir1: str, eps: float = 0.0
-) -> xr.DataArray:
+def ndsi(raster: xr.Dataset, *, green: str, swir1: str, eps: float = 0.0) -> DataArray:
     """Derive the normalized difference snow index.
 
     Formula:

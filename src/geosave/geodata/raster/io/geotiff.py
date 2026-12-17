@@ -1,14 +1,14 @@
 """Open GDAL rasters and write GeoTIFFs and COGs as one variable per band.
 
-rioxarray writes and reads pixels, grid, nodata, packing, descriptions and
-tags. The GDAL codec stacks a Dataset into the band array rioxarray takes,
-adds the properties rioxarray has no slot for, and reads all of it back.
+The GDAL codec converts between named variables and a band stack.
+rioxarray reads and writes the stack. Rasterio handles metadata that needs
+direct access to the file and converts finished GeoTIFFs to COGs.
 """
 
 from __future__ import annotations
 
 import warnings
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from contextlib import ExitStack
 from functools import partial
 from pathlib import Path
@@ -16,12 +16,14 @@ from tempfile import TemporaryDirectory
 from threading import Lock
 from typing import TYPE_CHECKING, Any, Literal, TypedDict, Unpack, cast, overload
 
+import rasterio
 import rioxarray
 import xarray as xr
 from fsspec.core import split_protocol
 from rasterio.shutil import copy  # type: ignore[import-untyped]
 from upath import UPath
 
+from geosave.geodata.conventions import BAND_DIMENSION
 from geosave.geodata.raster.io.codecs import gdal
 from geosave.geodata.utils import storage
 from geosave.typing import StorageOptions, URLPath
@@ -79,8 +81,6 @@ class SharedTIFFWriteOptions(TypedDict, total=False):
         compress: Compression codec name, such as `"DEFLATE"` or `"LZW"`.
         predictor: Compression predictor: 1 disables prediction, 2 differences
             adjacent samples, and 3 predicts floating-point samples.
-        zlevel: GTiff's DEFLATE compression effort. The COG driver calls its
-            corresponding setting `LEVEL`; GeoSave does not translate this key.
         num_threads: GDAL worker-thread count or `"ALL_CPUS"`.
         bigtiff: `"YES"` forces BigTIFF, `"NO"` forces classic TIFF;
             `"IF_NEEDED"` and `"IF_SAFER"` delegate size heuristics to GDAL.
@@ -91,7 +91,6 @@ class SharedTIFFWriteOptions(TypedDict, total=False):
 
     compress: str
     predictor: int
-    zlevel: int
     num_threads: int | Literal["ALL_CPUS"]
     bigtiff: Literal["YES", "NO", "IF_NEEDED", "IF_SAFER"]
     interleave: Literal["PIXEL", "BAND"]
@@ -101,27 +100,18 @@ class SharedTIFFWriteOptions(TypedDict, total=False):
 class COGWriteOptions(SharedTIFFWriteOptions, total=False):
     """Creation options passed to GDAL's COG driver.
 
-    Omitted keys use GDAL defaults. This includes the inherited TIFF options;
-    the writer does not change pixel resolution when creating overviews.
+    See `SharedTIFFWriteOptions` for compression, layout and threading.
 
     Attributes:
-        compress: Compression codec name, such as `"DEFLATE"` or `"LZW"`.
-        predictor: Compression predictor: 1 disables prediction, 2 differences
-            adjacent samples, and 3 predicts floating-point samples.
-        zlevel: Inherited GTiff effort option, passed unchanged. COG names its
-            compression-effort setting `LEVEL` rather than `ZLEVEL`.
-        num_threads: GDAL worker-thread count or `"ALL_CPUS"`.
-        bigtiff: Force or prohibit BigTIFF with `"YES"` or `"NO"`, or ask
-            GDAL's `"IF_NEEDED"`/`"IF_SAFER"` size heuristics.
-        interleave: `"PIXEL"` stores bands together per pixel;
-            `"BAND"` stores band planes separately.
-        sparse_ok: Omit all-zero or all-nodata blocks from the TIFF allocation.
+        level: Compression level for DEFLATE, ZSTD, LERC_DEFLATE, LERC_ZSTD
+            or LZMA. Lower levels favor faster compression.
         blocksize: Square tile side in pixels; GDAL requires a multiple of 16.
         overview_resampling: GDAL kernel used to build reduced-resolution
             overviews, such as `"NEAREST"`, `"AVERAGE"`, or `"BILINEAR"`.
         overview_count: Number of overview levels to include; 0 omits them.
     """
 
+    level: int
     blocksize: int
     overview_resampling: str
     overview_count: int
@@ -130,21 +120,11 @@ class COGWriteOptions(SharedTIFFWriteOptions, total=False):
 class GTiffWriteOptions(SharedTIFFWriteOptions, total=False):
     """Creation options passed to GDAL's GTiff driver.
 
-    Omitted keys use GDAL defaults. These include the inherited TIFF options
-    and GTiff-specific strip, tile, and sample-layout settings.
+    See `SharedTIFFWriteOptions` for compression, layout and threading.
 
     Attributes:
-        compress: Compression codec name, such as `"DEFLATE"` or `"LZW"`.
-        predictor: Compression predictor: 1 disables prediction, 2 differences
-            adjacent samples, and 3 predicts floating-point samples.
         zlevel: DEFLATE compression effort, validated against GDAL's supported
             level range for its compression library.
-        num_threads: GDAL worker-thread count or `"ALL_CPUS"`.
-        bigtiff: Force or prohibit BigTIFF with `"YES"` or `"NO"`, or ask
-            GDAL's `"IF_NEEDED"`/`"IF_SAFER"` size heuristics.
-        interleave: `"PIXEL"` stores bands together per pixel;
-            `"BAND"` stores band planes separately.
-        sparse_ok: Omit all-zero or all-nodata blocks from the TIFF allocation.
         tiled: Write tiled blocks when True; False uses strips.
         blockxsize: Tile width in pixels when tiled; must be a multiple of 16.
         blockysize: Block height in pixels; tiled blocks need a multiple of 16.
@@ -155,6 +135,7 @@ class GTiffWriteOptions(SharedTIFFWriteOptions, total=False):
             supported bit depths; values must fit that storage representation.
     """
 
+    zlevel: int
     tiled: bool
     blockxsize: int
     blockysize: int
@@ -202,7 +183,8 @@ def write_geotiff(
     """Write one observation as named TIFF bands using native GDAL options.
 
     Args:
-        ds: Raster with at most one instant along `time`.
+        ds: One variable per band, each spanning the two spatial dimensions
+            and optionally a single instant along `time`.
         path: Output path or URL ending in `.tif` or `.tiff`.
         compute: False returns one native `dask.Delayed`; computing it writes
             the file and returns its path.
@@ -221,7 +203,7 @@ def write_geotiff(
 
     Raises:
         FileExistsError: The path exists and `overwrite` is false.
-        ValueError: The suffix, time dimension or band dtypes cannot be stored.
+        ValueError: The suffix, dimensions or band dtypes cannot be stored.
         RasterValidationError: Variables differ in pixel meaning or encoding.
 
     Examples:
@@ -230,8 +212,12 @@ def write_geotiff(
     """
     path = storage.create_upath(path, storage_options)
     storage.check_destination(path, SUFFIXES, overwrite=overwrite)
-    stack = gdal.encode_dataset(ds, tiff_tags=tiff_tags)
-    write = partial(_store_geotiff, stack, path, overwrite=overwrite, **options)
+
+    stack = gdal.dataset_to_band_stack(ds, tiff_tags=tiff_tags)
+    write = partial(
+        _write_tiff_file, stack, path, driver="GTiff", overwrite=overwrite, **options
+    )
+
     return storage.defer(write, compute=compute)
 
 
@@ -277,7 +263,8 @@ def write_cog(
     building overviews and ordering the file for range reads.
 
     Args:
-        ds: Raster with at most one instant along `time`.
+        ds: One variable per band, each spanning the two spatial dimensions
+            and optionally a single instant along `time`.
         path: Output path or URL ending in `.tif` or `.tiff`.
         compute: False returns one native `dask.Delayed`; computing it writes
             the file and returns its path.
@@ -291,7 +278,7 @@ def write_cog(
 
     Raises:
         FileExistsError: The path exists and `overwrite` is false.
-        ValueError: The suffix, time dimension or band dtypes cannot be stored.
+        ValueError: The suffix, dimensions or band dtypes cannot be stored.
         RasterValidationError: Variables differ in pixel meaning or encoding.
 
     Examples:
@@ -300,8 +287,12 @@ def write_cog(
     """
     path = storage.create_upath(path, storage_options)
     storage.check_destination(path, SUFFIXES, overwrite=overwrite)
-    stack = gdal.encode_dataset(ds, tiff_tags=tiff_tags)
-    write = partial(_store_cog, stack, path, overwrite=overwrite, **options)
+
+    stack = gdal.dataset_to_band_stack(ds, tiff_tags=tiff_tags)
+    write = partial(
+        _write_tiff_file, stack, path, driver="COG", overwrite=overwrite, **options
+    )
+
     return storage.defer(write, compute=compute)
 
 
@@ -341,19 +332,21 @@ def write_files(
         if address in addresses:
             raise ValueError(f"path selections collide at {path}")
         addresses.add(address)
-        storage.check_destination(path, SUFFIXES, overwrite=overwrite)
-        stacks[path] = gdal.encode_dataset(ds, tiff_tags=tiff_tags)
 
-    writer = WRITERS_BY_DRIVER[driver]
-    write = partial(_store_files, stacks, writer, overwrite=overwrite, **options)
+        storage.check_destination(path, SUFFIXES, overwrite=overwrite)
+        stacks[path] = gdal.dataset_to_band_stack(ds, tiff_tags=tiff_tags)
+
+    write = partial(
+        _write_tiff_batch, stacks, driver=driver, overwrite=overwrite, **options
+    )
 
     return storage.defer(write, compute=compute)
 
 
-def _store_files(
+def _write_tiff_batch(
     stacks: Mapping[UPath, xr.DataArray],
-    writer: Callable[..., UPath],
     *,
+    driver: Literal["COG", "GTiff"],
     overwrite: bool,
     **options: Any,
 ) -> list[UPath]:
@@ -363,48 +356,55 @@ def _store_files(
 
     written = []
     for path, stack in stacks.items():
-        written.append(writer(stack, path, overwrite=overwrite, **options))
+        written.append(
+            _write_tiff_file(stack, path, driver=driver, overwrite=overwrite, **options)
+        )
 
     return written
 
 
-def _store_geotiff(
-    stack: xr.DataArray, path: UPath, *, overwrite: bool, **options: Any
+def _write_tiff_file(
+    stack: xr.DataArray,
+    path: UPath,
+    *,
+    driver: Literal["COG", "GTiff"],
+    overwrite: bool,
+    **options: Any,
 ) -> UPath:
-    """Write an encoded stack as a GeoTIFF at its destination."""
-    storage.refuse_existing(path, overwrite=overwrite)
-    # rioxarray stores each Dask chunk by reopening the file by name, which
-    # needs a file GDAL reaches without an fsspec opener.
-    with storage.stage_file(path) as local:
-        _write_gtiff(stack, local, **options)
-    return path
+    """Publish one complete GeoTIFF after writing all chunks and metadata."""
+    with storage.stage_replacement(path, overwrite=overwrite) as local:
+        if driver == "GTiff":
+            _write_gtiff(stack, local, **options)
+        elif driver == "COG":
+            # Updates can break COG layout. Convert only the finished GeoTIFF.
+            with TemporaryDirectory() as folder:
+                source = Path(folder) / "source.tif"
+                _write_gtiff(stack, source, tiled=True)
+                copy(source, local, driver="COG", **options)
+        else:
+            raise ValueError(f"Unknown TIFF driver {driver!r}")
 
-
-def _store_cog(
-    stack: xr.DataArray, path: UPath, *, overwrite: bool, **options: Any
-) -> UPath:
-    """Write an encoded stack as a tiled GeoTIFF, then convert it to a COG."""
-    storage.refuse_existing(path, overwrite=overwrite)
-    with TemporaryDirectory() as folder, storage.stage_file(path) as local:
-        source = Path(folder) / "source.tif"
-        _write_gtiff(stack, source, tiled=True)
-        copy(source, local, driver="COG", **options)
     return path
 
 
 def _write_gtiff(stack: xr.DataArray, local: Path, **options: Any) -> None:
-    """Write pixels and tags through rioxarray, then the extras it lacks."""
-    lock = Lock() if stack.chunks is not None else None
+    """Write the stack with rioxarray, then set native GDAL band properties."""
+    lock = None
+    if stack.chunks is not None:
+        # Separate band writes recompress the same pixel-interleaved tile.
+        # Group bands up to Dask's chunk target and keep spatial windows intact.
+        stack.data = stack.data.rechunk({stack.get_axis_num(BAND_DIMENSION): "auto"})
+        lock = Lock()
+
     stack.rio.to_raster(
         str(local), driver="GTiff", recalc_transform=False, lock=lock, **options
     )
-    gdal.write_extras(local, stack)
 
-
-WRITERS_BY_DRIVER: dict[str, Callable[..., UPath]] = {
-    "COG": _store_cog,
-    "GTiff": _store_geotiff,
-}
+    with rasterio.open(local, "r+") as dst:
+        gdal.write_transform(dst, stack)
+        gdal.write_units(dst, stack)
+        gdal.write_colorinterp(dst, stack)
+        gdal.write_colormaps(dst, stack)
 
 
 def open_geotiff(
@@ -424,10 +424,9 @@ def open_geotiff(
     Args:
         source: Local path or URI to a raster GDAL can open. An
             `hf://buckets/` URL is read through the bucket's S3 gateway.
-        chunks: Chunk configuration for the opened variables. The default,
-            `{}`, opens Dask arrays chunked by the file's own tiles, so
-            arithmetic on them stays lazy; None opens rioxarray's lazy arrays,
-            which read on the first computation and keep the pixels.
+        chunks: The default `{}` opens lazy Dask arrays with the file's tile
+            shape when several tiles span a row. Full-width strips stay
+            together. None uses rioxarray's lazy indexing without Dask.
         mask_and_scale: Decode CF packing to physical values instead of
             returning stored digital numbers.
         storage_options: Options for the filesystem a URL names. GDAL cannot
@@ -461,23 +460,31 @@ def open_geotiff(
         address = path.path
         options["opener"] = path.fs
 
-    properties = gdal.read_properties(address, **options)
-    if chunks == {} and properties.has_multiple_blocks_per_row:
-        chunks = {"y": properties.block_height, "x": properties.block_width}
-    stack = _open_stack(address, chunks=chunks, **options)
+    with rasterio.open(address, **options) as src:
+        properties = gdal.read_raster_properties(src)
+        is_cog = src.tags(ns="IMAGE_STRUCTURE").get("LAYOUT") == "COG"
 
+        # Avoid one Dask task per narrow strip on full-width blocks.
+        block_height, block_width = src.block_shapes[0]
+        if chunks == {} and block_width < src.width:
+            chunks = {"y": block_height, "x": block_width}
+
+    stack = _open_band_stack(address, chunks=chunks, **options)
     with ExitStack() as handles:
         handles.callback(stack.close)
-        dataset = gdal.decode_dataset(stack, properties, filename=path.name)
+
+        dataset = gdal.band_stack_to_dataset(stack, properties, filename=path.name)
         if mask_and_scale:
             dataset = dataset.gs.mask_and_scale()
+
         dataset.encoding["source"] = str(path.absolute())
-        dataset.encoding["is_cog"] = properties.is_cog
+        dataset.encoding["is_cog"] = is_cog
         dataset.set_close(handles.pop_all().close)
+
         return cast("Dataset", dataset)
 
 
-def _open_stack(address: str, *, chunks: Any, **options: Any) -> xr.DataArray:
+def _open_band_stack(address: str, *, chunks: Any, **options: Any) -> xr.DataArray:
     """Open stored pixels as rioxarray's `(band, y, x)` array.
 
     Raises:

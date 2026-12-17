@@ -44,24 +44,69 @@ blocks, so verify them separately.
 uv run python scripts/check_doc_examples.py get-started/quickstart.md
 uv run python scripts/check_doc_examples.py
 uv run python scripts/opener_docstrings.py --check
+uv run python scripts/render_examples.py
 uv run zensical build
 uv run zensical serve
 ```
 
-The full example check includes the repository README. Use `--figures`
+The full example check includes the repository README. You can also pass
+one or more paths relative to the repository root or `docs/`. Failures
+point to the line in the Markdown file. Use `--figures`
 with the example checker to regenerate the [sample plots](assets/README.md#figures).
 The API reference uses the public exports and source docstrings at build
 time. Open the local site, search for your symbol and follow its links.
 
+### Render the gallery
+
+Run `uv run python scripts/render_examples.py` before building or serving a
+fresh checkout and after changing an example. It reads saved cells and copies
+the YAML recipes from `examples/configs/` into the ignored `docs/examples/`
+folder. The offline checker skips that folder. No notebook kernel is started.
+
+Edit the notebook source and keep figure descriptions in `FIGURES` keyed by
+cell ID. For an interactive output, save a screenshot under
+`docs/assets/examples/` and register its filename and description in
+`SCREENSHOTS`. Check the result in the [gallery](examples.md).
+
+### Update opener options
+
+Edit option types and descriptions on the format's `TypedDict`, such as
+[`GeoTIFFOpenOptions`](reference/io.md#geosave.geodata.io.GeoTIFFOpenOptions).
+Run `uv run python scripts/opener_docstrings.py` to copy the format sections
+into `open_raster` and `open_vector` for IDE help. Edit the surrounding
+docstrings directly in `geodata/io/openers.py`. Both readers share the
+storage options documented on `open_raster`.
+
+## Check Explorer changes
+
+Serve a local map with a synthetic raster, land cover, features and a
+temporary COG catalog. Toggle the land cover layer, select a field and
+open the catalog raster. The map uses no remote basemap.
+
+```bash
+uv run panel serve scripts/smoke_explorer.py --show
+```
+
+For a repeatable comparison before and after a change, run the same map
+without a browser. Each operation reports median Python time in milliseconds
+and total Dask tasks across all repetitions. Compare visible and hidden
+zooms to check whether hidden layers still read pixels.
+
+```bash
+uv run python scripts/measure_explorer_reactivity.py --repeats 5
+uv run python scripts/measure_explorer_reactivity.py --repeats 5 --cache-bytes 0
+```
+
+Set `GEOSAVE_PROOF_SIZE` to change the raster width and height for either
+command. The default is 2048 pixels.
+
 ## Check a notebook
 
 The [notebook guide](examples.md) lists the inputs and outputs of each
-lesson. The docs workflow runs the opening map section of Raster basics
-with live Earth Search imagery. Run the second test for the full notebook,
-including the teaching data download.
+lesson. The docs workflow runs Raster basics with two remote GeoTIFFs
+and checks the saved NDVI map.
 
 ```bash
-uv run pytest -m integration tests/examples/test_notebooks.py::test_raster_map_runs
 uv run pytest -m integration tests/examples/test_notebooks.py::test_rasters_runs
 ```
 
@@ -73,5 +118,10 @@ contact imagery providers.
 
 The [release workflow](https://github.com/weedkat/geosave/blob/main/.github/workflows/release.yml)
 publishes development builds to TestPyPI from `main` and releases to PyPI
-from version tags. The [docs workflow](https://github.com/weedkat/geosave/blob/main/.github/workflows/docs.yml)
+from version tags. Update `src/geosave/__about__.py` and the
+[release notes](https://github.com/weedkat/geosave/blob/main/CHANGELOG.md)
+together. The tag must match the package version with a `v` prefix.
+The GitHub release follows successful PyPI publication.
+
+The [docs workflow](https://github.com/weedkat/geosave/blob/main/.github/workflows/docs.yml)
 builds and deploys this site from `main`.

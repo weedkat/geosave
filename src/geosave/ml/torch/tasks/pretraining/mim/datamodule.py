@@ -1,24 +1,21 @@
 """Prepare unlabelled chips and hide patches of one named pixel input."""
 
-from typing import TYPE_CHECKING, Any, cast
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Literal, cast
 
 from lightning import LightningDataModule
 from torch.utils.data import DataLoader
 
 import geosave as gs
-from geosave.geodata.raster.sampling.typing import Chipping, Sampling
+from geosave.geodata.raster.transform.extent import Padding
+from geosave.geodata.utils.datetime import Freq
 from geosave.geodata.utils.storage import create_upath
-from geosave.ml.pipeline.ingestion.ingestor import Ingestor
-from geosave.ml.pipeline.pipeline import Pipeline
-from geosave.ml.pipeline.prediction.torch.dataset import ChipDataset
-from geosave.ml.pipeline.prediction.torch.regression import RegressionPredictor
-from geosave.ml.pipeline.preprocessing.preprocessor import Preprocessor
-from geosave.ml.pipeline.preprocessing.steps.base import Step
-from geosave.ml.pipeline.publishing.base import Publisher
-from geosave.ml.torch.model.chain.chain import ModelChain
-from geosave.ml.torch.tasks.dataset import open_raster_inputs
-from geosave.ml.torch.transforms.augmenter import ImageAugmenter
+from geosave.ml.pipeline.preprocessing.raster.base import RasterPreprocessor, RasterStep
+from geosave.ml.torch.models.composition.model import Model
+from geosave.ml.torch.transforms.augmenter import Augmentation, ImageAugmenter
 from geosave.ml.torch.transforms.masking import patch_mask
+
+from .dataset import MIMDataset
 
 if TYPE_CHECKING:
     from .module import MIMModule
@@ -27,46 +24,73 @@ if TYPE_CHECKING:
 class MIMDataModule(LightningDataModule):
     """Make reconstruction targets from unlabelled images or time series.
 
-    Each row contributes all its temporal samples. Training draws new masks
+    Each row contributes all its temporal groups. Training draws new masks
     after augmentation. Validation and test repeat each chip's mask.
-    The released regression pipeline runs on the prepared inputs directly.
+    Transfer the trained encoder to a downstream task for fine-tuning.
 
     Args:
         table: CSV or Parquet file with input paths relative to the table.
         raster_columns: Columns naming raster inputs.
-        variables: Names for reconstructed channels in the same order as the model.
-        chipping: Chip size, overlap, padding and merge window.
-        batch_size: Chips per batch.
-        reconstruct: Prepared model input to mask and reconstruct.
-        patch_size: Side of each square patch in pixels.
-        mask_ratio: Fraction of patches to hide, rounded to a whole patch count.
         split_column: Column containing train, val or test.
-        preprocessing_steps: Input preparation shared with the release.
-        sampling: Temporal sampling of each row.
+        preprocessing: Steps to prepare the inputs before masking patches.
+        preprocessing_outputs: Raster names to keep or a mapping from prepared
+            keys to model keys. Omit to use all prepared rasters.
+        temporal_freq: Calendar bucket frequency, daily ("D") by default.
+            Use "MS" for calendar months.
+        temporal_size: Consecutive buckets per group (default 1). Set to 3 with
+            `temporal_freq="MS"` for a three-month window.
+        temporal_stride: Buckets between window starts. Defaults to 1.
+        temporal_keep: Which observation to keep per raster in each bucket,
+            "first" or "last" (default).
+        temporal_missing: Skip windows missing any dated input in any
+            bucket ("skip", default) or raise an error ("raise").
+        chip_size: Side length of each square chip in pixels.
+        chip_overlap: Shared pixels per axis (integer) or fraction of the
+            side in [0, 1) (float), rounded down to whole pixels. Defaults
+            to 0. With 256-pixel chips, 0.25 shares 64 pixels and advances
+            192 pixels per step.
+        chip_padding: Mirror pixels ("reflect", default), repeat the edge
+            ("edge"), copy from the opposite side ("wrap") or fill with a
+            fixed value ("constant") beyond the raster boundary.
+        chip_constant_value: Fill for `chip_padding="constant"`. Defaults to 0.
+        variables: Names for reconstructed channels in the same order as the model.
+        reconstruct: Prepared model input to mask and reconstruct.
+        augmentations: Training-only Kornia transforms applied jointly to pixel inputs.
+        mask_ratio: Fraction of patches to hide, rounded to a whole patch count.
+        patch_size: Side of each square patch in pixels.
+        batch_size: Chips per batch.
         num_workers: DataLoader worker count.
-        augmentations: Training augmentations applied jointly to pixel inputs.
-        ingestor: Fetches missing rasters by name during regional prediction.
-        publisher: Optional writer for the released reconstructions.
     """
 
     def __init__(
         self,
         table: str,
         *,
+        # Table
         raster_columns: list[str],
-        variables: list[str],
-        chipping: Chipping,
-        batch_size: int,
-        reconstruct: str = "image",
-        patch_size: int = 16,
-        mask_ratio: float = 0.6,
         split_column: str = "split",
-        preprocessing_steps: list[Step] | None = None,
-        sampling: Sampling | None = None,
+        # Input preparation
+        preprocessing: Sequence[RasterStep] | None = None,
+        preprocessing_outputs: list[str] | dict[str, str] | None = None,
+        # Temporal grouping and chipping
+        temporal_freq: Freq = "D",
+        temporal_size: int = 1,
+        temporal_stride: int = 1,
+        temporal_keep: Literal["first", "last"] = "last",
+        temporal_missing: Literal["skip", "raise"] = "skip",
+        chip_size: int,
+        chip_overlap: int | float = 0,
+        chip_padding: Padding = "reflect",
+        chip_constant_value: int | float = 0,
+        # Targets
+        variables: list[str],
+        reconstruct: str = "image",
+        # Training
+        augmentations: Sequence[Augmentation] | None = None,
+        mask_ratio: float = 0.6,
+        patch_size: int = 16,
+        batch_size: int,
         num_workers: int = 0,
-        augmentations: list[dict[str, Any]] | None = None,
-        ingestor: Ingestor | None = None,
-        publisher: Publisher | None = None,
     ) -> None:
         super().__init__()
         self.save_hyperparameters()
@@ -81,53 +105,64 @@ class MIMDataModule(LightningDataModule):
         self.mask_ratio = mask_ratio
         self.augmenter = ImageAugmenter(augmentations) if augmentations else None
 
-        self.ingestor = ingestor
-        self.preprocessor = Preprocessor(preprocessing_steps or [])
-        self.predictor = RegressionPredictor(variables, chipping, sampling)
-        self.publisher = publisher
-
-    def create_pipeline(self, model: ModelChain) -> Pipeline:
-        """Release the reconstruction model without training masks or augmentation."""
-        return Pipeline(
-            model,
-            self.predictor,
-            preprocessor=self.preprocessor,
-            ingestor=self.ingestor,
-            publisher=self.publisher,
+        if not preprocessing and preprocessing_outputs is None:
+            preprocessing_outputs = raster_columns
+        self.preprocessor = RasterPreprocessor(
+            preprocessing or [], outputs=preprocessing_outputs
         )
 
+        if not variables or len(set(variables)) != len(variables):
+            raise ValueError("Name each reconstruction channel once in variables.")
+        self.variables = variables
+        self.temporal_freq = temporal_freq
+        self.temporal_size = temporal_size
+        self.temporal_stride = temporal_stride
+        self.temporal_keep: Literal["first", "last"] = temporal_keep
+        self.temporal_missing: Literal["skip", "raise"] = temporal_missing
+        self.chip_size = chip_size
+        self.chip_overlap = chip_overlap
+        self.chip_padding: Padding = chip_padding
+        self.chip_constant_value = chip_constant_value
+
     def open_dataset(
-        self, raster_paths: list[dict[str, str]], model: ModelChain
-    ) -> ChipDataset:
-        """Open one split and cut all its temporal samples into unlabelled chips."""
-        samples = []
-        for paths in raster_paths:
-            inputs = open_raster_inputs(
-                paths, model.pixel_inputs, self.ingestor, self.preprocessor
-            )
-            samples.extend(self.predictor.sample(inputs))
-
-        if raster_paths and not samples:
-            raise ValueError(
-                f"no temporal samples in {self.table!r}. Check sampling settings."
-            )
-
-        chipper = self.predictor.create_chipper(samples)
-        return ChipDataset(chipper, model.pixel_inputs, model.context_inputs)
+        self, raster_paths: list[dict[str, str]], model: Model
+    ) -> MIMDataset:
+        """Open one split and cut all its temporal groups into unlabelled chips."""
+        return MIMDataset(
+            raster_paths,
+            self.preprocessor,
+            model.context,
+            temporal_freq=self.temporal_freq,
+            temporal_size=self.temporal_size,
+            temporal_stride=self.temporal_stride,
+            temporal_keep=self.temporal_keep,
+            temporal_missing=self.temporal_missing,
+            chip_size=self.chip_size,
+            chip_overlap=self.chip_overlap,
+            chip_padding=self.chip_padding,
+            chip_constant_value=self.chip_constant_value,
+        )
 
     def setup(self, stage: str) -> None:
         """Open the training and validation splits for fit, or one evaluation split."""
         module = cast("MIMModule", getattr(self.trainer, "lightning_module"))
         model = module.model
-        if self.reconstruct not in model.pixel_inputs:
+        if (
+            self.reconstruct not in model.in_keys
+            or self.reconstruct in model.context
+            or (
+                self.preprocessor.outputs is not None
+                and self.reconstruct not in self.preprocessor.outputs.values()
+            )
+        ):
             raise ValueError(
-                f"reconstruct must name a pixel input from {model.pixel_inputs}, "
+                f"reconstruct must name a pixel input of the model, "
                 f"got {self.reconstruct!r}"
             )
-        if module.variables != self.predictor.variables:
+        if module.variables != self.variables:
             raise ValueError(
                 f"model variables {module.variables} must match data variables "
-                f"{self.predictor.variables} in the same order"
+                f"{self.variables} in the same order"
             )
 
         rows = gs.open_table(self.table)
@@ -196,7 +231,7 @@ class MIMDataModule(LightningDataModule):
 
         image = pixels[self.reconstruct]
         target = image.flatten(1, -3)
-        if target.shape[1] != len(self.predictor.variables):
+        if target.shape[1] != len(self.variables):
             raise ValueError(
                 f"{self.reconstruct!r} has {target.shape[1]} channels. "
                 "Name one variable per band and date in input order."

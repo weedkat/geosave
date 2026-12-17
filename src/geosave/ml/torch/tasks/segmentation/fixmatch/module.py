@@ -8,9 +8,9 @@ from lightning.pytorch.cli import LRSchedulerCallable, OptimizerCallable
 from torch import nn
 from torch.nn import functional as F
 
-from geosave.ml.torch.model.chain.chain import ModelChain
+from geosave.ml.torch.metrics.segmentation import SegmentationMetric
+from geosave.ml.torch.models.composition.model import Model
 from geosave.ml.torch.tasks.segmentation.supervised.module import (
-    EncoderDecoderConfig,
     SemSegModule as SupervisedSemSegModule,
 )
 
@@ -24,7 +24,7 @@ class SemSegModule(SupervisedSemSegModule):
     supervised segmentation.
 
     Args:
-        model: Encoder and decoder settings or a built model chain.
+        model: Built segmentation model, as for supervised training.
         num_classes: Number of output classes.
         nodata: Labelled targets with this class ID are ignored.
         confidence: Minimum weak-view probability for a pseudo-label.
@@ -38,7 +38,7 @@ class SemSegModule(SupervisedSemSegModule):
 
     def __init__(
         self,
-        model: EncoderDecoderConfig | ModelChain,
+        model: Model,
         num_classes: int,
         *,
         nodata: int,
@@ -48,7 +48,7 @@ class SemSegModule(SupervisedSemSegModule):
         optimizer: OptimizerCallable = torch.optim.AdamW,
         param_groups: list[dict[str, Any]] | None = None,
         lr_scheduler: LRSchedulerCallable | None = None,
-        metrics: list[str] | None = None,
+        metrics: list[SegmentationMetric] | None = None,
     ) -> None:
         super().__init__(
             model,
@@ -69,7 +69,7 @@ class SemSegModule(SupervisedSemSegModule):
         self.unlabeled_weight = unlabeled_weight
 
     def training_step(self, batch, batch_idx):
-        pixels, context, target, _ = batch["labeled"]
+        pixels, context, target = batch["labeled"]
         weak = batch["unlabeled"]["weak"]
         strong = batch["unlabeled"]["strong"]
 
@@ -88,7 +88,14 @@ class SemSegModule(SupervisedSemSegModule):
         loss = labeled_loss + self.unlabeled_weight * unlabeled_loss
 
         self.train_metrics.update(logits, target)
-        self.log("train_loss", loss, prog_bar=True, batch_size=target.size(0))
+        self.log(
+            "train_loss",
+            loss,
+            on_step=True,
+            on_epoch=True,
+            prog_bar=True,
+            batch_size=target.size(0),
+        )
         self.log("train_labeled_loss", labeled_loss, batch_size=target.size(0))
         self.log(
             "train_unlabeled_loss", unlabeled_loss, batch_size=strong_logits.size(0)

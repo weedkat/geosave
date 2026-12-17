@@ -1,0 +1,38 @@
+seed_everything: 0
+trainer:
+  accelerator: cpu
+  max_epochs: 1
+  logger:
+    class_path: lightning.pytorch.loggers.CSVLogger
+    init_args: {save_dir: artifacts, name: height}
+  callbacks:
+    - class_path: lightning.pytorch.callbacks.ModelCheckpoint
+      init_args: {save_last: true, save_top_k: 0}
+model:
+  class_path: geosave.ml.torch.tasks.regression.supervised.RegressionModule
+  init_args:
+    model:
+      class_path: geosave.create_torch_model
+      init_args:
+        task: regression
+        in_channels: 2
+        input_size: 64
+        out_channels: 1
+    variables: [height]
+data:
+  class_path: geosave.ml.torch.tasks.regression.supervised.RegressionDataModule
+  init_args:
+    table: data/measurements.csv
+    raster_columns: [image]
+    variables: [height]
+    units: [m]
+    preprocessing:
+      - class_path: geosave.ml.SelectBands
+        init_args: {targets: [image], bands: [red, nir]}
+      - class_path: geosave.ml.MaskAndScale
+        init_args: {targets: [image]}
+      - class_path: geosave.ml.Stack
+        init_args: {inputs: [image], output: image, dtype: float32}
+    chip_size: 64
+    chip_overlap: 16
+    batch_size: 2

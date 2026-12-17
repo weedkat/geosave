@@ -120,10 +120,11 @@ type(image.gs).__name__, type(tree.gs).__name__
 ('GeoDataset', 'GeoDataTree')
 ```
 
-Within a [pipeline](../guides/pipeline.md#data-shapes-and-ownership), stages
-exchange `PipelineData`. Its `rasters` mapping holds named Datasets and the
-labelled DataArrays assembled for the model. A person requesting a prediction
-starts with a geographic region or their own imagery.
+A [raster pipeline](prediction.md) accepts supplied rasters or acquires
+products for a region. It preprocesses the resulting mapping and returns a task-specific
+`PipelineOutput`. For example, `SegmentationOutput.class_ids` is a DataArray
+and `ClassificationOutput.classifications` is a GeoDataFrame. The output defines how
+to [publish its fields](../guides/pipeline.md#publish-the-result).
 
 ## Selecting a vector row
 

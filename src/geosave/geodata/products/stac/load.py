@@ -17,6 +17,7 @@ from odc.stac import ConversionConfig
 from odc.stac.model import ParsedItem
 
 from geosave.geodata.products.stac.stamps import STAMPS, Stamp, stamp_nodata
+from geosave.typing import Dataset, DataTree, typed
 
 
 class StacLoadOptions(TypedDict, total=False):
@@ -92,7 +93,7 @@ def load_dataset(
     *,
     stamps: Sequence[Stamp | str] = (),
     **options: Unpack[StacLoadOptions],
-) -> xr.Dataset:
+) -> Dataset:
     """Load STAC Items into one Dataset on a shared grid.
 
     Args:
@@ -140,7 +141,7 @@ def load_dataset(
     for stamp in stamp_functions:
         dataset = stamp(dataset, items, stac_cfg)
 
-    return dataset
+    return typed(dataset)
 
 
 def group_native_bands(
@@ -193,7 +194,7 @@ def load_native(
     *,
     stamps: Sequence[Stamp | str] = (),
     **options: Unpack[StacLoadOptions],
-) -> xr.DataTree:
+) -> DataTree:
     """Mosaic a collection into one DataTree leaf per source CRS and resolution.
 
     Args:
@@ -226,4 +227,4 @@ def load_native(
         options.update(bands=bands, crs=crs, resolution=resolution)
         leaves[f"grid_{index}"] = load_dataset(items, stamps=stamps, **options)
 
-    return xr.DataTree.from_dict(leaves)
+    return typed(xr.DataTree.from_dict(leaves))

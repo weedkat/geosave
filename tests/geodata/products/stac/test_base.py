@@ -20,7 +20,7 @@ class RedBand(gs.products.StacProduct):
     @property
     def provider_config(self) -> gs.products.StacProvider:
         return gs.products.StacProvider(
-            open_client=lambda: gs.StacClient("https://example.invalid"),
+            open_client=lambda: gs.stac.StacClient("https://example.invalid"),
             collection="sentinel-2-l2a",
             stac_cfg={"sentinel-2-l2a": {"aliases": {"red": "B04"}}},
         )

@@ -5,30 +5,31 @@ import panel as pn
 from geosave.geodata.viz.explore.explorer import Explorer
 from geosave.geodata.viz.explore.layers.raster import RasterLayer
 from geosave.geodata.viz.explore.layers.vector import VectorLayer
-from geosave.geodata.viz.explore.page.comparison import create_comparison
-from geosave.geodata.viz.explore.page.sidebar import LayerDetails, LayerList
+from geosave.geodata.viz.explore.page.inspector import Inspector
+from geosave.geodata.viz.explore.page.sidebar import LayerList
 
 
 def test_footprint_controls_survive_clearing_the_selection(fields):
     viewer = fields.gs.explore(basemap="None")
-    details = LayerDetails(viewer)
+    workspace = LayerList(viewer)
     try:
         table = viewer.tables["Features"]
         table.selection = [0]
-        (color,) = details.view_style().select(pn.ui.ColorPicker)
+        (color,) = workspace.settings(viewer.active_layer).select(pn.ui.ColorPicker)
         assert isinstance(color, pn.ui.ColorPicker)
         color.value = "#112233"
 
         table.selection = []
-        assert not details.view_style().select(pn.ui.ColorPicker)
+        assert not workspace.settings(viewer.active_layer).select(pn.ui.ColorPicker)
 
         table.selection = [1]
-        (current,) = details.view_style().select(pn.ui.ColorPicker)
+        (current,) = workspace.settings(viewer.active_layer).select(pn.ui.ColorPicker)
         assert isinstance(current, pn.ui.ColorPicker)
         assert current.value == "#112233"
+        assert table.footprints is not None
         assert table.footprints.color == "#112233"
     finally:
-        details.release()
+        workspace.release()
         viewer.close()
 
 
@@ -36,10 +37,11 @@ def test_legend_updates_when_stretch_changes_but_limits_stay_the_same(scene):
     scene.B04.values[:] = 50
     layer = RasterLayer(scene, band="B04")
     viewer = Explorer(layers=[layer], basemap="None")
-    details = LayerDetails(viewer)
+    inspector = Inspector(viewer)
     try:
         viewer.map.pane.get_root()
-        (legend,) = details.view_style().select(pn.ui.HTML)
+        inspector.tabs.active = 1
+        legend = inspector.detail
         assert isinstance(legend, pn.ui.HTML)
         assert "2–98% stretch" in legend.object
 
@@ -48,23 +50,23 @@ def test_legend_updates_when_stretch_changes_but_limits_stay_the_same(scene):
         assert layer.fitted_clim == limits
         assert "10–90% stretch" in legend.object
     finally:
-        details.release()
+        inspector.release()
         viewer.close()
 
 
 def test_contrast_controls_follow_the_band_kind(scene):
     layer = RasterLayer(scene)
     viewer = Explorer(layers=[layer], basemap="None")
-    details = LayerDetails(viewer)
+    workspace = LayerList(viewer)
     try:
-        style = details.view_style()
+        style = workspace.settings(viewer.active_layer)
         (colormap,) = [
             widget
             for widget in style.select()
             if isinstance(widget, pn.ui.Select) and widget.label == "Colormap"
         ]
         (stretch,) = style.select(pn.ui.RangeSlider)
-        (advanced,) = style.select(pn.ui.Card)
+        (advanced,) = style.select(pn.ui.TupleInput)
 
         assert layer.is_rgb
         assert not colormap.visible and stretch.visible and advanced.visible
@@ -75,7 +77,7 @@ def test_contrast_controls_follow_the_band_kind(scene):
         layer.band = "cover"
         assert not colormap.visible and not stretch.visible and not advanced.visible
     finally:
-        details.release()
+        workspace.release()
         viewer.close()
 
 
@@ -86,103 +88,54 @@ def test_menu_tracks_the_selected_layer_across_renames_and_removals(scene, field
     viewer = Explorer(layers=[first, vector, second], basemap="None")
     layers = LayerList(viewer)
     try:
-        (menu,) = layers.__panel__().select(pn.ui.MenuList)
-        assert isinstance(menu, pn.ui.MenuList)
-        assert [entry["label"] for entry in menu.items] == [
+        tree = layers.tree
+        assert [entry["label"] for entry in tree.layers] == [
             "Fields",
             "Scene (2)",
             "Scene",
         ]
-        assert menu.active == (2,)
+        assert tree.current == tree.layers[2]["id"]
 
-        menu.value = dict(menu.items[1])
+        key = tree.layers[1]["id"]
+        tree._handle_msg({"action": "select", "id": key})
         assert viewer.active_layer is second
 
         second.name = "Clouds"
-        assert menu.value["label"] == "Clouds"
+        assert tree.layers[1]["label"] == "Clouds"
         viewer.remove(vector)
-        assert menu.active == (0,)
+        assert tree.current == tree.layers[0]["id"] == key
         assert viewer.active_layer is second
 
         viewer.active_layer = first
-        assert menu.active == (1,)
+        assert tree.current == tree.layers[1]["id"]
     finally:
         layers.release()
         viewer.close()
 
 
-def test_compare_with_offers_only_other_visible_rasters(scene, fields):
-    first = RasterLayer(scene, "B04")
-    second = RasterLayer(scene, "B03")
-    vector = VectorLayer(fields)
-    viewer = Explorer(layers=[first, second, vector], basemap="None")
+def test_workspace_reads_collection_titles_after_geoparquet_round_trip(
+    tmp_path, catalog
+):
+    import geosave as gs
+    from tests.geodata.conftest import create_test_collection
+
+    first = create_test_collection("a", description="Forested ridges", title="Ridges")
+    second = create_test_collection("b", description="Other districts")
+    items = catalog.stac.to_items()
+    for index, item in enumerate(items):
+        item.collection_id = "a" if index % 2 == 0 else "b"
+    rows = gs.stac.create_catalog(items, collections=[first, second])
+    path = rows.stac.to_geoparquet(tmp_path / "regions.parquet")
+    viewer = Explorer(catalogs={"Survey": gs.open_vector(path)}, basemap="None")
     try:
-        controls = create_comparison(viewer)
-        (selector,) = controls.select(pn.ui.AutocompleteInput)
-        assert isinstance(selector, pn.ui.AutocompleteInput)
-        assert selector.label == "Compare with"
-        assert selector.options == {"B03": second}
-        assert selector.value is None
-
-        viewer.active_layer = vector
-        assert not controls.visible
-        viewer.active_layer = first
-        second.visible = False
-        assert not controls.visible
-
-        second.visible = True
-        assert controls.visible
-        assert viewer.comparison.pair is None
-        selector.value = second
-        assert viewer.comparison.pair == (first, second)
-
-        viewer.remove(second)
-        assert not controls.visible
-        assert not selector.options
-        assert selector.value is None
+        tree = viewer.page.layer_list.tree
+        assert tree.layers == []
+        table = viewer.tables["Survey"]
+        table.selection = [0, 2, 1]
+        groups = {entry["label"]: entry["members"] for entry in tree.layers}
+        assert [item["row"] for item in groups["Ridges"]] == [0, 2]
+        assert [item["row"] for item in groups["b"]] == [1]
+        table.selection = []
+        assert tree.layers == []
     finally:
-        viewer.close()
-
-
-def test_pinned_sides_follow_renames_until_exit(scene):
-    first = RasterLayer(scene, "B04", name="Scene")
-    second = RasterLayer(scene, "B03", name="Scene")
-    third = RasterLayer(scene, "B02", name="Blue")
-    viewer = Explorer(layers=[first, second, third], basemap="None")
-    layers = LayerList(viewer)
-    try:
-        controls = create_comparison(viewer)
-        controls.get_root()
-        (menu,) = layers.__panel__().select(pn.ui.MenuList)
-        assert isinstance(menu, pn.ui.MenuList)
-        (selector,) = controls.select(pn.ui.AutocompleteInput)
-        assert isinstance(selector, pn.ui.AutocompleteInput)
-        assert selector.options == {"Scene (2)": second, "Blue": third}
-
-        selector.value = second
-        assert not controls.select(pn.ui.AutocompleteInput)
-        assert menu.active == (2,)
-        assert menu.items[2]["secondary"].startswith("Left · ")
-        assert menu.items[1]["secondary"].startswith("Right · ")
-
-        menu.value = dict(menu.items[0])
-        second.name = "Green"
-        assert viewer.active_layer is third
-        assert viewer.comparison.pair == (first, second)
-        assert menu.active == (0,)
-        assert menu.items[1]["label"] == "Green"
-        assert menu.items[1]["secondary"].startswith("Right · ")
-
-        (button,) = controls.select(pn.ui.Button)
-        assert isinstance(button, pn.ui.Button)
-        assert button.label == "Exit comparison"
-        button.clicks += 1
-        assert viewer.comparison.pair is None
-        assert viewer.active_layer is third
-        assert selector.options == {"Scene": first, "Green": second}
-        assert selector.value is None
-        assert menu.items[2]["secondary"] == first.summary
-        assert menu.items[1]["secondary"] == second.summary
-    finally:
-        layers.release()
         viewer.close()

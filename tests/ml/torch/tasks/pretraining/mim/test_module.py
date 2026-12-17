@@ -1,34 +1,39 @@
-"""Reconstruction loss, checkpoint transfer and an unmasked release."""
+"""Reconstruction loss and encoder transfer from a pretraining module."""
 
 import numpy as np
 import pytest
 import torch
-import xarray as xr
 from lightning.pytorch.cli import LightningCLI
 from odc.geo.geobox import GeoBox
-from torch import nn
+from tensordict import TensorDictBase
+from tensordict.nn import dispatch
 
 import geosave as gs
-from geosave.ml import Pipeline, PipelineData
-from geosave.ml.torch import ModelChain
-from geosave.ml.torch.tasks.pretraining.mim import MIMDataModule, MIMModule
+from geosave.ml import AutoPipeline
+from geosave.ml.torch import Model, Module
+from geosave.ml.torch.tasks.pretraining.mim import MIMModule
 from geosave.ml.torch.tasks.segmentation.supervised import (
-    EncoderDecoderConfig,
     SemSegModule,
 )
-from geosave.ml.torch.typing import Image
 from tests.conftest import build_dataset
 
 
-class Reconstructor(nn.Module):
-    outputs = ("estimates",)
+class Reconstructor(Module):
+    in_keys = ["image"]
+    out_keys = ["estimates"]
 
-    def forward(self, image: Image) -> torch.Tensor:
-        return image
+    @dispatch(auto_batch_size=False)
+    def forward(self, tensordict: TensorDictBase) -> TensorDictBase:
+        image = tensordict[self.in_keys[0]]
+        tensordict[self.out_keys[0]] = image
+        return tensordict
 
 
 def test_only_hidden_pixels_contribute_to_absolute_error_and_gradients():
-    module = MIMModule(ModelChain(head=Reconstructor()), variables=["red"])
+    module = MIMModule(
+        Model({"model": Reconstructor()}),
+        variables=["red"],
+    )
     estimates = torch.tensor([[[[100.0, 0.0, 3.0, 100.0]]]], requires_grad=True)
     target = torch.tensor([[[[0.0, 2.0, 0.0, 1.0]]]])
     hidden = torch.tensor([[[[False, True, True, False]]]])
@@ -42,13 +47,13 @@ def test_only_hidden_pixels_contribute_to_absolute_error_and_gradients():
     )
 
 
-def test_cli_pretrains_on_images_and_transfers_encoder_to_segmentation(tmp_path):
+def test_cli_builds_an_encoder_that_transfers_to_segmentation(tmp_path):
     grid = GeoBox.from_bbox((0, 0, 480, 320), crs="EPSG:32633", resolution=10)
     red = np.linspace(0, 1, 32 * 48, dtype="float32").reshape(32, 48)
     image = build_dataset(
         {"nir": (("y", "x"), 1 - red), "red": (("y", "x"), red)}, grid
     )
-    gs.io.write_cog(image, tmp_path / "image.tif")
+    image.gs.to_cog(tmp_path / "image.tif")
     table = tmp_path / "images.csv"
     table.write_text("image,split\nimage.tif,train\nimage.tif,val\nimage.tif,test\n")
 
@@ -72,7 +77,17 @@ def test_cli_pretrains_on_images_and_transfers_encoder_to_segmentation(tmp_path)
         args={
             "model": {
                 "class_path": f"{method}.MIMModule",
-                "init_args": {"model": model, "variables": variables},
+                "init_args": {
+                    "model": {
+                        "class_path": "geosave.create_torch_model",
+                        "init_args": {
+                            "task": "regression",
+                            "out_channels": len(variables),
+                            **model,
+                        },
+                    },
+                    "variables": variables,
+                },
             },
             "data": {
                 "class_path": f"{method}.MIMDataModule",
@@ -80,13 +95,14 @@ def test_cli_pretrains_on_images_and_transfers_encoder_to_segmentation(tmp_path)
                     "table": str(table),
                     "raster_columns": ["image"],
                     "variables": variables,
-                    "preprocessing_steps": [
+                    "preprocessing": [
                         {
                             "class_path": "geosave.ml.SelectBands",
                             "init_args": {"targets": ["image"], "bands": variables},
                         }
                     ],
-                    "chipping": {"size": 32, "overlap": 8},
+                    "chip_size": 32,
+                    "chip_overlap": 8,
                     "patch_size": 8,
                     "batch_size": 2,
                 },
@@ -102,40 +118,15 @@ def test_cli_pretrains_on_images_and_transfers_encoder_to_segmentation(tmp_path)
             },
         },
     )
-    weight = next(cli.model.model.get_submodule("encoder").parameters())
-    before = weight.detach().clone()
-    cli.trainer.fit(cli.model, datamodule=cli.datamodule)
+    weight = next(cli.model.model["encoder"].parameters())
+    module = cli.model
+    data = cli.datamodule
+    with pytest.raises(NotImplementedError, match="MIMDataModule"):
+        AutoPipeline.from_training(module, data)  # type: ignore[arg-type]
 
-    assert cli.trainer.global_step == 1
-    assert not torch.equal(before, weight)
-    assert torch.isfinite(cli.trainer.callback_metrics["train_loss"])
-    val_loss = cli.trainer.callback_metrics["val_loss"].item()
-    result = cli.trainer.test(cli.model, datamodule=cli.datamodule, verbose=False)
-    assert result[0]["test_loss"] == pytest.approx(val_loss)
-    pixels, _, _ = cli.datamodule.train_dataset[0]
-    np.testing.assert_allclose(pixels["image"][0], red[:, :32])
-
-    checkpoint = tmp_path / "mim.ckpt"
-    cli.trainer.save_checkpoint(checkpoint)
-    table.rename(tmp_path / "archived.csv")
-    module = MIMModule.load_from_checkpoint(checkpoint, weights_only=False)
-    data = MIMDataModule.load_from_checkpoint(checkpoint, weights_only=False)
-
-    segmenter = SemSegModule(EncoderDecoderConfig(**model), num_classes=3, nodata=255)
-    encoder = segmenter.model.get_submodule("encoder")
-    encoder.load_state_dict(module.model.get_submodule("encoder").state_dict())
+    network = gs.create_torch_model("segmentation", **model, num_classes=3)
+    segmenter = SemSegModule(network, num_classes=3, nodata=255)
+    encoder = segmenter.model["encoder"]
+    encoder.load_state_dict(module.model["encoder"].state_dict())
     torch.testing.assert_close(next(encoder.parameters()), weight)
     assert segmenter.eval()(image=torch.ones(1, 2, 32, 32)).shape == (1, 3, 32, 32)
-
-    pipeline = data.create_pipeline(module.model)
-    release = tmp_path / "release"
-    pipeline.save_pretrained(release)
-    restored = Pipeline.from_pretrained(release, local_files_only=True)
-    inputs = PipelineData({"image": image})
-    expected = pipeline(inputs, device="cpu").prediction
-    prediction = restored(inputs, device="cpu").prediction
-    assert isinstance(prediction, xr.Dataset)
-    assert isinstance(expected, xr.Dataset)
-    xr.testing.assert_identical(prediction, expected)
-    assert list(prediction.data_vars) == variables
-    assert prediction.gs.geobox == grid

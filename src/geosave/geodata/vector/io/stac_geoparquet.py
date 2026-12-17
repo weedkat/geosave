@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Generator, Iterable
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Unpack
 
 import geopandas as gpd
 import pandas as pd
@@ -17,7 +17,7 @@ from geosave.geodata.stac.catalog.layout import (
     to_arrow,
 )
 from geosave.geodata.utils import storage
-from geosave.geodata.vector.io import geoparquet
+from geosave.geodata.vector.io.geoparquet import SUFFIXES, StacGeoParquetWriteOptions
 from geosave.geodata.vector.rules import catalog as catalog_rules
 
 if TYPE_CHECKING:
@@ -45,6 +45,7 @@ def resolve_hrefs(rows: GeoDataFrame, source: UPath) -> GeoDataFrame:
         position = asset.type.get_field_index("href")
         if position == -1:
             continue
+
         fields = asset.flatten()
         hrefs = pd.Series(fields[position], dtype="string[pyarrow]")
         relative = ~hrefs.str.match(ABSOLUTE_HREF.pattern, na=True)
@@ -78,33 +79,31 @@ def write_stac_geoparquet(
     collections: Iterable[pystac.Collection] | None = None,
     overwrite: bool = False,
     storage_options: StorageOptions | None = None,
-    **write_options: Any,
+    **write_options: Unpack[StacGeoParquetWriteOptions],
 ) -> UPath:
-    """Write an item table as one stac-geoparquet file.
+    """Write STAC Items and their Collection definitions to one GeoParquet file.
 
-    Called by `rows.stac.to_geoparquet`. Rows are
-    written as they are, with their absolute asset hrefs, so any
-    stac-geoparquet reader locates the assets. The table's Collections,
-    reconciled with any supplied definitions, go in the file's footer
-    metadata with their extents as given. Encoding finishes before an
+    Each Item keeps its absolute asset hrefs. Referenced Collections go in
+    the footer with their original extents. Encoding finishes before an
     existing catalog is replaced.
 
     Args:
         rows: Item table, as `create_catalog` or `open_vector` returns it.
         path: Output path or URL ending in `.parquet` or `.geoparquet`.
-        collections: Additional definitions; conflicting definitions of the same ID fail.
-            Ones no row names are ignored; supplied definitions are preserved.
+        collections: Additional Collection definitions. Definitions for the
+            same ID must agree. Unreferenced Collections are omitted.
         overwrite: Replace an existing file when true.
         storage_options: Options for the filesystem a URL names.
-        **write_options: Shared GeoParquet options, with STAC representation
-            constraints checked before passing codec and Parquet options on.
+        **write_options: Compression, GeoParquet schema version and Parquet options.
 
     Returns:
         The written file, carrying its storage options.
 
     Raises:
         FileExistsError: The path exists and `overwrite` is false.
-        ValueError: `rows` is not an item table, or the suffix is wrong.
+        VectorValidationError: The rows fail STAC Item validation.
+        TypeError: A Parquet option overrides a writer setting.
+        ValueError: The suffix, Collection definitions or encoding are invalid.
 
     Examples:
         >>> write_stac_geoparquet(catalog, "data/forest.parquet")
@@ -129,7 +128,7 @@ def stage_catalog(
     collections: Iterable[pystac.Collection] | None = None,
     overwrite: bool = False,
     storage_options: StorageOptions | None = None,
-    **write_options: Any,
+    **write_options: Unpack[StacGeoParquetWriteOptions],
 ) -> Generator[UPath]:
     """Encode the catalog before its assets are written and publish it last.
 
@@ -140,26 +139,27 @@ def stage_catalog(
     supplied = list(read_collections(rows.attrs).values())
     supplied.extend(collections or ())
     definitions = merge_collections(supplied)
+
     rows.stac.validate(
         catalog_rules.absolute_hrefs,
         catalog_rules.unique_ids,
         catalog_rules.defined_collections(definitions.keys()),
     )
 
-    parquet_options = resolve_parquet_options(**write_options)
-    row_group_size = parquet_options.pop("row_group_size", None)
-    destination = storage.create_upath(path, storage_options)
-    storage.check_destination(destination, geoparquet.SUFFIXES, overwrite=overwrite)
+    # Filtering the rows can leave unreferenced Collections in the frame's attrs.
+    collection_ids = set(rows["collection"].dropna()) if "collection" in rows else set()
+    stored = {key: value for key, value in definitions.items() if key in collection_ids}
 
+    parquet_options = _stac_writer_options(**write_options)
+    destination = storage.create_upath(path, storage_options)
+    storage.check_destination(destination, SUFFIXES, overwrite=overwrite)
+
+    # stac-geoparquet writes each Arrow batch as a separate row group.
     table = to_arrow(rows)
-    # The dependency writes each Arrow batch as a row group; keep its footer encoder.
+    row_group_size = parquet_options.pop("row_group_size", None)
     batches = table
     if row_group_size is not None:
         batches = table.to_reader(max_chunksize=row_group_size)
-
-    # Filtering rows can leave unreferenced Collections in the table's attrs.
-    named = set(rows["collection"].dropna()) if "collection" in rows else set()
-    stored = {key: value for key, value in definitions.items() if key in named}
 
     with storage.stage_replacement(destination, overwrite=overwrite) as local:
         to_parquet(
@@ -173,41 +173,11 @@ def stage_catalog(
         yield destination
 
 
-# Settings the STAC encoding fixes, and the only value each may be given as.
-_FIXED_OPTIONS = {
-    "index": False,
-    "geometry_encoding": "WKB",
-    "write_covering_bbox": True,
-}
-# Keywords this writer supplies to the dependency itself.
-_MANAGED_OPTIONS = {
-    "collections",
-    "collection_metadata",
-    "filesystem",
-    "schema_version",
-}
-
-
-def resolve_parquet_options(**write_options: Any) -> dict[str, Any]:
-    """Check GeoParquet options against the STAC encoding and flatten them.
-
-    Args:
-        **write_options: Shared GeoParquet write options.
-
-    Returns:
-        Keywords for `stac_geoparquet.arrow.to_parquet`, a dependency API
-        taking open-ended Parquet keywords, plus `row_group_size` when given.
-
-    Raises:
-        ValueError: An option contradicts the STAC encoding.
-        TypeError: `parquet_options` repeats or overrides a managed setting.
-
-    Examples:
-        >>> resolve_parquet_options(compression="zstd", index=False)
-        {'compression': 'zstd'}
-    """
-    options = dict(write_options)
-    for key, required in _FIXED_OPTIONS.items():
+def _stac_writer_options(**options: Any) -> dict[str, Any]:
+    """Merge Parquet keywords without overriding the STAC representation."""
+    # Callers can explicitly request the values the STAC encoder always writes.
+    fixed = {"index": False, "geometry_encoding": "WKB", "write_covering_bbox": True}
+    for key, required in fixed.items():
         given = options.pop(key, None)
         if given is not None and given != required:
             raise ValueError(f"STAC GeoParquet requires {key}={required!r}")
@@ -218,10 +188,9 @@ def resolve_parquet_options(**write_options: Any) -> dict[str, Any]:
     elif version not in ("1.0.0", "1.1.0"):
         raise ValueError("STAC GeoParquet schema_version must be 1.0.0 or 1.1.0")
 
-    parquet_options = dict(options.pop("parquet_options", {}))
-    conflicts = set(parquet_options) & (
-        set(options) | set(_FIXED_OPTIONS) | _MANAGED_OPTIONS
-    )
+    parquet_options = options.pop("parquet_options", {})
+    managed = {"collections", "collection_metadata", "filesystem", "schema_version"}
+    conflicts = parquet_options.keys() & (options.keys() | fixed.keys() | managed)
     if conflicts:
         raise TypeError(
             f"Parquet options repeat or override managed settings: {sorted(conflicts)}"

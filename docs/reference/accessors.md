@@ -15,7 +15,9 @@ on a Dataset and a DataArray.
 | `catalog.iloc[0].stac` | Series with STAC Item fields | [Convert one row to an Item](#row-stac) |
 
 A table keeps its CRS. [Convert to WGS84 before selecting a row](../concepts/data-model.md#selecting-a-vector-row).
-Use [`gs.io.write_cog`](io.md#geosave.geodata.io.write_cog) to save a Dataset as a COG.
+Use `.gs.to_geotiff()` or `.gs.to_cog()` on a Dataset or a named DataArray.
+To preserve a DataTree hierarchy, use `.gs.to_zarr()` or `.gs.to_netcdf()`.
+Use [`gs.typed(obj)`](typing.md) for accessor completion on xarray and GeoPandas objects.
 
 ## DataArray `.gs`
 

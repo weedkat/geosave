@@ -4,29 +4,30 @@ import math
 
 import numpy as np
 import pytest
-import torch
 from lightning import Trainer
 from odc.geo.geobox import GeoBox
-from torch import nn
+from tensordict import TensorDictBase
+from tensordict.nn import dispatch
 
-import geosave as gs
-from geosave.ml.torch import ModelChain
+from geosave.ml.torch import Model, Module
 from geosave.ml.torch.tasks.regression.supervised import (
     RegressionDataModule,
     RegressionModule,
 )
-from geosave.ml.torch.typing import Image
 from tests.conftest import build_dataset
 
 
-class ChipHeight(nn.Module):
+class ChipHeight(Module):
     """Predict the top-left value across each chip."""
 
-    inputs = ("image",)
-    outputs = ("estimates",)
+    in_keys = ["image"]
+    out_keys = ["estimates"]
 
-    def forward(self, image: Image) -> torch.Tensor:
-        return image[:, :, :1, :1].expand_as(image)
+    @dispatch(auto_batch_size=False)
+    def forward(self, tensordict: TensorDictBase) -> TensorDictBase:
+        image = tensordict[self.in_keys[0]]
+        tensordict[self.out_keys[0]] = image[:, :, :1, :1].expand_as(image)
+        return tensordict
 
 
 def test_validation_and_test_score_each_finite_target_once_after_merging(tmp_path):
@@ -35,7 +36,7 @@ def test_validation_and_test_score_each_finite_target_once_after_merging(tmp_pat
     target = np.array([[0, 1, 4], [2, 3, np.nan]], dtype="float32")
     for name, pixels in [("image", image), ("height", target)]:
         raster = build_dataset({name: (("y", "x"), pixels)}, grid)
-        gs.io.write_cog(raster, tmp_path / f"{name}.tif")
+        raster.gs.to_cog(tmp_path / f"{name}.tif")
 
     table = tmp_path / "tiles.csv"
     table.write_text(
@@ -45,11 +46,12 @@ def test_validation_and_test_score_each_finite_target_once_after_merging(tmp_pat
         str(table),
         raster_columns=["image"],
         variables=["height"],
-        chipping=gs.Chipping(2, overlap=1),
+        chip_size=2,
+        chip_overlap=1,
         batch_size=1,
     )
-    chain = ModelChain(height=ChipHeight())
-    module = RegressionModule(chain, variables=["height"])
+    model = Model({"model": ChipHeight()})
+    module = RegressionModule(model, variables=["height"])
     trainer = Trainer(
         accelerator="cpu",
         logger=False,

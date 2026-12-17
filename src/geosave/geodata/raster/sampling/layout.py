@@ -8,27 +8,23 @@ from numbers import Integral, Real
 from affine import Affine
 from odc.geo.geobox import GeoBox
 
-from geosave.geodata.utils.datetime import DateRange
-
 
 @dataclass(frozen=True, slots=True)
 class ChipSource:
-    """The raster chips are cut from: its position in the input, grid and dates.
+    """The raster chips are cut from: its input index and grid.
 
-    One instance is shared by all of a raster's chips. It compares by index,
-    grid and dates, so a copy made by pickling, such as through a DataLoader
+    One instance is shared by all of a raster's chips. It compares by index
+    and grid, so a copy made by pickling, such as through a DataLoader
     worker, still names the same raster.
 
     Attributes:
-        index: Position of the raster or temporal sample in the chipper's
+        index: Position of the raster or temporal group in the chipper's
             input, from 0.
         geobox: The raster's grid.
-        timespan: The time the raster covers, or None for a timeless raster.
     """
 
     index: int
     geobox: GeoBox
-    timespan: DateRange | None
 
 
 @dataclass(frozen=True, slots=True)

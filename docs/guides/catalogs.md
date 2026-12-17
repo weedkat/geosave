@@ -13,7 +13,7 @@ from the [quickstart](../get-started/quickstart.md) and needs only the base inst
 | A COG already stored where readers can reach it | [Describe the existing file](#index-an-existing-cog) without copying its pixels. |
 | An existing STAC Item and additional rasters | Link files with `item.add_raster_asset` on a `StacItem`. |
 | PySTAC Items that already reference files | Go straight to [saving the catalog](#save-the-catalog). |
-| A prediction from a pipeline with a COG publisher | [Publish the prediction](#publish-a-pipeline-prediction) in one call. |
+| A dated segmentation or regression output | [Publish the prediction](#publish-a-pipeline-prediction) in one call. |
 
 ## Publish one observation
 
@@ -64,7 +64,7 @@ ndvi = gs.features.ndvi(scene, nir="nir", red="red").rename("ndvi").to_dataset()
 
 ndvi_20m = ndvi.gs.reproject(scene.gs.geobox.zoom_out(2), resampling="average")
 
-href = gs.io.write_cog(ndvi_20m, f"catalog/assets/{item.id}/ndvi_20m.tif")
+href = ndvi_20m.gs.to_cog(f"catalog/assets/{item.id}/ndvi_20m.tif")
 item.add_raster_asset("ndvi_20m", href=href, with_eo=True)
 ```
 
@@ -232,30 +232,24 @@ storage the filesystem determines what readers see during the final upload.
 
 ## Publish a pipeline prediction
 
-When a [pipeline](pipeline.md) includes a `CogPublisher`, it can write the
-dated prediction and build the catalog for you. Given the current pipeline
-result `result`, call the publisher separately.
+Publish a dated [pipeline](pipeline.md) output directly. You can reuse
+the same prediction for several destinations.
 
-```python title="After a dated prediction with a configured publisher"
-published = pipeline.publisher(result, destination="maps")
-
-catalog = published.metadata["catalog"]
+```python title="With a region and a segmentation pipeline"
+output = pipeline(region=region)
+catalog = output.publish("maps")
 catalog["id"].tolist()
 ```
 
-The publisher prepares the catalog, writes fresh COGs under
+The output prepares the catalog, writes fresh COGs under
 `maps/assets/<version>/`, then installs `maps/catalog.parquet`. A failed run
 can leave unreferenced COGs. Earlier versions keep their files.
-If the prediction contains several samples per day, include their start
+If the prediction contains several temporal groups per day, include their start
 times in the Item IDs.
 
-```python title="After a prediction with multiple observations per day"
-from geosave.ml import CogPublisher
-
-publisher = CogPublisher(id_template="{start:%Y%m%dT%H%M%S}")
-
-published = publisher(result, destination="maps/hourly")
+```python title="With multiple observations per day"
+catalog = output.publish("maps/hourly", id_template="{start:%Y%m%dT%H%M%S}")
 ```
 
-Use `CogPublisher(overwrite=True)` when the pipeline should
+Pass `overwrite=True` to `output.publish` to
 [replace the catalog](#replace-a-catalog) on each run.

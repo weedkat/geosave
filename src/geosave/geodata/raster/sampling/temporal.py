@@ -1,4 +1,4 @@
-"""Sample rasters on a shared calendar and stack their predictions on `time`."""
+"""Group rasters on a shared calendar and stack results on `time`."""
 
 from collections.abc import Iterable, Iterator
 from typing import Literal, cast
@@ -22,13 +22,13 @@ def _as_named_rasters(source: RasterLike) -> NamedRasters:
     return source
 
 
-def _restore_sample[T: RasterLike](sample: NamedRasters, source: T) -> T:
+def _restore_group[T: RasterLike](group: NamedRasters, source: T) -> T:
     """Return the selected observations in the source's container."""
     if isinstance(source, xr.DataTree):
-        return cast("T", xr.DataTree.from_dict(sample, name=source.name))
+        return cast("T", xr.DataTree.from_dict(group, name=source.name))
     if isinstance(source, Raster):
-        return cast("T", sample["."])
-    return cast("T", sample)
+        return cast("T", group["."])
+    return cast("T", group)
 
 
 def _bucket_positions(
@@ -50,13 +50,13 @@ def _bucket_positions(
     return groups.last() if keep == "last" else groups.first()
 
 
-def _sample_windows(
+def _temporal_windows(
     positions: pd.DataFrame,
     size: int,
     stride: int,
     missing: Literal["skip", "raise"],
 ) -> list[slice]:
-    """Find complete windows, rejecting gaps before the first sample is yielded."""
+    """Find complete windows, rejecting gaps before the first group is yielded."""
     incomplete = cast("pd.Series", positions.isna().any(axis=1))
     windows = []
     for start in range(0, len(positions) - size + 1, stride):
@@ -68,7 +68,7 @@ def _sample_windows(
             dates = pd.DatetimeIndex(gaps.index)
             labels = [date.strftime("%Y-%m-%d") for date in dates[gaps]]
             raise ValueError(
-                f"the temporal sample from {dates[0]:%Y-%m-%d} has "
+                f"the temporal window from {dates[0]:%Y-%m-%d} has "
                 f"incomplete {dates.freqstr} buckets {labels}. "
                 "Supply the missing observations or pass missing='skip'"
             )
@@ -80,7 +80,7 @@ def _select_observations(
     rasters: NamedRasters, positions: pd.DataFrame
 ) -> dict[str, Raster]:
     """Select each dated raster at its own positions, keeping static rasters intact."""
-    sample = dict(rasters)
+    group = dict(rasters)
     for name, raster in rasters.items():
         if name not in positions:
             continue
@@ -88,66 +88,60 @@ def _select_observations(
         indexes = positions[name].to_numpy(dtype=int)
         # A single observation keeps its date as a scalar coordinate.
         index = indexes[0] if len(indexes) == 1 else indexes
-        sample[name] = raster.isel({TIME_COORDINATE: index})
+        group[name] = raster.isel({TIME_COORDINATE: index})
 
-    return sample
+    return group
 
 
-def iter_samples[T: RasterLike](
+def iter_temporal[T: RasterLike](
     rasters: T | Iterable[T],
-    freq: Freq,
+    freq: Freq = "D",
     *,
     size: int = 1,
     stride: int = 1,
     keep: Literal["first", "last"] = "last",
     missing: Literal["skip", "raise"] = "skip",
 ) -> Iterator[T]:
-    """Yield the temporal samples of each raster, in input order, without reading pixels.
+    """Yield one group of rasters per complete temporal window without reading pixels.
+
+    A window spans consecutive calendar buckets. A group contains one
+    observation per bucket from each dated raster, plus all static inputs.
+    Sensors share the calendar and keep their own observation dates.
+    Grouping preserves the spatial extent and leaves pixel values unchanged.
 
     ```text
-    buckets           |  Jan  |  Feb  |  Mar  |  Apr  |     freq "MS"; each keeps one observation
-    sample 1          [  Jan     Feb  ]                    size 2
-    sample 2                  [  Feb     Mar  ]            stride 1
-    sample 3                          [  Mar     Apr  ]
+    buckets   | Jan | Feb | Mar | Apr |   freq="MS", size=2, stride=1
+    window 1  [ Jan   Feb ]
+    window 2        [ Feb   Mar ]
+    window 3              [ Mar   Apr ]
     ```
 
-    To blend observations or fill empty buckets, composite first with
-    `series.gs.composite(freq, method, interpolation=...)`. Named rasters and
-    DataTree nodes share one calendar. For example, if Sentinel-2 starts in
-    January and Sentinel-1 in February, `"2MS"` groups January and February
-    together. Each sensor keeps its own observation date. Static inputs,
-    such as a label, accompany every sample.
-    A raster without any `time` dimension, such as a DEM or one GeoTIFF, is
-    its own one temporal sample. A sample of one bucket is one observation,
-    dated by a scalar `time` coordinate as one GeoTIFF is; a model reads it
-    as one image.
+    To combine observations or fill gaps first, use `series.gs.composite`.
 
     Args:
-        rasters: A raster, raster tree or mapping of named rasters, or an
-            iterable of these. A complete bucket has a time label from every
-            dated raster.
-        freq: Bucket length as a pandas offset alias, such as "MS".
-        size: Number of consecutive buckets in a temporal sample.
-        stride: Number of buckets between the starts of temporal samples.
-        keep: Which observation to select when several fall in a bucket.
-        missing: `"skip"` leaves out a temporal sample with an incomplete bucket;
-            `"raise"` refuses the raster before yielding any of its samples.
+        rasters: A DataArray, Dataset, DataTree or mapping of named rasters.
+            An iterable of these is processed one source at a time, in order.
+        freq: Bucket frequency as a pandas offset alias, such as `"MS"` for
+            calendar months. Defaults to daily.
+        size: Number of consecutive buckets in a window.
+        stride: Number of buckets between window starts.
+        keep: Select the first or last observation per raster in each bucket.
+        missing: Skip windows missing any dated input in any bucket, or
+            raise before yielding the first group for that source.
 
     Yields:
-        One native raster per temporal sample: each dated node with `size`
-        observations along `time`, or its one observation when `size` is 1.
+        The input container with each dated raster selected along `time`.
+        A single observation has a scalar time coordinate. Multiple
+        observations retain the time dimension. A source with no time
+        dimension passes through once.
 
     Raises:
-        ValueError: A temporal sample has an incomplete bucket under
-            `missing="raise"`.
+        ValueError: A window is incomplete and `missing="raise"`.
         TypeError: A `time` dimension does not hold datetimes.
 
     Examples:
-        >>> samples = gs.iter_samples(tree, "MS", size=2)
-        >>> chipper = gs.RasterChipper(samples, size=256)
-
-        >>> chip = chipper[0]
-        >>> location = chipper.locations[0]
+        >>> groups = gs.iter_temporal(rasters, freq="MS", size=2)
+        >>> chipper = gs.RasterChipper(groups, size=256)
     """
     for source in as_rasters(rasters):
         inputs = _as_named_rasters(source)
@@ -156,68 +150,82 @@ def iter_samples[T: RasterLike](
             yield source
             continue
 
-        for window in _sample_windows(positions, size, stride, missing):
-            sample = _select_observations(inputs, positions.iloc[window])
-            yield _restore_sample(sample, source)
+        for window in _temporal_windows(positions, size, stride, missing):
+            group = _select_observations(inputs, positions.iloc[window])
+            yield _restore_group(group, source)
 
 
-def stack_samples(
-    predictions: list[xr.Dataset], timespans: list[DateRange | None]
-) -> xr.Dataset:
-    """Stack each temporal sample's prediction along `time`, dated by the sample: the inverse of `iter_samples`.
+def group_timespan(group: NamedRasters) -> DateRange | None:
+    """Span the earliest start and latest end across dated inputs in a group."""
+    spans = []
+    for raster in group.values():
+        span = raster.gs.timespan
+        if span is not None:
+            spans.append(span)
 
-    ```text
-    predictions       [ (y, x) Jan-Feb,  (y, x) Feb-Mar ]
-    stacked           (time, y, x)   time = [Jan, Feb]   start_datetime, end_datetime
-    ```
+    if not spans:
+        return None
 
-    A sample's label is the start of its timespan; `start_datetime` and
-    `end_datetime` hold the whole timespan. A single timeless prediction is
-    returned without `time`.
+    return min(start for start, _ in spans), max(end for _, end in spans)
+
+
+def stack_temporal[T: (xr.DataArray, xr.Dataset)](
+    rasters: list[T], timespans: list[DateRange | None]
+) -> T:
+    """Stack one result per temporal group along `time` in input order.
+
+    Each time label is the start of the corresponding timespan. The
+    `start_datetime` and `end_datetime` coordinates retain both endpoints
+    even if the operation that produced each result removed its time axis.
 
     Args:
-        predictions: One prediction per temporal sample, in sample order,
-            all on the same grid and with matching spatial dimension names.
-        timespans: Each sample's timespan, None for a timeless sample.
+        rasters: DataArrays or Datasets of the same type on the same grid
+            with matching spatial dimensions.
+        timespans: One (start, end) pair per raster, or `[None]` for a
+            single timeless raster.
 
     Returns:
-        The predictions along `time`, or the one timeless prediction.
+        The stacked raster of the same type, or a single timeless raster unchanged.
 
     Raises:
-        ValueError: No sample was predicted, or a timeless sample is among several.
-        RasterValidationError: Dated predictions do not share one grid and
-            the same spatial dimensions.
+        ValueError: No rasters, mismatched counts or a missing timespan
+            among multiple rasters.
+        RasterValidationError: The grids or spatial dimension names differ.
 
     Examples:
-        >>> gs.stack_samples(predictions, [sample.gs.timespan for sample in samples])
+        >>> groups = list(gs.iter_temporal(scene, freq="MS", size=2))
+        >>> means = [group.mean("time") for group in groups]
+        >>> gs.stack_temporal(means, [group.gs.timespan for group in groups])
     """
-    if not predictions:
-        raise ValueError("no temporal sample was predicted")
+    if not rasters:
+        raise ValueError("no rasters to stack")
 
-    first = predictions[0]
-    if timespans == [None]:
+    first = rasters[0]
+    if len(rasters) == 1 and timespans == [None]:
         return first
 
-    dated: list[xr.Dataset] = []
-    for prediction, timespan in zip(predictions, timespans, strict=True):
+    dated: list[T] = []
+    for raster, timespan in zip(rasters, timespans, strict=True):
         if timespan is None:
-            raise ValueError("a timeless sample cannot be stacked with others")
+            raise ValueError("a timeless raster cannot be stacked with others")
 
-        prediction.gs.validate()
+        raster.gs.validate()
         if (
-            prediction.gs.geobox != first.gs.geobox
-            or prediction.gs.spatial_dims != first.gs.spatial_dims
+            raster.gs.geobox != first.gs.geobox
+            or raster.gs.spatial_dims != first.gs.spatial_dims
         ):
             raise RasterValidationError(
-                f"The prediction for {timespan[0]:%Y-%m-%d} must use the same grid "
-                "and spatial dimension names as the first prediction."
+                f"The raster for {timespan[0]:%Y-%m-%d} must use the same grid "
+                "and spatial dimension names as the first raster."
             )
 
         start, end = pd.Timestamp(timespan[0]), pd.Timestamp(timespan[1])
-        prediction = prediction.expand_dims(time=[start])
-        prediction = prediction.assign_coords(
+        raster = raster.expand_dims(time=[start])
+        raster = raster.assign_coords(
             {START_DATETIME: ("time", [start]), END_DATETIME: ("time", [end])}
         )
-        dated.append(prediction)
+        dated.append(raster)
 
-    return xr.concat(dated, dim="time", join="exact")
+    # xarray overloads concat separately for homogeneous lists of each type.
+    groups = cast("list[xr.DataArray] | list[xr.Dataset]", dated)
+    return cast("T", xr.concat(groups, dim="time", join="exact"))

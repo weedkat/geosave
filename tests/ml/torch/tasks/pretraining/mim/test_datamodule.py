@@ -2,57 +2,45 @@
 
 from types import SimpleNamespace
 
-import dask.config
-import numpy as np
+import kornia.augmentation as K
 import pytest
 import torch
+from tensordict import TensorDictBase
+from tensordict.nn import dispatch
 
-import geosave as gs
 from geosave.geodata.raster.context.temporal import read_day_of_year
-from geosave.geodata.raster.context.typing import DayOfYear
-from geosave.ml.torch import ModelChain
+from geosave.ml.torch import Model, Module
 from geosave.ml.torch.tasks.pretraining.mim import MIMDataModule
-from geosave.ml.torch.typing import Image
-from tests.geodata.conftest import _refuse
-from tests.geodata.raster.sampling.conftest import build_scene
 
 
-class TwoSensors(torch.nn.Module):
-    outputs = ("estimates",)
+class TwoSensors(Module):
+    in_keys = ["s1", "s2", "day_of_year"]
+    out_keys = ["estimates"]
+    context = {
+        "day_of_year": read_day_of_year,
+    }
 
-    def forward(
-        self, s1: Image, s2: Image, day_of_year: DayOfYear[torch.Tensor]
-    ) -> torch.Tensor:
-        return s2
+    @dispatch(auto_batch_size=False)
+    def forward(self, tensordict: TensorDictBase) -> TensorDictBase:
+        s2 = tensordict[self.in_keys[1]]
+        tensordict[self.out_keys[0]] = s2
+        return tensordict
 
 
-def test_unlabelled_row_opens_lazily_and_supplies_each_date_and_its_context(tmp_path):
-    image = build_scene().isel(time=[0, 3])
-    paths = {"s1": str(tmp_path / "s1.nc"), "s2": str(tmp_path / "s2.nc")}
-    image[["red"]].rename(red="vv").gs.to_netcdf(paths["s1"])
-    image.gs.to_netcdf(paths["s2"])
-    model = ModelChain(head=TwoSensors())
+def test_masked_image_dataset_is_unavailable():
     data = MIMDataModule(
         "images.csv",
         raster_columns=["s1", "s2"],
         variables=["red", "nir"],
         reconstruct="s2",
-        chipping=gs.Chipping(10),
+        chip_size=10,
         patch_size=2,
         batch_size=2,
     )
-
-    with dask.config.set(scheduler=_refuse):
-        dataset = data.open_dataset([paths], model)
-
-    assert len(dataset) == 2
-    for index in range(2):
-        pixels, context, chip_index = dataset[index]
-        sample = image.isel(time=index)
-        assert chip_index == index
-        np.testing.assert_array_equal(pixels["s1"][0], sample.red.values)
-        np.testing.assert_array_equal(pixels["s2"][1], sample.nir.values)
-        np.testing.assert_array_equal(context["day_of_year"], read_day_of_year(sample))
+    with pytest.raises(NotImplementedError, match="MIMDataset"):
+        data.open_dataset(
+            [{"s1": "s1.nc", "s2": "s2.nc"}], Model({"model": TwoSensors()})
+        )
 
 
 def test_mask_follows_augmentation_and_covers_all_dates_of_one_sensor():
@@ -61,11 +49,11 @@ def test_mask_follows_augmentation_and_covers_all_dates_of_one_sensor():
         raster_columns=["s1", "s2"],
         variables=["red_1", "nir_1", "red_2", "nir_2"],
         reconstruct="s2",
-        chipping=gs.Chipping(8),
+        chip_size=8,
         patch_size=2,
         mask_ratio=0.5,
         batch_size=2,
-        augmentations=[{"name": "RandomHorizontalFlip", "init_args": {"p": 1.0}}],
+        augmentations=[K.RandomHorizontalFlip(p=1.0)],
     )
     data.trainer = SimpleNamespace(training=True)  # type: ignore[assignment]
     optical = torch.arange(1, 513, dtype=torch.float32).reshape(2, 2, 2, 8, 8)
@@ -95,7 +83,7 @@ def test_evaluation_masks_follow_chip_indices_across_batches():
         "images.csv",
         raster_columns=["image"],
         variables=["red"],
-        chipping=gs.Chipping(9),
+        chip_size=9,
         patch_size=2,
         mask_ratio=0.5,
         batch_size=2,
@@ -118,7 +106,7 @@ def test_reconstruction_requires_hidden_and_visible_patches(ratio):
         "images.csv",
         raster_columns=["image"],
         variables=["red"],
-        chipping=gs.Chipping(4),
+        chip_size=4,
         patch_size=2,
         mask_ratio=ratio,
         batch_size=1,
@@ -134,7 +122,7 @@ def test_reconstruction_requires_one_variable_per_prepared_channel():
         "images.csv",
         raster_columns=["image"],
         variables=["red"],
-        chipping=gs.Chipping(8),
+        chip_size=8,
         patch_size=2,
         batch_size=1,
     )
@@ -148,7 +136,7 @@ def test_missing_pixels_need_preprocessing_before_masking():
         "images.csv",
         raster_columns=["image"],
         variables=["red"],
-        chipping=gs.Chipping(8),
+        chip_size=8,
         patch_size=2,
         batch_size=1,
     )

@@ -61,7 +61,7 @@ def test_defaults_score_miou_per_class_iou_pixel_accuracy_and_dice(
 
 def test_unknown_names_list_the_available_metrics() -> None:
     with pytest.raises(ValueError, match="iou_macro"):
-        SegmentationMetrics(3, ignore_index=255, metrics=["iou.macro"])
+        SegmentationMetrics(3, ignore_index=255, metrics=["iou.macro"])  # pyright: ignore[reportArgumentType]
 
 
 def test_clones_prefix_classwise_results_and_keep_independent_state(

@@ -1,73 +1,94 @@
-"""The footer under the map, with a tab per table and a point chart."""
+"""The bottom data panel with one toolbar and a table switcher."""
 
 from __future__ import annotations
 
-from functools import partial
 from typing import TYPE_CHECKING
 
 import panel as pn
 from panel.viewable import Viewer
-
-from ..layers.raster import RasterLayer
-from ..subscriptions import unwatch_all
-from .table import create_table_view
-from .timeseries import TimeSeries
 
 if TYPE_CHECKING:
     from ..explorer import Explorer
 
 
 class FooterTabs(Viewer):
-    """Show the tables and a chart while the map has dated rasters."""
+    """Show controls for the active table."""
 
     def __init__(self, explorer: Explorer) -> None:
         super().__init__()
-        self._explorer = explorer
-        self._subscriptions = []
-        tabs = []
-        for table in explorer.tables.values():
-            tabs.append((table.footprints.name, create_table_view(table)))
-            self._subscriptions.append(
-                table.footprints.param.watch(
-                    partial(self._retitle_tab, len(tabs) - 1), "name"
-                )
-            )
-
-        self.tabs = pn.ui.Tabs(*tabs, dynamic=False, sizing_mode="stretch_width")
-        self.chart: TimeSeries | None = None
-        self._subscriptions.append(explorer.param.watch(self._sync_chart, "layers"))
-        self._sync_chart()
+        self.tables = list(explorer.tables)
+        self._views = [
+            (table.toolbar_controls(), table) for table in explorer.tables.values()
+        ]
+        self.selector = pn.ui.TabMenu(
+            items=self.tables,
+            active=0 if self.tables else None,
+            variant="scrollable",
+        )
+        self.toggle = pn.ui.Toggle(
+            aria_label="Collapse data panel",
+            icon="expand_more",
+            value=bool(self.tables),
+            visible=bool(self.tables),
+            align="center",
+            size="small",
+            icon_size="18px",
+            margin=0,
+            sx={"border": "none", "padding": "4px"},
+        )
+        self._actions = pn.ui.FlexBox(
+            self.selector,
+            align_items="center",
+            sizing_mode="stretch_width",
+            margin=0,
+            gap="4px 12px",
+        )
+        toolbar = pn.ui.Row(
+            self._actions,
+            self.toggle,
+            sizing_mode="stretch_width",
+            margin=(0, 8, 0, 0),
+        )
+        self._panel = pn.ui.Column(toolbar, sizing_mode="stretch_width", margin=0)
+        # In notebooks a final checkbox message can follow a table switch.
+        # Keep the original table models attached for the whole session.
+        for controls, grid in self._views:
+            self._actions.extend(controls)
+            self._panel.append(grid)
+        self._watcher = self.selector.param.watch(self._switch, "active")
+        if self.tables:
+            self._switch()
 
     def __panel__(self):
-        return self.tabs
+        return self._panel
 
-    def _retitle_tab(self, position: int, event) -> None:
-        self.tabs[position] = (event.new, self.tabs[position])
+    @property
+    def active(self) -> int:
+        """The position of the displayed table."""
+        active = self.selector.active
+        return active if isinstance(active, int) else 0
 
-    def _sync_chart(self, *_) -> None:
-        explorer = self._explorer
-        dated = any(
-            isinstance(layer, RasterLayer) and layer.times for layer in explorer.layers
-        )
-        if dated and self.chart is None:
-            self.chart = TimeSeries(explorer)
-            self.tabs.append(("Time series", self.chart))
-            self._tap = explorer.map.tap.param.watch(self._show_chart, ["x", "y"])
-        elif not dated and self.chart is not None:
-            self._release_chart()
-            self.tabs.active = 0
-            self.tabs.pop(-1)
+    @active.setter
+    def active(self, position: int) -> None:
+        self.selector.active = position
 
-    def _show_chart(self, *_) -> None:
-        self.tabs.active = len(self.tabs) - 1
+    def _switch(self, *_) -> None:
+        for index, (controls, grid) in enumerate(self._views):
+            grid.visible = index == self.active
+            for control in controls:
+                control.visible = grid.visible
 
-    def _release_chart(self) -> None:
-        if self.chart is not None:
-            self._tap.inst.param.unwatch(self._tap)
-            self.chart.release()
-            self.chart = None
+    def show_table(self, label: str) -> None:
+        """Open the data panel at the named Explorer table."""
+        self.active = self.tables.index(label)
+        self.toggle.value = True
+
+    def clear(self) -> None:
+        """Remove mounted controls and tables when closing a live Explorer."""
+        self._panel.clear()
+        self._actions.clear()
+        self._views.clear()
 
     def release(self) -> None:
-        """Stop following the map, layer membership and table names."""
-        self._release_chart()
-        unwatch_all(self._subscriptions)
+        """Detach the table switcher."""
+        self.selector.param.unwatch(self._watcher)

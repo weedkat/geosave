@@ -48,4 +48,7 @@ def export_map(explorer: Explorer) -> StringIO:
     )
     legend = Div(text="".join(legends), width=300)
     document = column(note, figure, legend)
-    return StringIO(file_html(document, INLINE, "GeoSave map"))
+    # Bokeh collects CSS from every registered model, including Tabulator's
+    # remote theme. This standalone figure and its Divs need no widget CSS.
+    template = "{% block css_resources %}{% endblock %}"
+    return StringIO(file_html(document, INLINE, "GeoSave map", template=template))

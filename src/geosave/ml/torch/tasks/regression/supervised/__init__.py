@@ -1,13 +1,12 @@
 """Supervised regression on named, continuous raster measurements."""
 
 from .datamodule import RegressionDataModule
-from .dataset import RegressionDataset, open_target
-from .module import EncoderDecoderConfig, RegressionModule
+from .dataset import RandomRegressionDataset, RegressionDataset
+from .module import RegressionModule
 
 __all__ = [
-    "EncoderDecoderConfig",
     "RegressionDataModule",
+    "RandomRegressionDataset",
     "RegressionDataset",
     "RegressionModule",
-    "open_target",
 ]

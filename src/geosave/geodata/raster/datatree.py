@@ -26,9 +26,8 @@ if TYPE_CHECKING:
     from upath import UPath
     from xarray.core.types import CombineAttrsOptions
 
-    from geosave.geodata.raster.context.typing import ContextReader, ContextTensors
     from geosave.geodata.raster.io.geotiff import COGWriteOptions
-    from geosave.geodata.raster.io.netcdf import NetCDFWriteOptions
+    from geosave.geodata.raster.io.netcdf import NetCDFTreeWriteOptions
     from geosave.geodata.raster.io.zarr import ZarrWriteOptions
     from geosave.geodata.stac.item import StacItem
     from geosave.geodata.utils.datetime import DateRange, Freq
@@ -544,101 +543,43 @@ class GeoDataTree:
 
         return cast("DataTree", tree.map_over_datasets(cut))
 
-    @overload
-    def to_numpy(self, *, context: None = None) -> dict[str, np.ndarray]: ...
+    def to_numpy(self) -> dict[str, np.ndarray]:
+        """Read all raster nodes in one computation, keyed by node path.
 
-    @overload
-    def to_numpy(
-        self, *, context: Mapping[str, ContextReader[DataTree]]
-    ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]: ...
-
-    def to_numpy(
-        self, *, context: Mapping[str, ContextReader[DataTree]] | None = None
-    ) -> dict[str, np.ndarray] | tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
-        """Read each raster node's pixels, keyed by node path, and the requested context.
-
-        Each raster node's pixels are stacked as `Dataset.gs.to_numpy` stacks
-        them and keyed by the node's path, the model parameter they feed.
-        Context is read before any pixel; all nodes are then read in one
-        computation.
-
-        Args:
-            context: Model parameter names mapped to the readers of their
-                arrays. A reader is a function of this tree, such as
-                `CONTEXT_READERS[Centroid]`.
-                None reads no context.
+        Each node uses the same band and grid order as `Dataset.gs.to_numpy`.
 
         Returns:
-            Pixel arrays keyed by node path; with `context`, the pixel arrays
-            and the context arrays keyed as `context`.
+            Pixel arrays keyed by node path.
 
         Raises:
-            RasterValidationError: The tree is invalid or grid context meets
-                leaves on different grids.
-            ValueError: A raster cannot be stacked, or a reader refuses the tree.
+            RasterValidationError: The tree is invalid or a node cannot be stacked.
 
         Examples:
             >>> tree.gs.to_numpy()["image"].shape
             (1, 4, 256, 256)
-            >>> context_inputs = {"centroid": read_centroid}
-            >>> pixels, context = tree.gs.to_numpy(context=context_inputs)
         """
-        from geosave.geodata.raster.context.readers import read_context
-
         self.validate()
-        context_arrays = None if context is None else read_context(self._data, context)
-
         tree = self._data.compute()
         pixels = {}
         for node in tree.subtree:
             if node.data_vars:
                 path = node.relative_to(tree)
                 pixels[path] = tree[path].gs.to_dataset().gs.to_numpy()
+        return pixels
 
-        if context_arrays is None:
-            return pixels
-
-        return pixels, context_arrays
-
-    @overload
-    def to_tensor(self, *, context: None = None) -> dict[str, torch.Tensor]: ...
-
-    @overload
-    def to_tensor(
-        self, *, context: Mapping[str, ContextReader[DataTree]]
-    ) -> tuple[dict[str, torch.Tensor], ContextTensors]: ...
-
-    def to_tensor(
-        self, *, context: Mapping[str, ContextReader[DataTree]] | None = None
-    ) -> dict[str, torch.Tensor] | tuple[dict[str, torch.Tensor], ContextTensors]:
-        """Read each raster node's pixels and the requested context as `to_numpy` does, as tensors.
-
-        Args:
-            context: Model parameter names mapped to readers, as for `to_numpy`.
+    def to_tensor(self) -> dict[str, torch.Tensor]:
+        """Return each node's pixels as a tensor, keyed by node path.
 
         Returns:
-            Pixel tensors keyed by node path; with `context`, the pixel tensors
-            and the context tensors keyed as `context`.
+            Tensors with the same shapes and dtypes as `to_numpy`.
 
         Raises:
             RasterValidationError: As for `to_numpy`.
-            KeyError: As for `to_numpy`.
-            ValueError: As for `to_numpy`.
-            TypeError: An array's dtype has no tensor equivalent.
-
-        Examples:
-            >>> context_inputs = {"centroid": read_centroid}
-            >>> pixels, context = tree.gs.to_tensor(context=context_inputs)
-            >>> logits = model(**pixels, **context)
+            TypeError: A pixel dtype has no tensor equivalent.
         """
         from .utils.tensor import as_tensors
 
-        if context is None:
-            return as_tensors(self.to_numpy())
-
-        pixels, context_arrays = self.to_numpy(context=context)
-
-        return as_tensors(pixels), as_tensors(context_arrays)
+        return as_tensors(self.to_numpy())
 
     def mask_and_scale(self) -> DataTree:
         """Decode every raster node's CF values with `Dataset.gs.mask_and_scale`.
@@ -872,14 +813,15 @@ class GeoDataTree:
                 writes the store and returns its path.
             overwrite: Replace an existing store.
             storage_options: Filesystem options merged into the destination UPath.
-            **write_options: Supported xarray Zarr write options; `encoding` is keyed by variable name and reaches every node holding it.
+            **write_options: Zarr storage options. Each entry in `encoding`
+                applies to every group containing that variable.
 
         Returns:
             Path of the store written, or one delayed result.
 
         Raises:
             ValueError: The destination does not end in .zarr.
-            KeyError: An encoding name is no variable of the tree.
+            KeyError: An encoding key does not match a variable in any group.
             FileExistsError: The store exists and overwrite is false.
 
         Examples:
@@ -904,7 +846,7 @@ class GeoDataTree:
         compute: Literal[True] = True,
         overwrite: bool = False,
         storage_options: StorageOptions | None = None,
-        **write_options: Unpack[NetCDFWriteOptions],
+        **write_options: Unpack[NetCDFTreeWriteOptions],
     ) -> UPath: ...
 
     @overload
@@ -915,7 +857,7 @@ class GeoDataTree:
         compute: Literal[False],
         overwrite: bool = False,
         storage_options: StorageOptions | None = None,
-        **write_options: Unpack[NetCDFWriteOptions],
+        **write_options: Unpack[NetCDFTreeWriteOptions],
     ) -> Delayed: ...
 
     def to_netcdf(
@@ -925,7 +867,7 @@ class GeoDataTree:
         compute: bool = True,
         overwrite: bool = False,
         storage_options: StorageOptions | None = None,
-        **write_options: Unpack[NetCDFWriteOptions],
+        **write_options: Unpack[NetCDFTreeWriteOptions],
     ) -> UPath | Delayed:
         """Write the tree as one netCDF file with a group per node.
 
@@ -935,14 +877,17 @@ class GeoDataTree:
                 writes the file and returns its path.
             overwrite: Replace an existing file.
             storage_options: Filesystem options merged into the destination UPath.
-            **write_options: Supported xarray netCDF write options; `encoding` is keyed by variable name and reaches every node holding it.
+            **write_options: Apply `encoding` by stored variable name across
+                groups. Set `unlimited_dims` by absolute group path, such as
+                `{"/s2": ["time"]}`.
 
         Returns:
             Path of the file written, or one delayed result.
 
         Raises:
             ValueError: The destination does not end in a netCDF suffix.
-            KeyError: An encoding name is no variable of the tree.
+            KeyError: An encoding key does not match a variable in any group.
+            TypeError: `unlimited_dims` does not map group paths to dimensions.
             FileExistsError: The file exists and overwrite is false.
 
         Examples:

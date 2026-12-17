@@ -10,8 +10,8 @@ import numpy as np
 import param
 import xarray as xr
 from odc.geo.geobox import GeoBox
-from odc.geo.geom import Geometry
-from shapely.geometry import Point
+from odc.geo.roi import roi_is_empty
+from odc.geo.xr import xr_zeros
 
 from geosave.geodata.raster.attrs import stamp_attrs
 from geosave.geodata.raster.rules import common as common_rules
@@ -248,15 +248,20 @@ class RasterLayer(Layer):
         return axes
 
     @property
+    def frames(self) -> xr.Dataset:
+        """Return the raster on the time axis used for display and analysis."""
+        return self.data
+
+    @property
     def times(self) -> list[np.datetime64]:
         """Return the raster's dates, in order; empty when it has none."""
-        if "time" not in self.data.dims:
+        if "time" not in self.frames.dims:
             return []
-        return list(self.data.time.values)
+        return list(self.frames.time.values)
 
     @property
     def summary(self) -> str:
-        """Return the band count and pixel size, such as `3 bands · 10 m`."""
+        """Show the acquisition, band count and approximate pixel size."""
         grid = self.data.gs.geobox
         resolution = abs(grid.resolution.x)
         noun = "band" if len(self.bands) == 1 else "bands"
@@ -264,11 +269,17 @@ class RasterLayer(Layer):
             # Analysts judge pixels in metres: a degree of longitude at the centre.
             latitude = grid.extent.centroid.to_crs("EPSG:4326").coords[0][1]
             metres = resolution * 111_320 * np.cos(np.radians(latitude))
-            return f"{len(self.bands)} {noun} · ~{metres:.3g} m pixels"
-        unit = grid.crs.units[1]
-        if unit == "metre":
-            unit = "m"
-        return f"{len(self.bands)} {noun} · {resolution:.4g} {unit} pixels"
+            size = f"~{metres:.3g} m"
+        else:
+            unit = grid.crs.units[1]
+            if unit == "metre":
+                unit = "m"
+            size = f"{resolution:.4g} {unit}"
+
+        summary = f"{len(self.bands)} {noun} · {size}"
+        if self.time is not None:
+            return f"{np.datetime_as_string(self.time, unit='auto')} · {summary}"
+        return summary
 
     @property
     def caption(self) -> str | None:
@@ -320,54 +331,21 @@ class RasterLayer(Layer):
 
     def select_shown_bands(self):
         """Select the current date, steps and bands without reading pixels."""
-        data = self._select_bands_on_every_date()
-        if "time" in data.dims:
-            data = data.sel(time=self.time)
-
-        return data
-
-    def _select_bands_on_every_date(self) -> xr.Dataset:
-        """Select the shown bands at the shown steps of each axis besides time."""
         if self.is_rgb:
             assert self.rgb is not None
             names = list(dict.fromkeys(self.rgb))
         else:
             names = [self.band]
-        data = self.data[names]
+        data = self.frames[names]
 
         steps = {}
         for axis, position in self.axis_positions.items():
             if axis in data.dims:
                 steps[axis] = position
 
+        if "time" in data.dims:
+            data = data.sel(time=self.time)
         return data.isel(steps)
-
-    def read_time_series(self, x: float, y: float) -> xr.Dataset | None:
-        """Read the shown bands at a map point on every date.
-
-        Args:
-            x: Easting of the point, in Web Mercator metres.
-            y: Northing of the point, in Web Mercator metres.
-
-        Returns:
-            The nearest pixel's values along `time`, missing values as NaN;
-            None when the point lies outside the raster.
-        """
-        grid = self.data.gs.geobox
-        point = Geometry(Point(x, y), crs="EPSG:3857").to_crs(grid.crs)
-        if not point.intersects(grid.extent):
-            return None
-
-        y_dim, x_dim = self.data.gs.spatial_dims
-        ((point_x, point_y),) = point.coords
-        pixel = self._select_bands_on_every_date().sel(
-            {x_dim: point_x, y_dim: point_y}, method="nearest"
-        )
-        variables = {}
-        for name in pixel.data_vars:
-            variables[name] = mask_missing(pixel[name]).variable
-
-        return pixel.assign(variables).compute()
 
     def _full_scene_grid(self, source: GeoBox) -> GeoBox | None:
         """Use a single display image when both source and projected grid are small."""
@@ -401,8 +379,8 @@ class RasterLayer(Layer):
     def read_view_pixels(self, view: GeoBox) -> xr.Dataset:
         """Reuse the compact scene or read a padded window for this viewport.
 
-        Windows share the current band/time/axis selection and use globally
-        aligned Web Mercator zoom grids. Styling does not invalidate pixels.
+        Windows are keyed by band, date, axis positions and zoom.
+        Styling does not invalidate pixels.
         The active render may exceed the budget; oversized windows are not
         retained as historical windows. The active window still supports pans
         and styling. Rendered images and the RGB overview are separate.
@@ -414,32 +392,38 @@ class RasterLayer(Layer):
             tuple(sorted(self.axis_positions.items())),
         )
         if selection != self._cached_selection:
-            self._pixel_windows.clear()
             self._cached_pixels = None
         self._cached_selection = selection
         active = self._active_pixels(view)
         if active is not None:
             return active
-        if self._scene_grid is not None:
-            self._cached_pixels = self._read_pixels(self._scene_grid)
-            return self._cached_pixels
-
-        zoom = find_zoom_level(view)
+        zoom = None if self._scene_grid is not None else find_zoom_level(view)
+        key = (selection, zoom)
         bounds = view.boundingbox
         for position in range(len(self._pixel_windows) - 1, -1, -1):
-            cached_zoom, cached = self._pixel_windows[position]
-            cached_bounds = cached.odc.geobox.boundingbox
-            if cached_zoom == zoom and (cached_bounds & bounds) == bounds:
-                self._pixel_windows.append(self._pixel_windows.pop(position))
-                self._cached_pixels = cached
-                self._cached_zoom = zoom
-                return cached
-        padded = bounds.buffered(bounds.span_x / 2, bounds.span_y / 2)
-        pixels = self._read_pixels(create_zoom_grid(padded, zoom))
+            cached_key, cached = self._pixel_windows[position]
+            if cached_key != key:
+                continue
+            if (
+                self._scene_grid is None
+                and (cached.odc.geobox.boundingbox & bounds) != bounds
+            ):
+                continue
+            self._pixel_windows.append(self._pixel_windows.pop(position))
+            self._cached_pixels = cached
+            self._cached_zoom = zoom
+            return cached
+
+        if zoom is None:
+            assert self._scene_grid is not None
+            pixels = self._read_pixels(self._scene_grid)
+        else:
+            padded = bounds.buffered(bounds.span_x / 2, bounds.span_y / 2)
+            pixels = self._read_pixels(create_zoom_grid(padded, zoom))
         self._cached_pixels = pixels
         self._cached_zoom = zoom
         if pixels.nbytes <= self.cache_bytes:
-            self._pixel_windows.append((zoom, pixels))
+            self._pixel_windows.append((key, pixels))
             self._trim_cache()
         return pixels
 
@@ -475,7 +459,15 @@ class RasterLayer(Layer):
 
         # Crop first, then reproject once. A lazy reproject inherits the source's
         # chunk size, which makes thousands of tasks for a finely chunked raster.
-        covered = floats.gs.crop(geobox.extent, mask=False).compute()
+        grid = floats.gs.geobox
+        roi = grid.overlap_roi(grid.enclosing(geobox.extent))
+        if roi_is_empty(roi):
+            # A district selected in a different table can be outside every tile.
+            blank = xr_zeros(geobox, dtype="float32") + np.nan
+            return xr.Dataset({name: blank for name in shown.data_vars})
+        covered = floats.isel(
+            dict(zip(floats.gs.spatial_dims, roi, strict=True))
+        ).compute()
         return covered.gs.reproject(geobox)
 
     def _draw_pixels(self, sampled):
@@ -507,8 +499,10 @@ class RasterLayer(Layer):
 
         # A continuous band's values, which the colormap colours
         values = sampled[self.band].values
+        # A missing observation has no range for HoloViews to infer.
+        image = (x, y, values) if np.isfinite(values).any() else []
         return hv.Overlay(
-            [gv.Image((x, y, values), crs=gv.tile_sources.OSM.crs, vdims=[self.band])]
+            [gv.Image(image, crs=gv.tile_sources.OSM.crs, vdims=[self.band])]
         )
 
     def draw(self, view: GeoBox | None) -> hv.Overlay:
@@ -537,7 +531,11 @@ class RasterLayer(Layer):
     def _get_rgb_limits(self, stretch):
         """Fit each channel to a cached scene overview, independent of the view."""
         selection = (self.rgb, self.time, tuple(self.axis_positions.items()))
-        if self._overview is None or self._overview_selection != selection:
+        if self._scene_grid is not None:
+            # The displayed image already covers the whole scene.
+            assert self._drawn_pixels is not None
+            self._overview = self._drawn_pixels
+        elif self._overview is None or self._overview_selection != selection:
             grid = self.data.gs.geobox
             target = GeoBox.from_bbox(
                 grid.boundingbox,
@@ -575,7 +573,7 @@ class RasterLayer(Layer):
         elif not (self.legend and self.legend.class_map):
             # A band's range comes from the view's pixels; classes need none.
             values = element.dimension_values(element.vdims[0], flat=False)
-            self.fitted_clim = _fit_limits(values, percentiles)
+            self.fitted_clim = self._fit_band_limits(values, percentiles)
 
         self._contrasted_image = cast(
             "hv.Overlay",
@@ -583,6 +581,10 @@ class RasterLayer(Layer):
         )
         self._contrast_key = (data, clim, percentiles)
         return self._contrasted_image
+
+    def _fit_band_limits(self, values, percentiles):
+        """Fit contrast to the visible pixels of a continuous band."""
+        return _fit_limits(values, percentiles)
 
     def _stretch_composite(self, element, clim, stretch):
         """Stretch each channel of a composite onto [0, 1], by `clim` or the overview."""

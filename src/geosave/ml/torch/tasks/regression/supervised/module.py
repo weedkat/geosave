@@ -1,7 +1,6 @@
 """Supervised regression on finite measurements, evaluated on the original grid."""
 
 from collections.abc import Callable
-from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -10,55 +9,14 @@ from lightning.pytorch.cli import LRSchedulerCallable, OptimizerCallable
 from lightning.pytorch.utilities.types import OptimizerLRScheduler
 from torch import nn
 
+from geosave.geodata.raster.sampling.merger import RasterMerger
 from geosave.ml.torch.metrics.base import has_updates
 from geosave.ml.torch.metrics.regression import RegressionMetrics
-from geosave.ml.torch.model.chain.chain import ModelChain
+from geosave.ml.torch.models.composition.model import Model
 from geosave.ml.torch.optim.param_groups import group_parameters
 
 if TYPE_CHECKING:
     from .datamodule import RegressionDataModule
-
-
-@dataclass
-class EncoderDecoderConfig:
-    """Build a model chain with an encoder, decoder and regression head.
-
-    Args:
-        encoder: Registered encoder name.
-        decoder: Registered decoder name.
-        pretrained: Load the encoder's upstream weights.
-        in_channels: Input band count.
-        input_size: Chip side in pixels, when the encoder takes it.
-        encoder_weights: Encoder weight identifier.
-        encoder_args: Additional encoder arguments.
-        decoder_args: Additional decoder arguments.
-    """
-
-    encoder: str
-    decoder: str
-    pretrained: bool = False
-    in_channels: int | None = None
-    input_size: int | None = None
-    encoder_weights: str | None = None
-    encoder_args: dict[str, Any] = field(default_factory=dict)
-    decoder_args: dict[str, Any] = field(default_factory=dict)
-
-    def build(self, variables: list[str]) -> ModelChain:
-        """Build the model with one output channel per named variable."""
-        encoder_args = dict(self.encoder_args)
-        if self.encoder_weights is not None:
-            encoder_args["weights"] = self.encoder_weights
-        if self.pretrained:
-            encoder_args["pretrained"] = True
-        if self.in_channels is not None:
-            encoder_args["in_channels"] = self.in_channels
-
-        config = {
-            "encoder": {"name": self.encoder, "init_args": encoder_args},
-            "decoder": {"name": self.decoder, "init_args": dict(self.decoder_args)},
-            "head": {"name": "regression", "init_args": {"variables": variables}},
-        }
-        return ModelChain.from_config(config, input_size=self.input_size)
 
 
 class RegressionModule(LightningModule):
@@ -69,7 +27,7 @@ class RegressionModule(LightningModule):
     measurement for one variable and a missing value for another.
 
     Args:
-        model: Encoder and decoder settings or a built model chain.
+        model: Built regression model.
         variables: Target names in model output order, matching the DataModule.
         criterion: Loss class applied to the finite measurements and their estimates.
         optimizer: Optimizer class and arguments.
@@ -78,14 +36,15 @@ class RegressionModule(LightningModule):
         metrics: Names among `mae`, `rmse` and `r2`. None selects all three.
 
     Examples:
-        >>> config = EncoderDecoderConfig("small_cnn", "unet", in_channels=4, input_size=32)
-        >>> module = RegressionModule(config, variables=["height"])
+        >>> import geosave as gs
+        >>> model = gs.create_torch_model("regression", in_channels=4, input_size=32, out_channels=1)
+        >>> module = RegressionModule(model, variables=["height"])
         >>> trainer.fit(module, datamodule=data)
     """
 
     def __init__(
         self,
-        model: EncoderDecoderConfig | ModelChain,
+        model: Model,
         variables: list[str],
         *,
         criterion: Callable[..., nn.Module] = nn.MSELoss,
@@ -95,10 +54,9 @@ class RegressionModule(LightningModule):
         metrics: list[str] | None = None,
     ) -> None:
         super().__init__()
-        self.save_hyperparameters()
-
-        if isinstance(model, EncoderDecoderConfig):
-            model = model.build(variables)
+        self.save_hyperparameters(ignore="model")
+        if "_instantiator" in self.hparams:
+            self.save_hyperparameters("model")
 
         self.model = model
         self.variables = variables
@@ -118,7 +76,8 @@ class RegressionModule(LightningModule):
         if not isinstance(estimates, torch.Tensor) or not estimates.is_floating_point():
             raise TypeError("regression requires one floating tensor of estimates")
 
-        pixels = inputs[self.model.pixel_inputs[0]]
+        context = self.model.context
+        pixels = next(tensor for key, tensor in inputs.items() if key not in context)
         expected = (pixels.shape[0], len(self.variables), *pixels.shape[-2:])
         if estimates.shape != expected:
             raise ValueError(
@@ -127,7 +86,7 @@ class RegressionModule(LightningModule):
         return estimates
 
     def training_step(self, batch, batch_idx):
-        pixels, context, target, _ = batch
+        pixels, context, target = batch
 
         estimates = self(**pixels, **context)
         known = target.isfinite()
@@ -136,7 +95,14 @@ class RegressionModule(LightningModule):
         loss = self.criterion(paired_estimates, measurements)
 
         self.train_metrics.update(paired_estimates, measurements)
-        self.log("train_loss", loss, prog_bar=True)
+        self.log(
+            "train_loss",
+            loss,
+            on_step=True,
+            on_epoch=True,
+            prog_bar=True,
+            batch_size=target.size(0),
+        )
 
         return loss
 
@@ -151,12 +117,12 @@ class RegressionModule(LightningModule):
         self.val_metrics.reset()
         data = cast("RegressionDataModule", getattr(self.trainer, "datamodule"))
         self.val_dataset = data.val_dataset
-        self.val_merger = data.predictor.create_merger(
-            self.val_dataset.chipper, store=None
+        self.val_merger = RasterMerger(
+            self.val_dataset.chipper, window=data.merge_window, store=None
         )
 
     def validation_step(self, batch, batch_idx):
-        pixels, context, _, indices = batch
+        pixels, context, indices = batch
         batch_estimates = self(**pixels, **context).float().cpu().numpy()
 
         for index, chip_estimates in zip(
@@ -167,7 +133,7 @@ class RegressionModule(LightningModule):
                 continue
 
             source_estimates = torch.from_numpy(self.val_merger.merge(source_index))
-            target = self.val_dataset.read_target(source_index)
+            target = self.val_dataset.targets[source_index].gs.to_tensor()
             known = target.isfinite()
             if not known.any():
                 continue
@@ -196,12 +162,12 @@ class RegressionModule(LightningModule):
         self.test_metrics.reset()
         data = cast("RegressionDataModule", getattr(self.trainer, "datamodule"))
         self.test_dataset = data.test_dataset
-        self.test_merger = data.predictor.create_merger(
-            self.test_dataset.chipper, store=None
+        self.test_merger = RasterMerger(
+            self.test_dataset.chipper, window=data.merge_window, store=None
         )
 
     def test_step(self, batch, batch_idx):
-        pixels, context, _, indices = batch
+        pixels, context, indices = batch
         batch_estimates = self(**pixels, **context).float().cpu().numpy()
 
         for index, chip_estimates in zip(
@@ -212,7 +178,7 @@ class RegressionModule(LightningModule):
                 continue
 
             source_estimates = torch.from_numpy(self.test_merger.merge(source_index))
-            target = self.test_dataset.read_target(source_index)
+            target = self.test_dataset.targets[source_index].gs.to_tensor()
             known = target.isfinite()
             if not known.any():
                 continue

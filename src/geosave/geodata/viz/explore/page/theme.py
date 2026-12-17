@@ -28,68 +28,49 @@ EXPLORER_THEME = {
         "body2": {"fontSize": 12},
         "caption": {"fontSize": 11},
         "subtitle2": {"fontSize": 12, "fontWeight": 600},
-        "overline": {
-            "fontSize": 11,
-            "fontWeight": 600,
-            "letterSpacing": "0.06em",
-            "lineHeight": 2,
-        },
         "button": {"fontSize": 12, "fontWeight": 500, "textTransform": "none"},
     },
     "shape": {"borderRadius": 5},
     "components": {
+        "MuiTooltip": {"defaultProps": {"disableInteractive": True}},
         "MuiToolbar": {
             "styleOverrides": {
                 "root": {"minHeight": 44, "@media (min-width:600px)": {"minHeight": 44}}
             }
         },
+        "MuiAccordionSummary": {"styleOverrides": {"root": {"minHeight": 36}}},
+        "MuiAccordionDetails": {"styleOverrides": {"root": {"paddingTop": 0}}},
         "MuiTab": {
             "styleOverrides": {
-                "root": {"minHeight": 34, "minWidth": 0, "padding": "6px 14px"}
+                "root": {"minHeight": 34, "minWidth": 0, "padding": "3px 10px"}
             }
         },
         "MuiTabs": {"styleOverrides": {"root": {"minHeight": 34}}},
-        "MuiSlider": {
-            "styleOverrides": {
-                "root": {"padding": "10px 0"},
-                "thumb": {"width": 12, "height": 12},
-            }
-        },
-        "MuiCardHeader": {"styleOverrides": {"root": {"padding": "8px 12px"}}},
-        "MuiCardContent": {
-            "styleOverrides": {
-                "root": {"padding": 12, "&:last-child": {"paddingBottom": 12}}
-            }
-        },
     },
 }
 
 
-# Keep the native header colors so its controls retain their contrast.
 PAGE_STYLE = {
     ".main-content": {"padding": 0},
+    # Keep the right drawer below its own header toggle in inline notebooks.
+    ".MuiDrawer-docked": {"zIndex": "drawer"},
+    ".header": {"container": "map-header / inline-size"},
     ".header .title": {
         "fontSize": 16,
         "fontWeight": 650,
+        "@container map-header (max-width: 760px)": {"display": "none"},
     },
-    ".sidebar": {"backgroundColor": "background.paper"},
-}
-
-
-# Two-line names, small secondary text and compact rows in the layer list.
-MENU_STYLE = {
-    ".MuiListItemText-primary": {
-        "overflow": "hidden",
-        "textOverflow": "ellipsis",
-        "display": "-webkit-box",
-        "WebkitLineClamp": 2,
-        "WebkitBoxOrient": "vertical",
-        "typography": "body2",
-        "fontWeight": 600,
+    # Page fixes the right toggle to a contents icon. Match its two states
+    # to the built-in left toggle, retaining the original buttons and labels.
+    '.header button[aria-label$="contextbar"]': {
+        "& svg": {"display": "none"},
+        "&::before": {
+            "content": '"menu"',
+            "fontFamily": "Material Icons",
+            "fontSize": "1.5rem",
+            "lineHeight": 1,
+            "transform": "scaleX(-1)",
+        },
+        '&[aria-label="Close contextbar"]::before': {"content": '"menu_open"'},
     },
-    ".MuiListItemText-secondary": {"typography": "caption"},
-    ".MuiListItemIcon-root": {"minWidth": 26},
-    ".MuiListItemButton-root": {"padding": "4px 8px"},
-    ".MuiIconButton-root": {"color": "text.secondary", "padding": "4px"},
-    ".material-icons": {"fontSize": 18},
 }
