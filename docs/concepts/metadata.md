@@ -110,6 +110,14 @@ the packing from `attrs` to `encoding`, so unchanged measurements are saved as
 they were stored. `.gs.nodata` reads the code in the current values. Decoded
 values use NaN and have none.
 
+`scene["red"].gs.mask_and_scale()` decodes one band. Decode before stacking,
+because `scene.to_dataarray("band")` drops each band's packing. Decoding applies
+only what `attrs` declare. A band without nodata, scale or offset stays unchanged.
+
+Python scale factors decode to `float64`, as CF advises. For reflectance,
+`scene.gs.mask_and_scale(dtype="float32")` halves the memory and still saves the
+stored integers. Keep `float64` when the offset is very large compared with the scale.
+
 ```python
 assert scene.red.gs.nodata == 0
 assert measurements.red.gs.nodata is None

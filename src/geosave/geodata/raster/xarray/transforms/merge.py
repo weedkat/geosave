@@ -9,8 +9,9 @@ from typing import TYPE_CHECKING
 import dask.array as da
 import numpy as np
 
+from geosave.geodata.conventions import BAND_DIMENSION
 from geosave.geodata.io import storage
-from geosave.geodata.raster.xarray.dataarray import wrap_raster
+from geosave.geodata.raster.xarray.wrap import wrap_raster
 from geosave.typing import MergeWindow
 
 if TYPE_CHECKING:
@@ -120,15 +121,22 @@ class RasterMerger:
             values: Predictions shaped `(batch, band, y, x)`.
 
         Returns:
-            Each completed DataArray on its source grid. Batches from
+            Each completed DataArray on its source grid, with the source's
+            names for the spatial dimensions. Batches from
             `chipper.iter_loaded()` complete in source order.
         """
         completed: list[xr.DataArray] = []
         for index, chip_values in zip(indices, values, strict=True):
             source_index = self.add(index, chip_values)
             if source_index is not None:
-                grid = self._locations[index].source.geobox
-                completed.append(wrap_raster(self.merge(source_index), grid))
+                source = self._locations[index].source
+                merged = wrap_raster(
+                    self.merge(source_index),
+                    source.geobox,
+                    dims=(BAND_DIMENSION, *source.dims),
+                    axis=1,
+                )
+                completed.append(merged)
         return completed
 
     def check_complete(self) -> None:

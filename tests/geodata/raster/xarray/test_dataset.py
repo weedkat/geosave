@@ -29,32 +29,61 @@ def test_spatial_vars_follow_the_dataset_axes_and_variable_order(y, x):
 
 
 def test_decoding_moves_the_packing_to_the_encoding():
-    stored = build_raster(packed=True)
+    stored = build_raster(packed=True).chunk()
     # ODC names the fill code `nodata`.
     stored.nir.attrs["nodata"] = stored.nir.attrs.pop("_FillValue")
 
-    decoded = stored.gs.mask_and_scale()
+    with Callback(pretask=lambda *_: pytest.fail("decoding read pixels")):
+        scene = stored.gs.mask_and_scale()
+        bands = {name: stored[name].gs.mask_and_scale() for name in ("red", "nir")}
 
-    for name in ("red", "nir"):
-        band = decoded[name]
-        assert band.dtype == np.float32
+    for name, band in bands.items():
         np.testing.assert_allclose(band, [[0.1, 0.2], [0.3, np.nan]], rtol=1e-6)
         assert band.gs.nodata is None
         assert "scale_factor" not in band.attrs
         assert band.encoding["_FillValue"] == 0
-        assert band.encoding["scale_factor"] == np.float32(1e-4)
         assert band.encoding["dtype"] == np.uint16
         assert stored[name].gs.nodata == 0
+        xr.testing.assert_identical(band, scene[name])
 
 
-def test_decoding_reads_unsigned_and_missing_values_as_xarray_does():
-    scene = build_raster().astype("int16")
-    for band in scene.data_vars.values():
-        band.attrs.update(missing_value=0, _Unsigned="true")
+def test_decoding_to_float32_keeps_the_packing_and_integer_classes(tmp_path):
+    stored = build_raster(packed=True).chunk()
+    for name in ("red", "nir"):
+        stored[name].attrs["scale_factor"] = 1e-4
+    stored["scl"] = stored.red.astype("uint8").drop_attrs()
 
-    xr.testing.assert_identical(
-        scene.gs.mask_and_scale(), xr.decode_cf(scene, decode_times=False)
+    with Callback(pretask=lambda *_: pytest.fail("decoding read pixels")):
+        exact = stored.gs.mask_and_scale()
+        scene = stored.gs.mask_and_scale(dtype="float32")
+        red = stored.red.gs.mask_and_scale(dtype="float32")
+
+    assert exact.red.dtype == np.float64
+    assert scene.red.dtype == red.dtype == np.float32
+    assert scene.scl.dtype == np.uint8
+    assert scene.red.encoding == red.encoding == exact.red.encoding
+    np.testing.assert_allclose(scene.red, exact.red, rtol=1e-6)
+
+    scene[["red"]].to_netcdf(tmp_path / "red.nc")
+    with xr.open_dataset(tmp_path / "red.nc", mask_and_scale=False) as saved:
+        np.testing.assert_array_equal(saved.red, stored.red)
+        assert saved.red.attrs["scale_factor"] == 1e-4
+
+
+def test_decoding_changes_only_packed_values():
+    stored = build_raster(packed=True)
+    stored.red.attrs.update(coordinates="burned", cell_methods="time: median")
+    stored["burned"] = stored.nir.drop_attrs().assign_attrs(
+        units="days since 2025-01-01"
     )
+    stored["code"] = (("y", "letter"), np.array([[b"a", b"b"], [b"c", b"d"]], "S1"))
+
+    decoded = stored.gs.mask_and_scale()
+
+    assert set(decoded.coords) == set(stored.coords)
+    assert decoded.red.attrs["cell_methods"] == "time: median"
+    xr.testing.assert_identical(decoded.burned, stored.burned)
+    xr.testing.assert_identical(decoded.code, stored.code)
 
 
 def build_bands(*common_names: str | None) -> xr.Dataset:

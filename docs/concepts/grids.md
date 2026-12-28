@@ -21,8 +21,10 @@ True
 ## Spatial dimensions
 
 Use `image.gs.spatial_dims` to read the vertical and horizontal dimension
-names without loading raster values. A geographic raster can arrive with
-`("latitude", "longitude")`, `("lat", "lon")` or `("y", "x")`.
+names without loading raster values. GeoSave names them as ODC does:
+`("latitude", "longitude")` for a geographic CRS such as EPSG:4326, and
+`("y", "x")` for a projected CRS or none. A raster opened with another library
+can also arrive with `("lat", "lon")`, or with `("y", "x")` in degrees.
 Read `image.gs.crs` to identify the CRS.
 
 ## Keep pixel centers on the grid

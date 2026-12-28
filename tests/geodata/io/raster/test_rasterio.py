@@ -8,11 +8,14 @@ import numpy as np
 import pytest
 import rasterio
 import xarray as xr
+from affine import Affine
 from dask.delayed import Delayed, delayed
+from odc.geo.geobox import GeoBox
 from rasterio.enums import ColorInterp
 from rasterio.transform import from_origin
 from upath import UPath
 
+import geosave as gs
 from geosave.errors import UnreadMaskWarning
 from geosave.geodata.io.openers import open_raster
 from geosave.geodata.io.raster.rasterio import (
@@ -394,3 +397,13 @@ def test_lazy_chunks_follow_the_files_own_tiles(tmp_path) -> None:
 
     with open_raster(path, chunks={}) as raster:
         assert raster.band_1.data.chunksize == (256, 256)
+
+
+def test_a_geographic_geotiff_opens_with_the_names_of_its_grid(tmp_path):
+    grid = GeoBox((4, 6), Affine(1, 0, 10, 0, -1, 48), "EPSG:4326")
+    red = gs.wrap_raster(np.ones((4, 6), "float32"), grid, name="red")
+    path = write_geotiff(red.to_dataset(), tmp_path / "red.tif")
+
+    with open_raster(path, chunks={"y": 2, "x": 3}) as opened:
+        assert opened.gs.geobox == grid
+        xr.testing.assert_equal(opened.red, red)

@@ -114,6 +114,28 @@ type Resampling = Literal[
 ]
 """GDAL resampling methods accepted when reprojecting."""
 
+
+class WarpOptions(TypedDict, total=False):
+    """Extra keyword arguments for `gs.reproject`, passed on to GDAL's warp.
+
+    These are the useful ones. GDAL's documentation of `GDALWarpOptions` lists more.
+
+    Attributes:
+        src_nodata: Stored value to treat as missing when the band declares none.
+            Without it, bilinear blends an undeclared 0 into its neighbours.
+        tolerance: Largest error in source pixels when GDAL approximates where a
+            pixel lands. The default is 0.125. Use 0 for exact positions, which
+            also makes lazy and in-memory results agree.
+        num_threads: Threads per warp. Dask already warps chunks in parallel.
+        warp_mem_limit: Memory for one warp in megabytes.
+    """
+
+    src_nodata: float
+    tolerance: float
+    num_threads: int
+    warp_mem_limit: int
+
+
 type Padding = Literal["constant", "edge", "reflect", "wrap"]
 
 type MergeWindow = Literal[

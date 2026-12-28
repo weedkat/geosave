@@ -28,7 +28,7 @@ from geosave.geodata.raster.xarray.transforms.temporal_windows import (
     concat_temporal_windows,
     iter_temporal_windows,
 )
-from geosave.geodata.raster.xarray.dataarray import wrap_raster
+from geosave.geodata.raster.xarray.wrap import wrap_raster
 from geosave.geodata.region.geocode import search_places
 from geosave.geodata.region.region import GeoRegion
 from geosave.typing import typed

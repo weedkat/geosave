@@ -494,6 +494,7 @@ def _restore_grid(raster: xr.Dataset, grid: GeoBox) -> xr.Dataset:
 
     For a rotated grid ODC supplies 1-D pixel positions. They track the
     selected rows and columns even when GDAL's world coordinates are 2-D.
+    rioxarray calls every axis `y` or `x`. ODC names them after the CRS.
     """
     if grid.crs is None:
         return raster
@@ -502,7 +503,8 @@ def _restore_grid(raster: xr.Dataset, grid: GeoBox) -> xr.Dataset:
     if grid.crs.epsg is not None:
         grid = GeoBox(grid.shape, grid.affine, f"EPSG:{grid.crs.epsg}")
 
-    return raster.assign_coords(xr_coords(grid, always_yx=True))
+    raster = raster.rename(dict(zip(("y", "x"), grid.dimensions, strict=True)))
+    return raster.assign_coords(xr_coords(grid))
 
 
 def _warn_unread_masks(src: DatasetReader) -> None:

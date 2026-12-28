@@ -6,6 +6,8 @@ import dask.array as da
 import dask.config
 import numpy as np
 import pytest
+import xarray as xr
+from odc.geo.geobox import GeoBox
 
 import geosave as gs
 from tests.geodata.conftest import _refuse
@@ -72,3 +74,18 @@ def test_overlapping_predictions_blend_in_any_order(tmp_path, staged):
     left, right = np.asarray(estimates)[0, 1, 2:4]
     assert 2 <= left < 3 < right <= 4
     assert left + right == pytest.approx(6)
+
+
+def test_merged_predictions_keep_the_dimension_names_of_their_source():
+    # ODC would name a geographic grid `latitude`, `longitude`.
+    grid = GeoBox.from_bbox((10, 40, 18, 48), "EPSG:4326", shape=(8, 8))
+    values = np.arange(64, dtype="float32").reshape(1, 8, 8)
+    image = gs.wrap_raster(values, grid, always_yx=True)
+    chipper = gs.RasterChipper({"image": image}, size=4)
+    merger = gs.RasterMerger(chipper)
+
+    merged = []
+    for index in range(len(chipper)):
+        merged.extend(merger.merge_batch([index], chipper[index]["image"].values[None]))
+
+    xr.testing.assert_equal(merged[0], image)

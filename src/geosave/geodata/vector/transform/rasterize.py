@@ -11,7 +11,7 @@ import xarray as xr
 from odc.geo.geobox import GeoBox
 from rasterio import features
 
-from geosave.geodata.raster.xarray.dataarray import wrap_raster
+from geosave.geodata.raster.xarray.wrap import wrap_raster
 
 if TYPE_CHECKING:
     from geosave.typing import Dataset

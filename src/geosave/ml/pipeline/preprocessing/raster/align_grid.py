@@ -30,10 +30,8 @@ class AlignGrid(RasterStep):
     different resolutions. The step skips reprojection for matching grids
     and renames spatial dimensions to match the reference where needed.
 
-    A Dataset keeps separate variable dtypes. One resampling method applies
-    to all its variables. To interpolate imagery alongside a classification,
-    separate the class band first or derive a boolean mask and select only
-    the measurements. A boolean DataArray always uses nearest neighbors.
+    A Dataset keeps separate variable dtypes. The resampling method applies to
+    its measurements, and its class bands use nearest unless it is mode. A boolean DataArray always uses nearest neighbors.
     Its pixels outside the original footprint are False. Apply `MaskAndScale`
     to packed measurements before interpolation or aggregation.
 
@@ -43,7 +41,7 @@ class AlignGrid(RasterStep):
         targets: Existing raster keys to update, including any masks that
             need to follow the measurements onto the new grid.
         resampling: Spatial resampling method. Defaults to nearest.
-            Declared class IDs permit nearest or mode.
+            A DataArray of class IDs permits nearest or mode.
 
     Examples:
         Resample continuous radar values onto the optical grid.

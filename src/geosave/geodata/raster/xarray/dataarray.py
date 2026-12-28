@@ -1,13 +1,12 @@
-"""The `gs` xarray DataArray accessor, and `wrap_raster` to create a raster."""
+"""The `gs` xarray DataArray accessor."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, Literal, Unpack, cast, overload
 
 import cf_xarray  # noqa: F401  — registers the .cf accessor
-import dask.array as da
 import numpy as np
 import odc.geo.xr  # noqa: F401  — registers the .odc accessor
 import orjson
@@ -29,15 +28,13 @@ from geosave.geodata.region.region import GeoRegion
 from geosave.utils.timespan import Timespan
 
 if TYPE_CHECKING:
-    from odc.geo import CRS, SomeCRS, SomeResolution
-    from odc.geo.gcp import GCPGeoBox
-    from odc.geo.geobox import GeoBox
+    from odc.geo import CRS, SomeCRS, SomeResolution, SomeShape
+    from odc.geo.geobox import GeoBox, GeoboxAnchor
     from odc.geo.geom import Geometry
-    from geosave.typing import Resampling
+    from geosave.typing import Resampling, WarpOptions
     from datetime import timedelta
 
     import holoviews as hv
-    import torch
     from dask.delayed import Delayed
     from upath import UPath
 
@@ -52,6 +49,7 @@ if TYPE_CHECKING:
     from geosave.typing import (
         ColorMap,
         DataArray,
+        Dataset,
         Freq,
         GeoDataFrame,
         Interpolation,
@@ -59,8 +57,6 @@ if TYPE_CHECKING:
         StorageOptions,
         URLPath,
     )
-
-type TimeLabel = str | datetime | np.datetime64
 
 # CF's name for each reduction, written to `cell_methods`.
 _CELL_METHODS = {
@@ -74,74 +70,6 @@ _CELL_METHODS = {
     "std": "standard_deviation",
     "var": "variance",
 }
-
-
-def wrap_raster(
-    values: np.ndarray | da.Array | torch.Tensor,
-    grid: GeoBox | GCPGeoBox,
-    *,
-    name: str | None = None,
-    time: TimeLabel
-    | Sequence[TimeLabel]
-    | pd.DatetimeIndex
-    | xr.DataArray
-    | None = None,
-    crs_coord_name: str | None = "spatial_ref",
-    always_yx: bool = False,
-    dims: tuple[str, ...] | None = None,
-    axis: int | None = None,
-) -> DataArray:
-    """Wrap values whose last two axes are a grid as a georeferenced DataArray.
-
-    Wrap model output in the same `(y, x)` order as its grid, as
-    `odc.geo.xr.wrap_xr` does. Without `time`, `dims` or `axis`, a
-    `(band, y, x)` array stacks its bands on `band`. Dask arrays stay lazy.
-
-    Args:
-        values: NumPy or Dask array, or a CPU tensor.
-        grid: Grid the spatial axes lie on, such as `raster.gs.geobox`.
-        name: Name of the DataArray.
-        time: One label, or one per leading axis position, of a `time`
-            dimension; a `(y, x)` array gains it with length one.
-        crs_coord_name: Name of the CRS coordinate, as for odc's `wrap_xr`.
-        always_yx: Name the spatial dimensions `y`, `x` whatever the CRS.
-        dims: Names of every dimension, as for odc's `wrap_xr`.
-        axis: Position of the y axis, as for odc's `wrap_xr`.
-
-    Returns:
-        DataArray on `grid`.
-
-    Examples:
-        >>> predicted = gs.wrap_raster(
-        ...     class_ids, image.gs.geobox, name="class_id"
-        ... ).gs.write_legend({0: "water", 1: "trees"})
-        >>> predicted.gs.nodata = 255
-        >>> predicted.dims
-        ('y', 'x')
-    """
-    if not isinstance(values, np.ndarray | da.Array):
-        values = np.asarray(values)
-
-    # odc reads a scalar time only as str or datetime; a 1-D index covers every label.
-    if time is not None:
-        time = pd.DatetimeIndex(np.atleast_1d(np.asarray(time)))
-
-    # odc reads a leading axis as time; GeoSave stacks bands there.
-    if values.ndim == 3 and time is None and dims is None and axis is None:
-        axis = 1
-        dims = (BAND_DIMENSION, *grid.dimensions)
-
-    raster = odc.geo.xr.wrap_xr(
-        values,
-        grid,
-        time=time,
-        nodata=None,
-        crs_coord_name=crs_coord_name,
-        always_yx=always_yx,
-        dims=dims,
-        axis=axis,
-    )
-    return cast("DataArray", raster.rename(name))
 
 
 @xr.register_dataarray_accessor("gs")
@@ -249,50 +177,162 @@ class GSDataArrayAccessor:
         last = cast("pd.Timestamp", pd.Index(ends).max())
         return Timespan(first.to_pydatetime(), last.to_pydatetime())
 
+    def mask_and_scale(self, *, dtype: DTypeLike | None = None) -> DataArray:
+        """Decode this band with `xr.decode_cf`, as the Dataset method does for a scene.
+
+        Missing pixels become NaN, then the scale and offset apply. The packing
+        moves from `attrs` to `encoding`. Decode before stacking:
+        `scene.to_dataarray("band")` drops each band's packing.
+
+        Args:
+            dtype: Type of the decoded values, such as "float32" to halve the
+                memory. None follows CF: the type of the scale and offset, which
+                is float64 for Python numbers. Integers without a nodata code,
+                scale or offset keep their type.
+
+        Returns:
+            DataArray of decoded values. Dask values stay lazy. A band that
+            declares no nodata, scale or offset is returned unchanged.
+
+        Examples:
+            >>> red = scene["red"].gs.mask_and_scale()
+        """
+        # xr.decode_cf only takes a Dataset.
+        dataset = cast("Dataset", self._data.to_dataset(name="_band"))
+        decoded = dataset.gs.mask_and_scale(dtype=dtype)["_band"]
+        return cast("DataArray", decoded.rename(self._data.name))
+
     def reproject(
         self,
         how: GeoBox | SomeCRS,
         *,
         resampling: Resampling = "nearest",
-        resolution: SomeResolution | Literal["auto", "fit", "same"] = "auto",
         dst_nodata: float | Literal["auto"] | None = "auto",
         dtype: DTypeLike | None = None,
+        resolution: SomeResolution | Literal["auto", "fit", "same"] = "auto",
+        shape: SomeShape | int | None = None,
+        tight: bool = False,
+        anchor: GeoboxAnchor = "default",
+        tol: float = 0.01,
+        round_resolution: bool | Callable[[float, str], float] | None = None,
+        always_yx: bool = False,
+        **options: Unpack[WarpOptions],
     ) -> DataArray:
-        """Reproject onto another grid with `.odc.reproject`.
+        """Put the raster on another grid with `.odc.reproject`.
+
+        Pass a GeoBox to match another raster exactly. Pass a CRS to let ODC lay a
+        new grid over the raster. A 64 x 64 raster of 10 m pixels sent to
+        `"EPSG:3857"` becomes:
+
+            default              97 x 97 px   10 m    edges on multiples of 10 m
+            resolution=20        49 x 49 px   20 m
+            resolution="fit"     69 x 68 px   14.2 m  same ground size as the source
+            shape=(50, 80)       50 x 80 px           stretched to that shape
+            tight=True           97 x 96 px   10 m    starts at the raster's own edge
+            anchor="center"      98 x 97 px   10 m    centres on multiples of 10 m
+
+        `resampling` chooses the value of each new pixel. Here 4 is vegetation and 6
+        is water, and four 10 m pixels become one 20 m pixel:
+
+            source, 10 m       "average"          "mode"             "nearest"
+            ┌───┬───┬───┬───┐  ┌───────┬───────┐  ┌───────┬───────┐  ┌───────┬───────┐
+            │ 4 │ 4 │ 6 │ 6 │  │       │       │  │       │       │  │       │       │
+            ├───┼───┼───┼───┤  │   4   │   6   │  │   4   │   6   │  │   4   │   6   │
+            │ 4 │ 4 │ 6 │ 6 │  │       │       │  │       │       │  │       │       │
+            ├───┼───┼───┼───┤  ├───────┼───────┤  ├───────┼───────┤  ├───────┼───────┤
+            │ 4 │ 4 │ 6 │ 6 │  │       │       │  │       │       │  │       │       │
+            ├───┼───┼───┼───┤  │  4.5  │   6   │  │   4   │   6   │  │   6   │   6   │
+            │ 4 │ 6 │ 6 │ 6 │  │       │       │  │       │       │  │       │       │
+            └───┴───┴───┴───┘  └───────┴───────┘  └───────┴───────┘  └───────┴───────┘
+                               measurements       classes            copies one pixel
+
+        "bilinear" and "cubic" blend neighbours when the pixels keep about their size.
+        For much larger pixels, such as 10 m to 60 m, use "average" or "mode". The
+        other methods read only a few source pixels.
 
         Args:
             how: Exact destination GeoBox, or a CRS from which ODC derives a grid.
-            resampling: How to sample pixels. Keep class IDs intact with
-                "nearest" or "mode".
-            resolution: Pixel size for a CRS destination.
+            resampling: How to sample pixels. Class IDs only take "nearest" or
+                "mode".
             dst_nodata: Value for pixels outside the source. By default the
                 nodata code, NaN for floats, or 0 for integers without a code.
             dtype: Output dtype. None keeps the current one.
+            resolution: Pixel size in units of the new CRS. "same" keeps the number,
+                "fit" keeps the size on the ground, and "auto" picks "same" when
+                both CRSs use the same unit and "fit" otherwise.
+            shape: `(height, width)` in pixels, or about how many pixels the longer
+                side gets. Replaces `resolution`.
+            tight: Start at the raster's own edge instead of aligning the pixels.
+            anchor: Align pixel "edge" (the default) or "center" with the CRS
+                origin, or "floating" for no alignment.
+            tol: Fraction of a pixel that may be left out at the edges.
+            round_resolution: True rounds a pixel size computed by "fit" to whole
+                units. A function `(resolution, units) -> resolution` rounds it
+                your way.
+            always_yx: Name the spatial dimensions `y`, `x` whatever the CRS.
+            **options: `WarpOptions` for GDAL, such as `src_nodata=0`. A misspelled
+                name is ignored without an error.
+
+        `resolution`, `shape`, `tight`, `anchor`, `tol` and `round_resolution` only
+        apply when `how` is a CRS.
 
         Returns:
             DataArray on the new grid. Dask values stay lazy.
 
+        Raises:
+            RasterValidationError: Class IDs would be averaged.
+
         Examples:
             >>> aligned = scene.red.gs.reproject(reference.gs.geobox, resampling="bilinear")
         """
+        # Averaging IDs 4 and 6 would invent class 5. A mask keeps its labels' attrs.
+        is_classes = self._data.cf.is_flag_variable and self._data.dtype != bool
+        if is_classes and resampling not in ("nearest", "mode"):
+            raise RasterValidationError(
+                "To preserve class IDs, resample with 'nearest' or 'mode'.",
+                variable=self._data.name,
+            )
+
         # ODC would take the fill code for saving as the code of the current pixels.
         projected = self._data.drop_encoding().odc.reproject(
             how,
             resampling=resampling,
-            resolution=resolution,
             dst_nodata=dst_nodata,
             dtype=dtype,
+            resolution=resolution,
+            shape=shape,
+            tight=tight,
+            anchor=anchor,
+            tol=tol,
+            round_resolution=round_resolution,
+            always_yx=always_yx,
+            **options,
         )
         # ODC names a lazy result after its Dask task.
         return cast("DataArray", projected.rename(self._data.name))
 
-    def crop(self, geometry: Geometry, *, apply_mask: bool = True) -> DataArray:
+    def crop(
+        self, geometry: Geometry, *, apply_mask: bool = True, all_touched: bool = True
+    ) -> DataArray:
         """Cut out the window around a geometry with `.odc.crop`.
+
+        `all_touched` decides about pixels on the outline. A triangle keeps:
+
+            all_touched=True    all_touched=False
+            ■ · · · · ·         · · · · · ·
+            ■ ■ · · · ·         ■ · · · · ·
+            ■ ■ ■ · · ·         ■ ■ · · · ·
+            ■ ■ ■ ■ · ·         ■ ■ ■ · · ·
+            ■ ■ ■ ■ ■ ·         ■ ■ ■ ■ · ·
+            ■ ■ ■ ■ ■ ■         ■ ■ ■ ■ ■ ·
 
         Args:
             geometry: Area to keep, in any CRS, such as `region.extent`.
             apply_mask: Set pixels outside the geometry to NaN, which turns
                 integers into floats. False keeps the whole window unchanged.
+            all_touched: Keep every pixel the outline touches. False keeps the
+                pixels whose centre is inside, and may keep none of a very small
+                shape.
 
         Returns:
             DataArray on the part of the grid the geometry covers.
@@ -300,7 +340,10 @@ class GSDataArrayAccessor:
         Examples:
             >>> field = ndvi.gs.crop(region.extent)
         """
-        return cast("DataArray", self._data.odc.crop(geometry, apply_mask=apply_mask))
+        window = self._data.odc.crop(
+            geometry, apply_mask=apply_mask, all_touched=all_touched
+        )
+        return cast("DataArray", window)
 
     def composite(
         self,
@@ -346,9 +389,9 @@ class GSDataArrayAccessor:
                 variable=array.name,
             )
 
-        has_classes = "flag_meanings" in array.attrs
+        is_classes = array.cf.is_flag_variable and array.dtype != bool
         selects = method in ("first", "last")
-        if has_classes and (not selects or interpolation == "linear"):
+        if is_classes and (not selects or interpolation == "linear"):
             raise RasterValidationError(
                 "To preserve class IDs, select 'first' or 'last' and use only "
                 "'nearest' for interpolation.",
@@ -436,32 +479,20 @@ class GSDataArrayAccessor:
 
     @property
     def center_wavelength(self) -> float | None:
-        """Centre wavelength in micrometres.
-
-        Raises:
-            ValueError: The assigned value is not positive.
-        """
+        """Centre wavelength in micrometres."""
         return self._data.attrs.get("center_wavelength")
 
     @center_wavelength.setter
     def center_wavelength(self, value: float | None) -> None:
-        if value is not None and not value > 0:
-            raise ValueError(f"center_wavelength must be positive, got {value!r}")
         self._set_attr("center_wavelength", value)
 
     @property
     def full_width_half_max(self) -> float | None:
-        """Width at half the peak spectral response in micrometres.
-
-        Raises:
-            ValueError: The assigned value is not positive.
-        """
+        """Width at half the peak spectral response in micrometres."""
         return self._data.attrs.get("full_width_half_max")
 
     @full_width_half_max.setter
     def full_width_half_max(self, value: float | None) -> None:
-        if value is not None and not value > 0:
-            raise ValueError(f"full_width_half_max must be positive, got {value!r}")
         self._set_attr("full_width_half_max", value)
 
     @property
@@ -481,7 +512,8 @@ class GSDataArrayAccessor:
         """Code that marks missing pixels in the current values.
 
         Decoded values mark them with NaN and have no code. To choose the code
-        for saving them, set `band.encoding["_FillValue"]`.
+        for saving them, set `band.encoding["_FillValue"]`. A boolean mask has
+        no value to spare for a code.
 
         Raises:
             OverflowError: The assigned code is outside the range of the pixel dtype.
@@ -490,6 +522,10 @@ class GSDataArrayAccessor:
         Examples:
             >>> scene.red.gs.nodata = 0
         """
+        # xarray keeps the attrs of `labels` on the mask `labels == 1`.
+        if self._data.dtype == bool:
+            return None
+
         code = self._data.attrs.get("_FillValue")
         return self._data.attrs.get("nodata") if code is None else code
 
@@ -498,9 +534,10 @@ class GSDataArrayAccessor:
         # xarray, ODC and rioxarray all read CF's `_FillValue`. ODC's `nodata` would
         # stay behind after decoding.
         self._data.attrs.pop("nodata", None)
-        self._set_attr(
-            "_FillValue", None if value is None else self._data.dtype.type(value)
-        )
+        if value is not None:
+            # NumPy wraps its own integers silently, so np.int64(300) would become 44.
+            value = self._data.dtype.type(np.asarray(value).item())
+        self._set_attr("_FillValue", value)
 
     @property
     def class_map(self) -> dict[int, str] | None:
@@ -519,6 +556,11 @@ class GSDataArrayAccessor:
         """
         attrs = self._data.attrs
         if "flag_values" not in attrs or "flag_masks" in attrs:
+            return None
+
+        # xarray keeps the legend of `labels` on the mask `labels == 2`, where True
+        # would read as class 1.
+        if self._data.dtype == bool and np.asarray(attrs["flag_values"]).dtype != bool:
             return None
 
         # NetCDF returns the ID of a single class as a scalar.

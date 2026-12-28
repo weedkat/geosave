@@ -38,6 +38,7 @@ Examples:
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Literal, Unpack, cast, overload
 
 import cf_xarray  # noqa: F401  — registers the .cf accessor
@@ -53,12 +54,12 @@ from geosave.utils.timespan import Timespan
 
 
 if TYPE_CHECKING:
-    from odc.geo import CRS, SomeCRS, SomeResolution
-    from odc.geo.geobox import GeoBox
+    from odc.geo import CRS, SomeCRS, SomeResolution, SomeShape
+    from odc.geo.geobox import GeoBox, GeoboxAnchor
     from odc.geo.geom import Geometry
     from numpy.typing import DTypeLike
-    from geosave.typing import Resampling
-    from collections.abc import Hashable, Sequence
+    from geosave.typing import Resampling, WarpOptions
+    from collections.abc import Callable, Hashable, Sequence
     from datetime import datetime, timedelta
 
     import holoviews as hv
@@ -201,47 +202,172 @@ class GSDatasetAccessor:
         self,
         how: GeoBox | SomeCRS,
         *,
-        resampling: Resampling = "nearest",
-        resolution: SomeResolution | Literal["auto", "fit", "same"] = "auto",
+        resampling: Resampling | Mapping[str, Resampling] = "nearest",
         dst_nodata: float | Literal["auto"] | None = "auto",
         dtype: DTypeLike | None = None,
+        resolution: SomeResolution | Literal["auto", "fit", "same"] = "auto",
+        shape: SomeShape | int | None = None,
+        tight: bool = False,
+        anchor: GeoboxAnchor = "default",
+        tol: float = 0.01,
+        round_resolution: bool | Callable[[float, str], float] | None = None,
+        always_yx: bool = False,
+        **options: Unpack[WarpOptions],
     ) -> Dataset:
-        """Reproject onto another grid with `.odc.reproject`.
+        """Put the raster on another grid with `.odc.reproject`.
+
+        Pass a GeoBox to match another raster exactly. Pass a CRS to let ODC lay a
+        new grid over the raster. A 64 x 64 raster of 10 m pixels sent to
+        `"EPSG:3857"` becomes:
+
+            default              97 x 97 px   10 m    edges on multiples of 10 m
+            resolution=20        49 x 49 px   20 m
+            resolution="fit"     69 x 68 px   14.2 m  same ground size as the source
+            shape=(50, 80)       50 x 80 px           stretched to that shape
+            tight=True           97 x 96 px   10 m    starts at the raster's own edge
+            anchor="center"      98 x 97 px   10 m    centres on multiples of 10 m
+
+        `resampling` chooses the value of each new pixel. Here 4 is vegetation and 6
+        is water, and four 10 m pixels become one 20 m pixel:
+
+            source, 10 m       "average"          "mode"             "nearest"
+            ┌───┬───┬───┬───┐  ┌───────┬───────┐  ┌───────┬───────┐  ┌───────┬───────┐
+            │ 4 │ 4 │ 6 │ 6 │  │       │       │  │       │       │  │       │       │
+            ├───┼───┼───┼───┤  │   4   │   6   │  │   4   │   6   │  │   4   │   6   │
+            │ 4 │ 4 │ 6 │ 6 │  │       │       │  │       │       │  │       │       │
+            ├───┼───┼───┼───┤  ├───────┼───────┤  ├───────┼───────┤  ├───────┼───────┤
+            │ 4 │ 4 │ 6 │ 6 │  │       │       │  │       │       │  │       │       │
+            ├───┼───┼───┼───┤  │  4.5  │   6   │  │   4   │   6   │  │   6   │   6   │
+            │ 4 │ 6 │ 6 │ 6 │  │       │       │  │       │       │  │       │       │
+            └───┴───┴───┴───┘  └───────┴───────┘  └───────┴───────┘  └───────┴───────┘
+                               measurements       classes            copies one pixel
+
+        "bilinear" and "cubic" blend neighbours when the pixels keep about their size.
+        For much larger pixels, such as 10 m to 60 m, use "average" or "mode". The
+        other methods read only a few source pixels.
+
+        A string applies to every measurement. Class bands follow it for "mode" and
+        otherwise stay on "nearest". A mapping names the method by band:
+
+            "bilinear"                          red, nir: bilinear   SCL: nearest
+            {"*": "bilinear", "SCL": "mode"}    red, nir: bilinear   SCL: mode
 
         Args:
             how: Exact destination GeoBox, or a CRS from which ODC derives a grid.
-            resampling: How to sample pixels. Keep class IDs intact with
-                "nearest" or "mode".
-            resolution: Pixel size for a CRS destination.
+            resampling: How to sample pixels, for every band or by band name,
+                with "*" for the others. Bands of class IDs only take "nearest"
+                or "mode".
             dst_nodata: Value for pixels outside the source. By default the
                 nodata code, NaN for floats, or 0 for integers without a code.
             dtype: Output dtype. None keeps the current one.
+            resolution: Pixel size in units of the new CRS. "same" keeps the number,
+                "fit" keeps the size on the ground, and "auto" picks "same" when
+                both CRSs use the same unit and "fit" otherwise.
+            shape: `(height, width)` in pixels, or about how many pixels the longer
+                side gets. Replaces `resolution`.
+            tight: Start at the raster's own edge instead of aligning the pixels.
+            anchor: Align pixel "edge" (the default) or "center" with the CRS
+                origin, or "floating" for no alignment.
+            tol: Fraction of a pixel that may be left out at the edges.
+            round_resolution: True rounds a pixel size computed by "fit" to whole
+                units. A function `(resolution, units) -> resolution` rounds it
+                your way.
+            always_yx: Name the spatial dimensions `y`, `x` whatever the CRS.
+            **options: `WarpOptions` for GDAL, such as `src_nodata=0`. A misspelled
+                name is ignored without an error.
+
+        `resolution`, `shape`, `tight`, `anchor`, `tol` and `round_resolution` only
+        apply when `how` is a CRS.
 
         Returns:
             Dataset on the new grid. Dask values stay lazy.
 
+        Raises:
+            KeyError: `resampling` names something that is not a band.
+            RasterValidationError: A method named for class IDs would average them.
+
         Examples:
             >>> aligned = scene.gs.reproject(reference.gs.geobox, resampling="bilinear")
+
+            >>> aligned = scene.gs.reproject(
+            ...     reference.gs.geobox, resampling={"*": "bilinear", "SCL": "mode"}
+            ... )
         """
+        named: dict[Hashable, Resampling] = (
+            {"*": resampling} if isinstance(resampling, str) else {**resampling}
+        )
+        default = named.pop("*", "nearest")
+        unknown = named.keys() - set(self.spatial_vars)
+        if unknown:
+            raise KeyError(f"Resampling for unknown bands: {sorted(map(str, unknown))}")
+
+        methods: dict[Hashable, Resampling] = {}
+        for name in self.spatial_vars:
+            method = named.get(name, default)
+            # Averaging IDs 4 and 6 would invent class 5. A mask keeps its labels' attrs.
+            band = self._data[name]
+            is_classes = band.cf.is_flag_variable and band.dtype != bool
+            if is_classes and method not in ("nearest", "mode"):
+                if name in named:
+                    raise RasterValidationError(
+                        "To preserve class IDs, resample with 'nearest' or 'mode'.",
+                        variable=name,
+                    )
+                method = "nearest"
+            methods[name] = method
+
         # ODC would take the fill code for saving as the code of the current pixels.
-        return cast(
-            "Dataset",
-            self._data.drop_encoding().odc.reproject(
+        source = self._data.drop_encoding()
+
+        # ODC takes one method per call.
+        parts = []
+        for method in dict.fromkeys(methods.values()) or [default]:
+            others = [name for name, used in methods.items() if used != method]
+            part = source.drop_vars(others).odc.reproject(
                 how,
-                resampling=resampling,
-                resolution=resolution,
+                resampling=method,
                 dst_nodata=dst_nodata,
                 dtype=dtype,
-            ),
-        )
+                resolution=resolution,
+                shape=shape,
+                tight=tight,
+                anchor=anchor,
+                tol=tol,
+                round_resolution=round_resolution,
+                always_yx=always_yx,
+                **options,
+            )
+            parts.append(part)
 
-    def crop(self, geometry: Geometry, *, apply_mask: bool = True) -> Dataset:
+        # The parts share their grid and the variables without pixels.
+        projected = cast(
+            "Dataset",
+            xr.merge(parts, compat="override", join="exact", combine_attrs="override"),
+        )
+        return projected[list(self._data.data_vars)]
+
+    def crop(
+        self, geometry: Geometry, *, apply_mask: bool = True, all_touched: bool = True
+    ) -> Dataset:
         """Cut out the window around a geometry with `.odc.crop`.
+
+        `all_touched` decides about pixels on the outline. A triangle keeps:
+
+            all_touched=True    all_touched=False
+            ■ · · · · ·         · · · · · ·
+            ■ ■ · · · ·         ■ · · · · ·
+            ■ ■ ■ · · ·         ■ ■ · · · ·
+            ■ ■ ■ ■ · ·         ■ ■ ■ · · ·
+            ■ ■ ■ ■ ■ ·         ■ ■ ■ ■ · ·
+            ■ ■ ■ ■ ■ ■         ■ ■ ■ ■ ■ ·
 
         Args:
             geometry: Area to keep, in any CRS, such as `region.extent`.
             apply_mask: Set pixels outside the geometry to NaN, which turns
                 integers into floats. False keeps the whole window unchanged.
+            all_touched: Keep every pixel the outline touches. False keeps the
+                pixels whose centre is inside, and may keep none of a very small
+                shape.
 
         Returns:
             Dataset on the part of the grid the geometry covers. Variables
@@ -254,7 +380,7 @@ class GSDatasetAccessor:
         if apply_mask:
             # ODC cannot mask a variable without both spatial dimensions.
             bands = window[list(self.spatial_vars)]
-            window = window.assign(bands.odc.mask(geometry))
+            window = window.assign(bands.odc.mask(geometry, all_touched=all_touched))
         return cast("Dataset", window)
 
     def composite(
@@ -507,12 +633,18 @@ class GSDatasetAccessor:
             show_location=show_location,
         )
 
-    def mask_and_scale(self) -> Dataset:
-        """Decode every variable with `xr.decode_cf`, as xarray does on opening a file.
+    def mask_and_scale(self, *, dtype: DTypeLike | None = None) -> Dataset:
+        """Decode the pixels of every variable with `xr.decode_cf`.
 
         Missing pixels become NaN, then the scale and offset apply. The packing
         moves from `attrs` to `encoding`, so unchanged values save as they were
         stored. Computing new values drops it.
+
+        Args:
+            dtype: Type of the decoded values, such as "float32" to halve the
+                memory. None follows CF: the type of the scale and offset, which
+                is float64 for Python numbers. Integers without a nodata code,
+                scale or offset keep their type.
 
         Returns:
             Dataset of decoded values. Dask values stay lazy.
@@ -527,8 +659,18 @@ class GSDatasetAccessor:
             if "nodata" in variable.attrs:
                 variable.attrs["_FillValue"] = variable.attrs.pop("nodata")
 
-        # Units such as "days" describe the pixels, not a duration.
-        return cast("Dataset", xr.decode_cf(dataset, decode_times=False))
+        # Dates, text and coordinates are decoded when a file is opened.
+        decoded = xr.decode_cf(
+            dataset, decode_times=False, decode_coords=False, concat_characters=False
+        )
+
+        if dtype is not None:
+            for name, variable in decoded.data_vars.items():
+                if variable.dtype.kind == "f":
+                    # A copy keeps the encoding, so the values still save packed.
+                    decoded[name] = variable.copy(data=variable.data.astype(dtype))
+
+        return cast("Dataset", decoded)
 
     @overload
     def to_cog(

@@ -4,8 +4,9 @@ Updated 2026-12-28 from the code. Delete this file when the cleanup is finished.
 
 **Goal:** a small, consistent library that is easy to maintain, built on a foundation that does not bend to its callers.
 
-**Now:** steps 1 and 2 of the [review order](#2-review-order) are done, and so is time in step 3. Next are the grid members
-of the raster accessors: `gs.geobox`, `gs.crs`, `gs.spatial_dims` and `gs.region`.
+**Now:** steps 1 and 2 of the [review order](#2-review-order) are done. In step 3, time, grid, metadata, `mask_and_scale`,
+`reproject` and `crop` are done. Next is `composite`: agree its [use cases](#next-the-composite-review) with the user before
+changing code.
 
 **What to trust:** the examples show the intended use. The code shows what happens today. Docs, `GLOSSARY.md`,
 `CLAUDE.md` and tests may describe the old design. `CLAUDE.md` says "start from a real caller". For core modules the user
@@ -21,10 +22,10 @@ meaning, and every layer passes it along unchanged.
 
 | Fact | Owner | State |
 | --- | --- | --- |
-| Where | ODC: `GeoBox` for a pixel grid, `Geometry` for a shape | raster members are next |
+| Where | ODC: `GeoBox` for a pixel grid, `Geometry` for a shape | done, except the Zarr writers in step 7 |
 | When | `Timespan` | done |
-| What: bands, units, classes | xarray names and `attrs` | settled, code to review in step 3 |
-| How stored: scale, nodata | CF packing in `attrs`, then `encoding` once decoded | settled, code to review in steps 3 and 7 |
+| What: bands, units, classes | xarray names and `attrs` | done |
+| How stored: scale, nodata | CF packing in `attrs`, then `encoding` once decoded | done on the accessors, `io/` in step 7 |
 
 `GeoRegion` is where plus when. A raster adds a pixel grid and values. A table row adds properties. A `GeoTensor` is a
 raster that PyTorch can batch.
@@ -57,16 +58,55 @@ first.
 
 Step 3 is too large for one review. Take the members of `dataarray.py` and `dataset.py` together, in these groups:
 
-1. **Time and grid.** `timespan` is done. Next: `geobox`, `crs`, `spatial_dims`, `region`, and `wrap_raster`, which puts
-   values on a grid.
-2. **Metadata.** `units`, `nodata`, `class_map`, `color_map`, `rgb` and the other properties.
-3. **Operations.** `mask_and_scale`, `reproject`, `crop`, `composite`, `remap`, `vectorize`, then
+1. **Time and grid.** Done: `timespan`, `geobox`, `crs`, `spatial_dims`, `spatial_vars`, `region` and `wrap_raster`.
+2. **Metadata.** Done: `units`, `nodata`, `class_map`, `color_map`, `rgb` and the other properties.
+3. **Operations.** Done: `mask_and_scale`, `reproject`, `crop`. Left: `composite`, `remap`, `vectorize`, then
    `transforms/temporal_windows.py`.
 4. **Output.** `to_tensor`, `to_cog`, `to_zarr`, `to_netcdf`, `plot`, `explore`. Only the methods. The writers are step 7.
 5. **`datatree.py`**, with the open questions in [section 6](#6-layout).
 
 A module is settled when its contract can be stated without naming a caller, a small synthetic script proves it, and it
 imports nothing from a later step, except lazy imports such as `gs.explore`. After that, only a failing case reopens it.
+
+### Next: the `composite` review
+
+`composite` turns many dates into one raster per period. The user asked to settle what it is for before changing it
+(2026-12-28). Start with the use cases, show caller code for each, and only then look at the code.
+
+**Uses found in the repository**
+
+| Use | Where | Call |
+| --- | --- | --- |
+| A clean monthly image from cloudy dates | `examples/02_sources.ipynb` | `reflectance.gs.composite("MS", "median")` |
+| Radar and optical on the same months, joined in one Dataset | the same notebook | two calls with the same period, then `assign` |
+| Model input from several sources, without clouds | `ml.Composite`, `docs/guides/preprocessing.md` | shared periods, masks to exclude, `first` |
+| A coarser time step in the Explorer | `viz/explore/layers/group.py` | `first` or `last`, `closed="left"` |
+| The greenest NDVI per month | docstring only | `ndvi.gs.composite("MS", "max")` |
+
+**Questions for the user**
+
+1. Which of these matter, and is one missing?
+2. What should happen to a class band such as `SCL` in the same scene? Today the call raises, so a scene has to be split
+   first. Options: raise, leave it out, or a method per band as in `reproject`. No method is a safe default: a median mixes
+   dates, so the class of one date does not describe it.
+3. Is a mask ever composited, for example to get the share of cloudy dates? If not, the mask problem below needs no feature.
+4. Should excluding clouds belong to `composite`, or stay `scene.where(clear)` before it? `ml.Composite` does it itself.
+5. Do `interpolation`, `min_count`, `closed`, `label`, `origin` and `offset` each serve a use? Which are needed on the
+   accessor, and which only in `ml.Composite`?
+
+**Facts measured on 2026-12-28**
+
+- The values equal plain xarray `resample` for `MS`, `ME`, `W`, `10D` and `QS` with mean, median, max, std and last. The build
+  and compute time is about the same.
+- `first` on a Dataset took 1.1 s against 0.4 s, because every band of a pixel comes from the same date.
+- What GeoSave adds to `resample`: that common date, `start_datetime` and `end_datetime`, `cell_methods`, the checks for packed
+  values and class IDs, and interpolation over all Dask chunks.
+- A month without data becomes NaN. Unsorted dates raise in xarray. `min_count` with anything but `sum` raises in NumPy.
+
+**Known defect, left for this review.** `scl == 6` is a mask of True and False, but xarray copies the legend and nodata code
+of `scl` onto it. Its monthly mean is a share such as 0.33, and that result still carries the class names of `scl`, so a plot
+would treat it as classes. Since the class check changed on 2026-12-28, this no longer raises. If the labels declare a nodata
+code, compositing the mask raises "The values are packed", which is misleading.
 
 ### Notes for later steps
 
@@ -80,7 +120,14 @@ imports nothing from a later step, except lazy imports such as `gs.explore`. Aft
   `_crop_to_grid`.
 - **6, vector.** `gs.validate(*rules)` and `vector/rules/` are a checking system that users can call. It needs its own
   discussion.
+- **7, dimension names.** `create_zarr` still forces `y, x` with `always_yx=True` and raises `KeyError` for a raster with
+  `latitude, longitude`. `write_zarr_region` indexes `y` and `x` too. Take the names from `gs.spatial_dims` in both, then
+  drop `always_yx` from the test helpers in `tests/geodata/conftest.py` and `tests/geodata/raster/scene.py`.
+- **7, decoding on open.** `open_raster(mask_and_scale=True)` lets xarray decode NetCDF and Zarr and calls `gs.mask_and_scale`
+  for GeoTIFF. Consider one path.
 - **8, `stac/`.** Move `DEFAULT_ITEM_ID_FORMAT` from `conventions.py` to `stac/item.py`.
+- **9, long S2 series.** Loading Planetary Computer scenes with baselines 03.00 and 05.10 together raises, because a band holds
+  one offset. The way around is to decode each period and join them on `time`. Decide whether the product should do that.
 - **10, features** (907 lines): check for a library before keeping ten indices.
 - **10, `class_percent`** equals `(100 * band.cf.flags.sum() / (band != nodata).sum()).to_pandas()`.
 - **10, plots.** A plot with a location caption sends the raster's centre, rounded to about 1 km, to OpenStreetMap. Discuss
@@ -130,10 +177,16 @@ Don't reopen these without a failing case.
 - **Tooltips for `.gs`:** GeoSave functions return the types in `geosave.typing`, never plain `xr.DataArray`, and
   `typing.py` redeclares the xarray methods that lose the type, such as `to_dataarray`. Use `gs.typed` after module-level
   xarray calls such as `xr.merge`. Write `scene["red"]`, because `scene.red` is `Any` to an editor.
+- **ODC is the reference for grids** (user, 2026-12-28). GeoSave wraps it for ML and maintains no geospatial calculation of
+  its own. Spatial dimensions keep ODC's names: `latitude, longitude` for a geographic CRS, `y, x` otherwise. Code reads
+  them from `gs.spatial_dims`. `gs.spatial_vars` follows ODC's choice too, so that it agrees with `gs.reproject`.
+- The GeoTIFF reader renames rasterio's `y, x` to ODC's names. `RasterMerger` keeps the names of the source raster, because
+  xarray combines `(y, x)` and `(latitude, longitude)` into four dimensions without an error. `wrap_raster` passes
+  `always_yx` on to ODC, off by default (user, 2026-12-28: "we are just a wrapper").
 - Normal xarray methods stay native: `.where` to mask, `.sel`, `.to_dataarray("band")`, `.interpolate_na`.
-- **An operation goes on the objects it makes sense for, through the dependency's own entry point.** Decoding a loaded
-  raster is Dataset only, as in xarray. `composite` is on both accessors, because a computed band such as NDVI is a normal
-  input.
+- **An operation goes on the objects it makes sense for, through the dependency's own entry point.** `mask_and_scale`
+  is on both accessors, because packing belongs to a band (user, 2026-12-28). The band method calls the Dataset one, because
+  `xr.decode_cf` only takes a Dataset. `composite` is on both, because a computed band such as NDVI is a normal input.
 - No shared base class, mixins or state. The same code on two accessors is fine if it reads better.
 - `odc-geo>=0.5.3` is required. With xarray 2025.11 or later, 0.5.1 reports the source CRS after reprojecting a
   Dataset, and 0.5.2 crashes on Datasets with attributes.
@@ -177,6 +230,18 @@ Don't reopen these without a failing case.
 - `parse_bbox` in `utils/bbox.py` reads `(west, south, east, north)` in degrees and returns ODC's `BoundingBox`.
   `GeoRegion` and `StacQuery` use it. `region/wgs84.py` is gone.
 
+**`reproject`**
+
+- Both methods pass every option on to ODC. A band takes one method. A Dataset takes one for all or `{"*": "bilinear", "SCL":
+  "mode"}`, as `odc.stac.load` does (user, 2026-12-28).
+- Class IDs only take `nearest` or `mode`, because averaging IDs invents classes. On a Dataset, class bands use `nearest`
+  unless named. ODC does the whole Dataset once per method, and `xr.merge` joins the parts.
+- A band holds classes when `band.cf.is_flag_variable`, which also covers quality bits. Masks are left out by their `bool` type:
+  they inherit the legend, and averaging a mask is valid.
+- `WarpOptions` in `geosave/typing.py` names the useful GDAL options, because GDAL ignores a misspelled one. Lazy and eager
+  results differ by up to 1/8 pixel in position, GDAL's default approximation. `tolerance=0` makes them agree.
+- `drop_encoding()` must stay: ODC reads `encoding["_FillValue"]` and would fill the outside of decoded bands with 0.
+
 **Metadata**
 
 - A field is a flat property, read and assigned: `scene.red.gs.units = "1"`. `None` removes it. Values live in `attrs`
@@ -186,6 +251,8 @@ Don't reopen these without a failing case.
 - A property exists only if GeoSave uses the field. No `copy_from`, `clear`, `has_*` or `is_*`.
 - `gs.write_legend(class_map, color_map)` returns a copy with both set through the setters, named like rioxarray's
   `write_nodata`. It is the only metadata `write_*`: colours need their classes first, and one call keeps the order.
+- xarray keeps `attrs` on computed values, so the mask `labels == 2` still carries the legend and nodata of `labels`.
+  `class_map` and `nodata` read as `None` there.
 - `class_map` replaces the whole legend. `color_map` may be partial.
 - `nodata` is the code in the current pixels, stored only as `_FillValue`, which xarray, ODC and rioxarray all read. A
   leftover ODC `nodata` attribute survives decoding and makes ODC mask real values. To choose the code for saving, set
@@ -195,6 +262,15 @@ Don't reopen these without a failing case.
 
 - `attrs` describe the values in memory and `encoding` how to store them. `mask_and_scale()` is one `xr.decode_cf` call
   that moves the packing from `attrs` to `encoding`. Unchanged pixels then save packed again.
+- **Opening a file decodes its format:** dates, text, coordinates and CRS. `gs.mask_and_scale` decodes only pixels, wherever
+  they came from, so it switches the other parts of `decode_cf` off (user, 2026-12-28). xarray writes dates to Zarr as
+  CF numbers too, although Zarr can store dates. Leave that to xarray.
+- `mask_and_scale(dtype=None)` follows CF, which unpacks to the type of the scale and offset: `float64` for Python numbers.
+  `dtype="float32"` is a choice, because a very large offset loses whole DN steps in it (user, 2026-12-28).
+- `mask_and_scale` applies only what `attrs` declare and holds no sensor numbers. The GeoTIFF reader takes them from the
+  file header and `load_dataset` from the STAC Item. A product class fills in what its provider leaves out: Planetary
+  Computer declares no scale or offset for S2 in either place, so saving a COG first or opening the asset with rioxarray
+  still gives DN (checked 2026-12-28). The S2 rule matched ESA's product XML for baselines 03.00 and 05.10.
 - Leave `encoding` alone. xarray drops it when values are computed and keeps it for selections. Pixels replaced with
   `band.copy(data=...)` need `drop_encoding()`, or values outside the packed range are saved wrong.
 - ODC reads `encoding["_FillValue"]` as the code of the current pixels, so `gs.reproject` drops the encoding first.
@@ -213,11 +289,13 @@ Don't reopen these without a failing case.
    concept? If not, delete ours.
 4. **One mechanism per job.** No aliases, fallbacks or code for a possible future.
 5. **Core first.** Settle the core, then adapt the callers.
-6. **Remove an old name completely in the same change:** source, tests, docs and notebook code. Two versions side by side
+6. **Few tests per operation** (user, 2026-12-28): one per main behaviour, not one per detail, and none for what ODC, GDAL or
+   xarray do themselves. Break the code on purpose to check that a smaller set still notices.
+7. **Remove an old name completely in the same change:** source, tests, docs and notebook code. Two versions side by side
    become tech debt.
-7. **Helpers.** One that repeats a library: delete it. One step of one function: write it inside. Cached, or run by Dask on
+8. **Helpers.** One that repeats a library: delete it. One step of one function: write it inside. Cached, or run by Dask on
    each block: keep it. A concept that several modules need: give it a public name in `utils/`.
-8. **No functions that only check** (after ODC). A function checks its own arguments with a plain `if` and `raise`. A fact
+9. **No functions that only check** (after ODC). A function checks its own arguments with a plain `if` and `raise`. A fact
    that several modules need is a function that returns it and raises if there is none, as ODC's `common_crs` and our
    `common_geobox` do. An object that must always be valid checks itself when created, as `Timespan` does. Still to settle,
    each in its own step: `same_geobox` in `crop.py` (4), `RasterMerger.check_complete` (5), `gs.validate(*rules)` and
@@ -238,7 +316,8 @@ geodata/
 ├── region/                     GeoRegion, search_places, reverse_geocode, Address
 ├── raster/
 │   ├── xarray/
-│   │   ├── dataarray.py        .gs on one band, plus wrap_raster
+│   │   ├── wrap.py             wrap_raster: values on a grid
+│   │   ├── dataarray.py        .gs on one band
 │   │   ├── dataset.py          .gs on one scene
 │   │   ├── datatree.py         .gs on scenes with different grids
 │   │   ├── features/           new bands from a scene: multispectral, clouds (public as gs.features)
@@ -295,23 +374,21 @@ Facts for the discussion:
 Expected, and not to be patched along the way. `io/raster/`, `viz/`, `vector/transform/zonal_stats.py`, `stac/assets/` and
 `ml/` still use some deleted members, which only fail when called.
 
-**19 tests fail for known reasons.** Any other failure is new:
+**16 tests fail for known reasons.** Any other failure is new:
 
 | Tests | Cause | Step |
 | --- | --- | --- |
 | `io/raster/test_zarr.py`, 7 region tests | `io/raster/zarr.py` calls the deleted `gs.nonspatial_vars` | 7 |
 | `viz/plot/test_raster.py`, 6 RGB tests | `viz/plot/raster.py` calls the deleted `gs.to_array` | 10 |
-| `stac/test_item.py`, rotated COG, 2 cases | a rotated grid one pixel wide, see below | 3 |
 | `io/raster/test_round_trip.py`, COG legend | the GeoTIFF writer reads pixels before it rejects class IDs | 7 |
 | `vector/transform/test_zonal_stats.py` | `zonal_stats.py` calls the deleted `to_dataset` | 6 |
 | `features/test_cloud_shadow.py` | `shadow_mask` raises `AttributeError` without a grid | 10 |
-| `raster/xarray/test_wrap_raster.py` | the test passes `nodata=`, which `wrap_raster` no longer takes | 3 |
 
 The full suite was not run. Not covered: most of `viz/explore`, `io/vector`, the ML models and tasks, and `slow` and
 `integration` tests.
 
 - Gone, with their replacements: `gs.crs_name` (`gs.crs.epsg`), `gs.colorize` (`viz/colors.py`), `GeoTensor.to_dataarray`
-  (`gs.wrap_raster(values, image.geobox)`), `mask_and_scale` on a DataArray (the Dataset method).
+  (`gs.wrap_raster(values, image.geobox)`).
 - `io/` must turn the `rgb` tuple into text for GeoTIFF tags.
 - Notebook outputs are from before these changes. Run the notebooks again once `gs.plot` draws RGB.
 
@@ -322,8 +399,8 @@ The full suite was not run. Not covered: most of `viz/explore`, `io/vector`, the
 - **GeoTIFF saves NaN as `0`** in an integer file without a fill code. NetCDF and Zarr refuse. For `io/`.
 - **Never pass `INTERLEAVE=BAND` for a one-band COG.** GDAL 3.12.1 then writes wrong pixels without an error. One band is
   stored that way by default.
-- **A rotated grid one pixel wide** gets a wrong transform from `gs.geobox`, without an error. ODC infers it from the
-  coordinates. `test_rotated_cog_selection_keeps_its_footprint_on_the_item` covers it.
+- **ODC misplaces a one-pixel strip of a rotated raster.** Left alone (user, 2026-12-28): only files with a rotated grid are
+  affected, and larger windows are correct. ODC 0.5.4 still has it.
 - **`viz/explore/page/analysis/trend.py:99`** has a type error that predates this cleanup.
 - **Import cycles:** `vector/catalog.py` and `stac/load.py`; `io/vector/geoparquet.py` and `vector/`.
 - **A four-digit number in a GeoTIFF file name reads as a year.** `chip_1024_2048.tif` without a date tag is dated 1024.
@@ -331,10 +408,9 @@ The full suite was not run. Not covered: most of `viz/explore`, `io/vector`, the
 
 ## 9. Before the next edit
 
-- **Commit first.** `HEAD` is still v0.4.0 and most of `raster/`, `region/`, `utils/` and `io/` is uncommitted, so git
-  can't restore it. The user makes the commits.
+- **Check `git status`.** The user makes the commits. `6a64cdbe` (2026-12-28) holds the cleanup up to `region/`.
 - **Take a snapshot** of `src/`, `tests/` and `docs/` in `~/.cache/geosave-tmp/<change>_<date>/`. The latest,
-  `timespan-accessors_2026-12-28/`, is from before `gs.timespan` returned a `Timespan`. `delete-metadata_2026-12-22/` is the
+  `test-cleanup_2026-12-28/`, holds the session's work before its tests were merged into fewer. `delete-metadata_2026-12-22/` is the
   last one in which all default tests passed.
 - **After an edit,** check only the files you changed, then run the affected test folders and compare with the table in
   section 7:

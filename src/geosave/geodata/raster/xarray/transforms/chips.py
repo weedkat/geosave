@@ -31,6 +31,7 @@ class ChipSource:
 
     index: int
     geobox: GeoBox
+    dims: tuple[str, str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,10 +100,10 @@ class RasterChipper[T: xr.DataArray | xr.Dataset | NamedRasters]:
         self.sources: list[ChipSource] = []
         for index, raster in enumerate(self.rasters):
             if isinstance(raster, Raster):
-                grid = raster.gs.geobox
+                grid, first = raster.gs.geobox, raster
             else:
-                grid = common_geobox(raster)
-            self.sources.append(ChipSource(index, grid))
+                grid, first = common_geobox(raster), next(iter(raster.values()))
+            self.sources.append(ChipSource(index, grid, first.gs.spatial_dims))
 
         self.locations: list[ChipLocation] = []
         for source in self.sources:

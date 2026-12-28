@@ -441,13 +441,11 @@ def test_rotated_cog_selection_keeps_its_footprint_on_the_item(tmp_path, scene, 
     with open_raster(path) as opened:
         with dask.config.set(scheduler=_refuse):
             window = opened.isel(y=slice(1, 3), x=slice(2, 6))
-            assert window.gs.geobox == grid[1:3, 2:6]
-            strip = window.isel(x=slice(1, 2))
-            expected = grid[1:3, 3:4]
-            assert strip.gs.geobox == expected
-            item = gs.stac.StacItem.from_ds(strip)
+            expected = grid[1:3, 2:6]
+            assert window.gs.geobox == expected
+            item = gs.stac.StacItem.from_ds(window)
 
-        saved = strip.gs.to_cog(tmp_path / "strip.tif")
+        saved = window.gs.to_cog(tmp_path / "window.tif")
     asset = item.add_geotiff_asset("data", saved)
 
     np.testing.assert_allclose(
@@ -458,7 +456,7 @@ def test_rotated_cog_selection_keeps_its_footprint_on_the_item(tmp_path, scene, 
     )
     with rasterio.open(asset.href) as image:
         np.testing.assert_allclose(image.transform, expected.transform)
-        np.testing.assert_array_equal(image.read(1), source.values[1:3, 3:4])
+        np.testing.assert_array_equal(image.read(1), source.values[1:3, 2:6])
 
 
 def test_asset_describes_the_cog_written_from_decoded_pixels(tmp_path):

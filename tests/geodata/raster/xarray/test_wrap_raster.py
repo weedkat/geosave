@@ -1,47 +1,46 @@
+"""Place values on a grid."""
+
 import dask.array as da
 import numpy as np
+import pytest
 import xarray as xr
+from odc.geo.geobox import GeoBox
 
 import geosave as gs
-from tests.geodata.conftest import geobox
+
+GRID = GeoBox.from_bbox((10, 40, 16, 44), "EPSG:4326", shape=(4, 6))
 
 
-def test_wrapped_classes_keep_their_grid_values_and_legend():
-    grid = geobox(shape=(4, 6))
-    class_ids = np.arange(24, dtype="uint8").reshape(4, 6)
+@pytest.mark.parametrize(
+    ("shape", "time", "leading"),
+    [
+        ((4, 6), xr.DataArray(np.datetime64("2025-06-01")), ("time",)),
+        ((3, 4, 6), None, ("band",)),
+        ((2, 4, 6), ["2025-06-01", "2025-07-01"], ("time",)),
+    ],
+)
+def test_wrap_names_every_axis_and_stays_lazy(shape, time, leading):
+    values = da.zeros(shape, dtype="float32")
 
-    predicted = gs.wrap_raster(
-        values=class_ids,
-        grid=grid,
-        name="class_id",
-        nodata=255,
-        class_map={0: "water", 1: "trees"},
-        color_map={0: "#0000FF", 1: "#00FF00"},
-    )
+    wrapped = gs.wrap_raster(values, GRID, time=time)
+    renamed = gs.wrap_raster(values, GRID, time=time, always_yx=True)
 
-    assert predicted.name == "class_id"
-    assert predicted.gs.geobox == grid
-    assert predicted.gs.nodata == 255
-    assert predicted.gs.class_map == {0: "water", 1: "trees"}
-    assert predicted.gs.color_map == {0: "#0000FF", 1: "#00FF00"}
-    np.testing.assert_array_equal(predicted, class_ids)
-
-
-def test_wrap_stacks_a_leading_axis_on_band_and_stays_lazy():
-    grid = geobox(shape=(4, 6))
-    logits = da.zeros((3, 4, 6), dtype="float32")
-
-    wrapped = gs.wrap_raster(logits, grid)
-
-    assert wrapped.dims == ("band", *grid.dimensions)
+    assert wrapped.dims == (*leading, "latitude", "longitude")
+    assert renamed.dims == (*leading, "y", "x")
+    assert wrapped.gs.geobox == renamed.gs.geobox == GRID
     assert isinstance(wrapped.data, da.Array)
 
 
-def test_wrap_gives_one_time_label_a_time_dimension():
-    grid = geobox(shape=(4, 6))
-    instant = xr.DataArray(np.datetime64("2019-07-01T10:23:29"))
+def test_a_wrapped_prediction_takes_a_legend_and_saves(tmp_path):
+    class_ids = np.arange(24, dtype="uint8").reshape(4, 6)
+    legend = {0: "water", 1: "trees"}
 
-    wrapped = gs.wrap_raster(np.zeros((4, 6)), grid, time=instant)
+    predicted = gs.wrap_raster(class_ids, GRID, name="class_id")
+    assert predicted.attrs == {}
 
-    assert wrapped.dims == ("time", *grid.dimensions)
-    assert wrapped.time.values[0] == np.datetime64("2019-07-01T10:23:29")
+    predicted = predicted.gs.write_legend(legend, {0: "#0000FF"})
+    predicted.gs.nodata = 255
+    predicted.to_netcdf(tmp_path / "classes.nc")
+
+    assert predicted.gs.class_map == legend
+    np.testing.assert_array_equal(predicted, class_ids)

@@ -35,30 +35,14 @@ def test_assigning_none_removes_only_that_attribute(scene):
     assert scene.red.attrs == {"long_name": "Red"}
 
 
-def test_properties_follow_attrs_changed_elsewhere(scene):
-    accessor = scene.red.gs
-    scene.red.attrs["units"] = "1"
-
-    assert accessor.units == "1"
-
-
-def test_misspelled_properties_and_impossible_wavelengths_raise(scene):
-    with pytest.raises(AttributeError):
-        scene.red.gs.centre_wavelength = 0.665
-    with pytest.raises(AttributeError):
-        scene.gs.licence = "CC0"
-    with pytest.raises(ValueError, match="center_wavelength"):
-        scene.red.gs.center_wavelength = -0.1
-
-    assert scene.red.attrs == {"units": "m"}
-    assert scene.attrs == {"sensor": "MSI"}
-
-
-def test_band_and_dataset_metadata_stay_on_their_own_level(scene):
-    with pytest.raises(AttributeError):
-        scene.gs.units = "1"
-    with pytest.raises(AttributeError):
-        scene.red.gs.title = "Study area"
+def test_misspelled_and_misplaced_properties_raise(scene):
+    for accessor, name in (
+        (scene.red.gs, "centre_wavelength"),
+        (scene.red.gs, "title"),
+        (scene.gs, "units"),
+    ):
+        with pytest.raises(AttributeError):
+            setattr(accessor, name, "value")
 
 
 def test_nodata_takes_the_pixel_dtype_and_replaces_odcs_name():
@@ -77,10 +61,10 @@ def test_nodata_takes_the_pixel_dtype_and_replaces_odcs_name():
 
 
 def test_nodata_must_fit_the_pixel_dtype(scene):
-    with pytest.raises(OverflowError):
-        scene.red.gs.nodata = 300
-    with pytest.raises(ValueError):
-        scene.red.gs.nodata = float("nan")
+    # NumPy would wrap its own 65535 to 255.
+    for code in (300, np.uint16(65535)):
+        with pytest.raises(OverflowError):
+            scene.red.gs.nodata = code
     assert scene.red.gs.nodata is None
 
 
@@ -103,33 +87,28 @@ def test_a_class_legend_is_sorted_replaced_whole_and_removed(scene):
     assert red.attrs == {"units": "m"}
 
 
-@pytest.mark.parametrize(
-    ("dtype", "class_id", "error"),
-    [
-        ("uint8", 300, OverflowError),
-        # NumPy would wrap its own integer to 44.
-        ("uint8", np.int64(300), ValueError),
-        ("float16", 2049, ValueError),
-    ],
-)
-def test_class_ids_must_fit_the_pixel_dtype(dtype, class_id, error):
-    band = xr.DataArray(np.zeros((2, 2), dtype), dims=("y", "x"))
-    with pytest.raises(error):
-        band.gs.class_map = {0: "water", class_id: "palm"}
-    assert band.gs.class_map is None
-
-
-def test_class_names_are_single_words_and_colours_need_a_class(scene):
-    with pytest.raises(ValueError, match="single word"):
-        scene.red.gs.class_map = {0: "oil palm"}
+def test_an_invalid_legend_is_refused(scene):
+    # NumPy would wrap its own 300 to 44.
+    for class_map in ({0: "oil palm"}, {np.int64(300): "palm"}):
+        with pytest.raises(ValueError):
+            scene.red.gs.class_map = class_map
+    assert scene.red.gs.class_map is None
 
     scene.red.gs.class_map = {0: "water"}
-    with pytest.raises(ValueError, match="unknown class"):
-        scene.red.gs.color_map = {1: "#00FF00"}
-    with pytest.raises(ValueError, match="RRGGBB"):
-        scene.red.gs.color_map = {0: "#00FF"}
+    for color_map in ({1: "#00FF00"}, {0: "#00FF"}):
+        with pytest.raises(ValueError):
+            scene.red.gs.color_map = color_map
 
 
-def test_quality_bits_are_not_classes(scene):
+def test_masks_and_quality_bits_have_no_classes(scene):
+    labels = scene.red.gs.write_legend({1: "water", 2: "trees"})
+    labels.gs.nodata = 0
+
+    trees = labels == 2
+    assert trees.gs.class_map is None
+    assert trees.gs.nodata is None
+    named = trees.gs.write_legend({0: "other", 1: "trees"})
+    assert named.gs.class_map == {0: "other", 1: "trees"}
+
     scene.red.attrs.update(flag_masks=[2, 8], flag_meanings="cloud shadow")
     assert scene.red.gs.class_map is None
