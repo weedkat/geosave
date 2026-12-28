@@ -2,7 +2,7 @@
 
 from typing import Any, Literal, overload
 
-from ..composition.model import Model
+from ..module import Module
 from .classification import create_classification_model
 from .detection import create_detection_model
 from .regression import create_regression_model
@@ -27,7 +27,7 @@ def create_torch_model(
     decoder_args: dict[str, Any] | None = None,
     head_args: dict[str, Any] | None = None,
     architecture_args: dict[str, Any] | None = None,
-) -> Model:
+) -> Module:
     """Predict one logit band per class on the input grid.
 
     Args:
@@ -63,7 +63,7 @@ def create_torch_model(
     encoder_args: dict[str, Any] | None = None,
     head_args: dict[str, Any] | None = None,
     architecture_args: dict[str, Any] | None = None,
-) -> Model:
+) -> Module:
     """Predict one vector of class logits per image.
 
     Args:
@@ -99,7 +99,7 @@ def create_torch_model(
     decoder_args: dict[str, Any] | None = None,
     head_args: dict[str, Any] | None = None,
     architecture_args: dict[str, Any] | None = None,
-) -> Model:
+) -> Module:
     """Predict one continuous map per output channel.
 
     Args:
@@ -135,7 +135,7 @@ def create_torch_model(
     pretrained: bool = False,
     in_channels: int = 3,
     architecture_args: dict[str, Any] | None = None,
-) -> Model:
+) -> Module:
     """Locate objects and return boxes, labels and scores per image.
 
     Args:
@@ -149,7 +149,7 @@ def create_torch_model(
     ...
 
 
-def create_torch_model(task: Task, **kwargs: Any) -> Model:
+def create_torch_model(task: Task, **kwargs: Any) -> Module:
     """Create a PyTorch model for a prediction task.
 
     Segmentation and regression use ResNet-18 with a U-Net decoder by
@@ -167,7 +167,7 @@ def create_torch_model(task: Task, **kwargs: Any) -> Model:
         values and the default for each encoder.
 
     Returns:
-        A `Model` with named inputs and a serializable configuration.
+        A `Module` with named inputs and a serializable configuration.
 
     Examples:
         >>> import geosave as gs

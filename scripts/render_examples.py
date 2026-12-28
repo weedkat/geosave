@@ -43,7 +43,7 @@ SCREENSHOTS = {
     ),
     ("00_quickstart", "9ed1edc4"): (
         "landcover.png",
-        "Explorer showing a land-cover prediction from the KHDTK catalog",
+        "Explorer showing a land-cover prediction for KHDTK",
     ),
 }
 

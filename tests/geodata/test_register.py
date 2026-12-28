@@ -5,15 +5,20 @@ import sys
 from textwrap import dedent
 
 
-def test_import_registers_native_accessors_without_loading_ml_or_visualization():
+def test_registration_and_storage_leave_file_readers_ml_and_visualization_unloaded():
     # conftest has already imported GeoSave in the test runner.
     code = dedent("""
         import sys
         import geosave as gs
+        import geosave.geodata.io.storage
 
         heavy = {
             "torch", "lightning", "geosave.ml", "holoviews", "panel",
-            "geosave.geodata.raster.features", "geosave.geodata.products",
+            "geosave.geodata.raster.xarray.features", "geosave.geodata.raster.products",
+            "geosave.geodata.io.openers", "geosave.geodata.io.table",
+            "geosave.geodata.io.raster.netcdf", "geosave.geodata.io.raster.rasterio",
+            "geosave.geodata.io.raster.zarr", "geosave.geodata.io.vector.geoparquet",
+            "geosave.geodata.io.vector.ogr",
             "pystac", "rustac", "odc.stac", "stac_geoparquet",
         }
         loaded = heavy.intersection(sys.modules)
@@ -23,9 +28,9 @@ def test_import_registers_native_accessors_without_loading_ml_or_visualization()
         import xarray as xr
         from shapely.geometry import box
 
-        from geosave.geodata.raster.dataarray import GeoDataArray
-        from geosave.geodata.raster.dataset import GeoDataset
-        from geosave.geodata.raster.datatree import GeoDataTree
+        from geosave.geodata.raster.xarray.dataarray import GSDataArrayAccessor
+        from geosave.geodata.raster.xarray.dataset import GSDatasetAccessor
+        from geosave.geodata.raster.xarray.datatree import GSDataTreeAccessor
         from geosave.geodata.vector.catalog import GeoCatalog
         from geosave.geodata.vector.item import GeoItem
         from geosave.geodata.vector.record import GeoRecord
@@ -35,9 +40,9 @@ def test_import_registers_native_accessors_without_loading_ml_or_visualization()
         dataset = band.to_dataset(name="red")
         tree = xr.DataTree.from_dict({"image": dataset})
 
-        assert isinstance(band.gs, GeoDataArray)
-        assert isinstance(dataset.gs, GeoDataset)
-        assert isinstance(tree.gs, GeoDataTree)
+        assert isinstance(band.gs, GSDataArrayAccessor)
+        assert isinstance(dataset.gs, GSDatasetAccessor)
+        assert isinstance(tree.gs, GSDataTreeAccessor)
 
         rows = gpd.GeoDataFrame(geometry=[box(0, 0, 1, 1)], crs="EPSG:4326")
         row = rows.iloc[0]
@@ -50,6 +55,16 @@ def test_import_registers_native_accessors_without_loading_ml_or_visualization()
         assert isinstance(rows.iloc[:0].stac, GeoCatalog)
 
         assert dir(gs) == sorted(gs.__all__)
+        from upath import UPath
+        table = UPath("memory://training/tiles.csv")
+        table.write_text("split\\ntrain\\n")
+        assert gs.open_table(table)["split"].tolist() == ["train"]
+        assert not any(
+            module in sys.modules for module in heavy
+            if module.startswith(("geosave.geodata.io.raster.", "geosave.geodata.io.vector."))
+        )
+        assert callable(gs.io.open_geotiff)
+        assert callable(gs.open_raster)
         assert callable(gs.stac.StacTable)
         assert callable(gs.io.write_stac_geoparquet)
     """)

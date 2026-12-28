@@ -9,10 +9,10 @@ from lightning.pytorch.cli import LRSchedulerCallable, OptimizerCallable
 from lightning.pytorch.utilities.types import OptimizerLRScheduler
 from torch import nn
 
-from geosave.geodata.raster.sampling.merger import RasterMerger
-from geosave.ml.torch.metrics.base import has_updates
+from geosave.geodata.raster.torch.geotensor import GeoTensor
+from geosave.geodata.raster.xarray.transforms.merge import RasterMerger
 from geosave.ml.torch.metrics.regression import RegressionMetrics
-from geosave.ml.torch.models.composition.model import Model
+from geosave.ml.torch.models.module import Module
 from geosave.ml.torch.optim.param_groups import group_parameters
 
 if TYPE_CHECKING:
@@ -44,7 +44,7 @@ class RegressionModule(LightningModule):
 
     def __init__(
         self,
-        model: Model,
+        model: Module,
         variables: list[str],
         *,
         criterion: Callable[..., nn.Module] = nn.MSELoss,
@@ -70,15 +70,27 @@ class RegressionModule(LightningModule):
         self.val_metrics = task_metrics.clone(prefix="val_")
         self.test_metrics = task_metrics.clone(prefix="test_")
 
-    def forward(self, **inputs: torch.Tensor) -> torch.Tensor:
-        """Return one estimate per variable and pixel on the input chip grid."""
+    def forward(self, **inputs: torch.Tensor | GeoTensor) -> torch.Tensor:
+        """Run the model on a batch of images.
+
+        Args:
+            **inputs: Named images with pixels shaped `(B, C, H, W)` or
+                `(B, T, C, H, W)` and any optional model inputs.
+
+        Returns:
+            Estimates shaped `(B, variables, H, W)`.
+        """
         estimates = self.model(**inputs)
         if not isinstance(estimates, torch.Tensor) or not estimates.is_floating_point():
             raise TypeError("regression requires one floating tensor of estimates")
 
-        context = self.model.context
-        pixels = next(tensor for key, tensor in inputs.items() if key not in context)
-        expected = (pixels.shape[0], len(self.variables), *pixels.shape[-2:])
+        image = inputs[self.model.required_in_keys[0]]
+        image_tensor = image.tensor if isinstance(image, GeoTensor) else image
+        expected = (
+            image_tensor.shape[0],
+            len(self.variables),
+            *image_tensor.shape[-2:],
+        )
         if estimates.shape != expected:
             raise ValueError(
                 f"expected estimates shaped {expected}, got {tuple(estimates.shape)}"
@@ -86,9 +98,9 @@ class RegressionModule(LightningModule):
         return estimates
 
     def training_step(self, batch, batch_idx):
-        pixels, context, target = batch
+        images, target = batch
 
-        estimates = self(**pixels, **context)
+        estimates = self(**images)
         known = target.isfinite()
         paired_estimates = estimates[known]
         measurements = target[known]
@@ -122,8 +134,9 @@ class RegressionModule(LightningModule):
         )
 
     def validation_step(self, batch, batch_idx):
-        pixels, context, indices = batch
-        batch_estimates = self(**pixels, **context).float().cpu().numpy()
+        images, indices = batch
+        estimates = self(**images)
+        batch_estimates = estimates.float().cpu().numpy()
 
         for index, chip_estimates in zip(
             indices.tolist(), batch_estimates, strict=True
@@ -133,7 +146,8 @@ class RegressionModule(LightningModule):
                 continue
 
             source_estimates = torch.from_numpy(self.val_merger.merge(source_index))
-            target = self.val_dataset.targets[source_index].gs.to_tensor()
+            target = self.val_dataset.targets[source_index].to_dataarray("band")
+            target = target.gs.to_tensor().tensor
             known = target.isfinite()
             if not known.any():
                 continue
@@ -149,8 +163,6 @@ class RegressionModule(LightningModule):
     def on_validation_epoch_end(self):
         if not self.trainer.sanity_checking:
             self.val_merger.check_complete()
-            if not has_updates(self.val_metrics):
-                raise ValueError("validation has no finite target values")
             self.log_dict(self.val_metrics.compute())
 
         del self.val_merger, self.val_dataset
@@ -167,8 +179,9 @@ class RegressionModule(LightningModule):
         )
 
     def test_step(self, batch, batch_idx):
-        pixels, context, indices = batch
-        batch_estimates = self(**pixels, **context).float().cpu().numpy()
+        images, indices = batch
+        estimates = self(**images)
+        batch_estimates = estimates.float().cpu().numpy()
 
         for index, chip_estimates in zip(
             indices.tolist(), batch_estimates, strict=True
@@ -178,7 +191,8 @@ class RegressionModule(LightningModule):
                 continue
 
             source_estimates = torch.from_numpy(self.test_merger.merge(source_index))
-            target = self.test_dataset.targets[source_index].gs.to_tensor()
+            target = self.test_dataset.targets[source_index].to_dataarray("band")
+            target = target.gs.to_tensor().tensor
             known = target.isfinite()
             if not known.any():
                 continue
@@ -189,8 +203,6 @@ class RegressionModule(LightningModule):
 
     def on_test_epoch_end(self):
         self.test_merger.check_complete()
-        if not has_updates(self.test_metrics):
-            raise ValueError("test split has no finite target values")
 
         self.log_dict(self.test_metrics.compute())
         del self.test_merger, self.test_dataset

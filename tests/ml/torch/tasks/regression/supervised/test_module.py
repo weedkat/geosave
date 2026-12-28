@@ -6,12 +6,10 @@ import torch
 import xarray as xr
 from lightning.pytorch.cli import LightningCLI
 from odc.geo.geobox import GeoBox
-from tensordict import TensorDictBase
-from tensordict.nn import dispatch
 from torch import nn
 
-from geosave.ml import AutoPipeline, RegressionOutput
-from geosave.ml.torch import Model, Module
+from geosave.ml import AutoPipeline
+from geosave.ml.torch import ModelBuilder, Module, RegressionOutput
 from geosave.ml.torch.tasks.regression.supervised import (
     RegressionDataModule,
     RegressionModule,
@@ -27,21 +25,18 @@ class Scale(Module):
         super().__init__()
         self.factor = nn.Parameter(torch.tensor(1.0))
 
-    @dispatch(auto_batch_size=False)
-    def forward(self, tensordict: TensorDictBase) -> TensorDictBase:
-        image = tensordict[self.in_keys[0]]
-        tensordict[self.out_keys[0]] = image * self.factor
-        return tensordict
+    def forward(self, image):
+        return image * self.factor
 
 
 def test_measurements_are_selected_independently_for_each_variable():
     scale = Scale()
-    model = Model({"model": scale})
+    model = ModelBuilder().add("model", scale).build()
     module = RegressionModule(model, variables=["low", "high"])
     image = torch.tensor([[[[1.0, 8.0]], [[2.0, 3.0]]]])
     target = torch.tensor([[[[0.0, torch.nan]], [[torch.inf, 1.0]]]])
 
-    loss = module.training_step(({"image": image}, {}, target), 0)
+    loss = module.training_step(({"image": image}, target), 0)
 
     # Only 1 vs 0 and 3 vs 1 are measured.
     assert loss.item() == pytest.approx(2.5)
@@ -131,10 +126,11 @@ def test_cli_fit_checkpoint_and_release_preserve_named_outputs(tmp_path):
     ):
         assert torch.isfinite(cli.trainer.callback_metrics[name])
 
-    pixels, _, measurements = cli.datamodule.train_dataset[0]
+    images, measurements = cli.datamodule.train_dataset[0]
+    pixels = images["image"].tensor
     assert len(cli.datamodule.train_dataset) == 2
-    np.testing.assert_allclose(measurements[0], pixels["image"][0] * 2)
-    np.testing.assert_allclose(measurements[1], pixels["image"][1] * 3)
+    np.testing.assert_allclose(measurements[0], pixels[0] * 2)
+    np.testing.assert_allclose(measurements[1], pixels[1] * 3)
 
     checkpoint = tmp_path / "mass.ckpt"
     cli.trainer.save_checkpoint(checkpoint)

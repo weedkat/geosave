@@ -1,11 +1,10 @@
 from __future__ import annotations
 
-
 import torch
 from huggingface_hub import hf_hub_download
-from tensordict.nn import dispatch
 
-from geosave.ml.torch.models.composition.module import Module
+from geosave.geodata.raster.torch.geotensor import GeoTensor
+from geosave.ml.torch.models.module import Module
 from geosave.ml.torch.models.registry import REGRESSION
 
 _REPO_ID = "ibm-granite/granite-geospatial-biomass"
@@ -96,10 +95,11 @@ class GraniteGeospatialBiomass(Module):
             }
             self.model.load_state_dict(state)
 
-    @dispatch(auto_batch_size=False)
-    def forward(self, tensordict):
+    def forward(self, image: torch.Tensor | GeoTensor) -> torch.Tensor:
         """Run biomass regression on a pre-normalized 6-band HLS S30 image."""
-        image = tensordict["image"]
+        if isinstance(image, GeoTensor):
+            image = image.tensor
+
         # The task squeezes its single channel; the channel axis is restored.
-        tensordict["logits"] = self.model(image).output.unsqueeze(1)
-        return tensordict
+        prediction = self.model(image)
+        return prediction.output.unsqueeze(1)

@@ -5,12 +5,10 @@ import pytest
 import torch
 from lightning.pytorch.cli import LightningCLI
 from odc.geo.geobox import GeoBox
-from tensordict import TensorDictBase
-from tensordict.nn import dispatch
 
 import geosave as gs
 from geosave.ml import AutoPipeline
-from geosave.ml.torch import Model, Module
+from geosave.ml.torch import ModelBuilder, Module
 from geosave.ml.torch.tasks.pretraining.mim import MIMModule
 from geosave.ml.torch.tasks.segmentation.supervised import (
     SemSegModule,
@@ -22,23 +20,20 @@ class Reconstructor(Module):
     in_keys = ["image"]
     out_keys = ["estimates"]
 
-    @dispatch(auto_batch_size=False)
-    def forward(self, tensordict: TensorDictBase) -> TensorDictBase:
-        image = tensordict[self.in_keys[0]]
-        tensordict[self.out_keys[0]] = image
-        return tensordict
+    def forward(self, image):
+        return image
 
 
 def test_only_hidden_pixels_contribute_to_absolute_error_and_gradients():
     module = MIMModule(
-        Model({"model": Reconstructor()}),
+        ModelBuilder().add("model", Reconstructor()).build(),
         variables=["red"],
     )
     estimates = torch.tensor([[[[100.0, 0.0, 3.0, 100.0]]]], requires_grad=True)
     target = torch.tensor([[[[0.0, 2.0, 0.0, 1.0]]]])
     hidden = torch.tensor([[[[False, True, True, False]]]])
 
-    loss = module.training_step(({"image": estimates}, {}, target, hidden), 0)
+    loss = module.training_step(({"image": estimates}, target, hidden), 0)
 
     assert loss.item() == pytest.approx(2.5)
     loss.backward()
@@ -126,7 +121,7 @@ def test_cli_builds_an_encoder_that_transfers_to_segmentation(tmp_path):
 
     network = gs.create_torch_model("segmentation", **model, num_classes=3)
     segmenter = SemSegModule(network, num_classes=3, nodata=255)
-    encoder = segmenter.model["encoder"]
+    encoder = network["encoder"]
     encoder.load_state_dict(module.model["encoder"].state_dict())
     torch.testing.assert_close(next(encoder.parameters()), weight)
     assert segmenter.eval()(image=torch.ones(1, 2, 32, 32)).shape == (1, 3, 32, 32)

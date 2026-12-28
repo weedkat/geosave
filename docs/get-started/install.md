@@ -47,7 +47,7 @@ print(version("geosave"), gs.__file__)
 Check that the paths point to the environment and source you intended.
 If a notebook cannot import GeoSave after installation, check the kernel
 selection and restart it. For the `ml` install, also try
-`from geosave.ml.torch import Model`.
+`from geosave.ml.torch import Module`.
 
 [Make your first map](quickstart.md){ .md-button .md-button--primary }
 [Train on the sample pair](../guides/train.md#train-on-the-sample-pair){ .md-button }

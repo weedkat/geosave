@@ -5,7 +5,7 @@ import xarray as xr
 
 from geosave.ml import Normalize, SelectBands
 from tests.geodata.conftest import _refuse
-from tests.geodata.raster.sampling.conftest import build_scene
+from tests.geodata.raster.scene import build_scene
 
 
 def test_normalize_uses_per_band_statistics_in_the_requested_precision():
@@ -14,10 +14,10 @@ def test_normalize_uses_per_band_statistics_in_the_requested_precision():
     std = [0.2, 0.0623]
 
     with dask.config.set(scheduler=_refuse):
-        selected = SelectBands(["nir", "red"], targets=["s2"])({"s2": source})
-        normalized = Normalize(mean, std, targets=["s2"], dtype="float32")(selected)[
-            "s2"
-        ]
+        selected = SelectBands(bands=["nir", "red"], targets=["s2"])({"s2": source})
+        normalized = Normalize(mean=mean, std=std, targets=["s2"], dtype="float32")(
+            selected
+        )["s2"]
 
     xr.testing.assert_identical(
         normalized.coords.to_dataset(), source.coords.to_dataset()
@@ -35,4 +35,4 @@ def test_normalize_uses_per_band_statistics_in_the_requested_precision():
 )
 def test_normalize_requires_one_statistic_per_selected_band(mean, std):
     with pytest.raises(ValueError, match="one value per band"):
-        Normalize(mean, std, targets=["s2"])({"s2": build_scene()})
+        Normalize(mean=mean, std=std, targets=["s2"])({"s2": build_scene()})

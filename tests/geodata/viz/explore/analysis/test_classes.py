@@ -32,8 +32,9 @@ def cover_items(tmp_path):
             nodata=255,
             time=np.datetime64(day, "ns"),
         ).rename("cover")
-        ids = ids.gs.write_flags({0: "water", 1: "trees", 5: "scrub"})
-        items.extend(ids.gs.publish_items(tmp_path, id_template=day))
+        ids.gs.class_map = {0: "water", 1: "trees", 5: "scrub"}
+        item = gs.stac.StacItem.from_da(ids, format_id=day, save_to=tmp_path)
+        items.append(item)
     return gs.stac.create_catalog(items)
 
 

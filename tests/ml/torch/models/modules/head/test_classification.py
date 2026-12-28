@@ -3,11 +3,11 @@ from __future__ import annotations
 import torch
 from tensordict import TensorDict
 
-from geosave.ml.torch import Model
+from geosave.ml.torch import Module
 
 
 def test_the_head_ends_a_model_with_one_logit_vector_per_sample() -> None:
-    model = Model.from_config(
+    model = Module.from_config(
         {
             "modules": {
                 "head": {

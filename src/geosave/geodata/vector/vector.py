@@ -11,11 +11,12 @@ import xarray as xr
 from odc.geo.crs import CRS as OdcCRS
 from odc.geo.geom import Geometry
 
-from geosave.geodata.conventions import TIME_COORDINATE
 from geosave.errors import VectorValidationError
+from geosave.geodata.conventions import TIME_COORDINATE
+from geosave.utils.timespan import Timespan
 
 from .rules import Rule
-from .rules.vector import dated, rasterizable, valid_geometry
+from .rules import features as feature_rules
 from .transform.zonal_stats import AreaUnit, zonal_stats
 from .utils.time import parse_timespans
 
@@ -25,13 +26,14 @@ if TYPE_CHECKING:
     from typing_extensions import Unpack
     from upath import UPath
 
-    from geosave.typing import Dataset, Raster, StorageOptions, URLPath
-    from geosave.geodata.vector.io.geoparquet import GeoParquetWriteOptions
-    from geosave.geodata.vector.io.ogr import OGRWriteOptions
-    from geosave.geodata.utils.datetime import DateRange
     from geosave.geodata.viz.explore.explorer import Explorer
+    from geosave.typing import Dataset, Raster, StorageOptions, URLPath
+
+    from geosave.geodata.io.vector.geoparquet import GeoParquetWriteOptions
+    from geosave.geodata.io.vector.ogr import OGRWriteOptions
 
 
+@pd.api.extensions.register_dataframe_accessor("gs")
 class GeoVector:
     """Place, draw and write the features of any GeoDataFrame.
 
@@ -74,19 +76,19 @@ class GeoVector:
         self._data = data
 
     def validate(self, *rules: Rule) -> None:
-        """Require every rule, without changing rows or opening assets.
+        """Check the requested rules. With no rules, check geometry.
 
         Args:
             *rules: Table rules the operation needs, such as `valid_geometry`
-                or `dated`.
+                or `valid_timespan`.
 
         Raises:
             VectorValidationError: A rule is broken; the error names the row.
 
         Examples:
-            >>> rows.gs.validate(valid_geometry, dated)
+            >>> rows.gs.validate(feature_rules.valid_geometry, feature_rules.valid_timespan)
         """
-        for rule in rules:
+        for rule in rules or (feature_rules.valid_geometry,):
             rule(self._data)
 
     @property
@@ -117,30 +119,29 @@ class GeoVector:
             raise VectorValidationError(
                 "An empty vector has no footprint. Select at least one row."
             )
-        self.validate(valid_geometry)
+        self.validate()
         return Geometry(self._data.geometry.union_all(), crs=self.crs)
 
     @property
-    def timespan(self) -> DateRange | None:
-        """Return the first and last instant of the dated rows, naive UTC.
+    def timespan(self) -> Timespan | None:
+        """Read the time the dated rows cover.
 
         Timeless and undated rows do not widen it.
 
         Returns:
-            The span, or None when no row is dated.
+            The covered time, or None when no row is dated.
 
         Raises:
             VectorValidationError: A row's time is incomplete or out of order.
 
         Examples:
-            >>> scenes.gs.timespan
-            (Timestamp('2024-03-08 00:00:00'), Timestamp('2024-03-28 00:00:00'))
+            >>> scenes.gs.timespan.start
+            datetime.datetime(2024, 3, 8, 0, 0)
         """
-        self.validate(dated)
-        starts, ends = parse_timespans(self._data)
+        starts, ends = parse_timespans(self._data, strict=True)
         if starts.isna().all():
             return None
-        return starts.min(), ends.max()
+        return Timespan(starts.min().to_pydatetime(), ends.max().to_pydatetime())
 
     def plot(self, *, color: str = "tab:blue", alpha: float = 0.3) -> hv.Overlay:
         """Draw this vector's geometry in its own coordinates.
@@ -200,6 +201,7 @@ class GeoVector:
             >>> fields.gs.explore(alpha=0.0, basemap="Imagery")  # boundaries only
         """
         from matplotlib.colors import to_hex
+
         from geosave.geodata.viz.explore.explorer import Explorer
 
         viewer = Explorer(
@@ -259,7 +261,10 @@ class GeoVector:
         """
         from .transform.rasterize import rasterize
 
-        self.validate(rasterizable(grid, columns, time=time), valid_geometry)
+        self.validate(
+            feature_rules.rasterizable(grid, columns, time=time),
+            feature_rules.valid_geometry,
+        )
 
         selected_columns = [*columns, self._data.geometry.name]
         features = cast("gpd.GeoDataFrame", self._data[selected_columns])
@@ -323,7 +328,7 @@ class GeoVector:
             >>> fields.join(stats).gs.explore()
             >>> totals = fields.gs.zonal_stats(biomass, ["sum"], per_area="ha")
         """
-        self.validate(valid_geometry)
+        self.validate()
 
         return zonal_stats(self._data, raster, stats, per_area=per_area)
 
@@ -359,7 +364,7 @@ class GeoVector:
             >>> plots.gs.to_geojson("plots.geojson")
             PosixUPath('plots.geojson')
         """
-        from geosave.geodata.vector.io import ogr
+        from geosave.geodata.io.vector import ogr
 
         return ogr.write_geojson(
             self._data,
@@ -399,7 +404,7 @@ class GeoVector:
             >>> plots.gs.to_geopackage("survey.gpkg", layer="plots")
             PosixUPath('survey.gpkg')
         """
-        from geosave.geodata.vector.io import ogr
+        from geosave.geodata.io.vector import ogr
 
         return ogr.write_geopackage(
             self._data,
@@ -439,7 +444,7 @@ class GeoVector:
             >>> plots.gs.to_geoparquet("plots.parquet", compression="zstd")
             PosixUPath('plots.parquet')
         """
-        from geosave.geodata.vector.io import geoparquet
+        from geosave.geodata.io.vector import geoparquet
 
         return geoparquet.write_geoparquet(
             self._data,

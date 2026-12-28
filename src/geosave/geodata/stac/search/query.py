@@ -10,7 +10,7 @@ from typing import Any, Literal, Self, TypedDict
 from cql2 import Expr
 
 from geosave.geodata.region.region import GeoRegion
-from geosave.geodata.utils.crs import validate_wgs84_bbox
+from geosave.utils.bbox import parse_bbox
 
 
 class SortField(TypedDict):
@@ -75,9 +75,10 @@ class StacQuery:
         Raises:
             ValueError: A field is empty, malformed, or below one.
         """
-        validate_wgs84_bbox(self.bbox)
-        if self.bbox is not None and self.intersects is not None:
-            raise ValueError("bbox and intersects are mutually exclusive")
+        if self.bbox is not None:
+            parse_bbox(self.bbox)
+            if self.intersects is not None:
+                raise ValueError("bbox and intersects are mutually exclusive")
         if not self.collections:
             raise ValueError("StacQuery needs at least one collection")
         if self.ids is not None and not self.ids:
@@ -119,11 +120,12 @@ class StacQuery:
         A timeless region clears datetime. Other criteria, including IDs,
         collections, filters and sorting, remain unchanged. This query is unchanged.
         """
+        timespan = region.timespan
         return dataclasses.replace(
             self,
             bbox=None,
             intersects=region.extent.to_crs("EPSG:4326").json,
-            datetime=region.timespan,
+            datetime=None if timespan is None else (timespan.start, timespan.end),
         )
 
     def and_filter(self, expr: str | dict[str, Any]) -> Self:

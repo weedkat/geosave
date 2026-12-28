@@ -2,33 +2,24 @@
 
 A `BasePipeline` subclass defines its own inputs and outputs. A release with a configured
 product can fetch imagery for a region. The pipeline returns the task output.
-Call `output.publish(...)` to save a result. The PyTorch models, training
+Save a segmentation map with `output.class_ids.gs.to_cog(...)` and classified
+footprints with `output.to_geoparquet(...)`. The PyTorch models, training
 components and task pipelines are available from `geosave.ml.torch`.
 
 Examples:
     Load the local release from the Train guide’s sample pair.
 
-    >>> from geosave.ml import AutoPipeline
-    >>> pipeline = AutoPipeline.from_pretrained("sample-pipeline")
+    >>> from geosave.ml.torch import SegmentationPipeline
+    >>> pipeline = SegmentationPipeline.from_pretrained("sample-pipeline")
     >>> model = pipeline.model
 """
 
 from geosave.ml.pipeline.base import AutoPipeline, BasePipeline
-from geosave.ml.pipeline.ingestion.raster.base import (
-    RasterIngestor,
-    RasterIngestorOutput,
-)
-from geosave.ml.pipeline.prediction.classification import ClassificationOutput
-from geosave.ml.pipeline.prediction.regression import RegressionOutput
-from geosave.ml.pipeline.prediction.segmentation import (
-    SegmentationOutput,
-    ThresholdCalibrator,
-)
+from geosave.ml.pipeline.typing import PipelineInput, PipelineOutput
 from geosave.ml.pipeline.preprocessing.raster.align_grid import AlignGrid
 from geosave.ml.pipeline.preprocessing.raster.base import (
-    RasterPreprocessor,
     RasterStep,
-    SingleRasterStep,
+    preprocess_rasters,
 )
 from geosave.ml.pipeline.preprocessing.raster.composite import Composite
 from geosave.ml.pipeline.preprocessing.raster.fill_missing import FillMissing
@@ -39,34 +30,28 @@ from geosave.ml.pipeline.preprocessing.raster.masks import (
     SCLCloudMask,
 )
 from geosave.ml.pipeline.preprocessing.raster.normalize import Normalize
-from geosave.ml.pipeline.preprocessing.raster.select_bands import SelectBands
-from geosave.ml.pipeline.preprocessing.raster.stack import Stack
-from geosave.ml.pipeline.typing import PipelineInput, PipelineOutput
-from geosave.ml.pipeline.utils import dispatch
+from geosave.ml.pipeline.preprocessing.raster.rename import Rename
+from geosave.ml.pipeline.preprocessing.raster.select_bands import (
+    SelectBand,
+    SelectBands,
+)
 
 __all__ = [
     "AutoPipeline",
     "BasePipeline",
     "PipelineInput",
     "PipelineOutput",
-    "dispatch",
-    "RasterIngestor",
-    "RasterIngestorOutput",
-    "RasterPreprocessor",
+    "preprocess_rasters",
     "RasterStep",
-    "SingleRasterStep",
     "AlignGrid",
     "ClassMask",
     "Composite",
     "FillMissing",
     "MaskAndScale",
     "Normalize",
+    "Rename",
     "S2CloudlessMask",
     "SCLCloudMask",
+    "SelectBand",
     "SelectBands",
-    "Stack",
-    "ClassificationOutput",
-    "RegressionOutput",
-    "SegmentationOutput",
-    "ThresholdCalibrator",
 ]

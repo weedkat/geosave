@@ -10,9 +10,6 @@ with the bundled image. For signatures, defaults and return types, use the
 | --- | --- |
 | A file or URL | [Read a raster](read-write.md#rasters), [open a vector](read-write.md#vectors) or [access cloud storage](read-write.md#cloud-storage). |
 | A place and dates | [Load Sentinel-2](find-imagery.md#load-sentinel-2-by-region) or [search individual STAC Items](find-imagery.md#search). |
-| A large image | [Crop before computing](prepare-imagery.md#crop) and [choose a file format](read-write.md#choose-a-raster-format). |
-| Two rasters that don’t line up | [Check the grids](../concepts/grids.md) and [reproject to a reference grid](prepare-imagery.md#put-rasters-on-one-grid). |
-| Stored measurements or clouds | [Decode pixel values](prepare-imagery.md#decode-stored-values), [make masks](prepare-imagery.md#indices-and-masks) or [combine dates](prepare-imagery.md#composites-over-time). |
 
 ## Use a trained release
 
@@ -38,7 +35,6 @@ workflow with saved outputs.
 
 To customize the data flow, [preprocess model inputs](preprocessing.md),
 [write a step](preprocessing.md#write-a-custom-step),
-[cut and merge chips](training-data.md#work-with-chips-directly),
 [compose a model](models.md#compose-a-model) or
 [develop a training method](develop.md#develop-a-training-method).
 

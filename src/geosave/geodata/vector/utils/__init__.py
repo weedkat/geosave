@@ -1,1 +1,1 @@
-"""Parse the dates and observation periods of vector records."""
+"""Work with times, nested Arrow columns and STAC Collections in GeoDataFrames."""

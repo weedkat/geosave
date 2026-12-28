@@ -1,55 +1,17 @@
-"""Parse the STAC time columns of vector rows into instants.
-
-Parsing never raises for invalid content: an unparseable value is NaT. The
-`dated` rule rejects such rows before an operation relies on their time.
-"""
+"""Read observation instants and periods from vector rows."""
 
 from __future__ import annotations
 
-from datetime import UTC, date
-
-import numpy as np
 import pandas as pd
 
+from geosave.errors import VectorValidationError
 from geosave.geodata.conventions import DATETIME, END_DATETIME, START_DATETIME
-
-INSTANT_DTYPE = "datetime64[us]"
-
-
-def parse_instant(
-    value: date | np.datetime64 | str | None,
-) -> pd.Timestamp | pd.api.typing.NaTType:
-    """Parse one time value into a naive UTC instant.
-
-    Args:
-        value: A datetime, Timestamp or ISO string; naive values are UTC.
-
-    Returns:
-        The instant, or NaT for a missing or unparseable value.
-
-    Examples:
-        >>> parse_instant("2025-06-01T10:00:00+02:00")
-        Timestamp('2025-06-01 08:00:00')
-    """
-    if value is None or value is pd.NA or value is pd.NaT:
-        return pd.NaT
-
-    try:
-        instant = pd.Timestamp(value)
-    except (ValueError, TypeError, OverflowError):
-        return pd.NaT
-
-    if instant.tzinfo is None:
-        return instant
-    return instant.tz_convert(UTC).tz_localize(None)
+from geosave.utils.datetime import INSTANT_DTYPE, parse_instants
 
 
-def parse_instants(values: pd.Series) -> pd.Series:
-    """Parse a column of time values into naive UTC instants, NaT where unparseable."""
-    return values.map(parse_instant).astype(INSTANT_DTYPE)
-
-
-def parse_timespans(rows: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
+def parse_timespans(
+    rows: pd.DataFrame, *, strict: bool = False
+) -> tuple[pd.Series, pd.Series]:
     """Parse each row's STAC time columns into its first and last instant.
 
     A row states `datetime` or a `start_datetime`/`end_datetime` period.
@@ -57,25 +19,68 @@ def parse_timespans(rows: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
 
     Args:
         rows: Vector rows with any of the STAC time columns.
+        strict: Validate supplied dates and periods before filling missing
+            bounds. By default, unparseable values count as missing.
 
     Returns:
         First instants and last instants, naive UTC, indexed as `rows`.
+
+    Raises:
+        VectorValidationError: In strict mode, a date is invalid, a period
+            is incomplete or reversed, or its datetime lies outside it.
 
     Examples:
         >>> starts, ends = parse_timespans(catalog)
         >>> starts.dt.strftime("%Y-%m-%d").tolist()
         ['2024-03-08', '2024-03-28']
     """
-    undated = pd.Series(pd.NaT, index=rows.index, dtype=INSTANT_DTYPE)
+    instants = {}
+    for column in (DATETIME, START_DATETIME, END_DATETIME):
+        if column not in rows:
+            continue
+        values = rows.loc[:, column]
+        instants[column] = parse_instants(values)
+        if strict:
+            unparseable = values.notna() & instants[column].isna()
+            if unparseable.any():
+                raise VectorValidationError.at_rows(
+                    rows,
+                    unparseable,
+                    f"{column} is not a datetime",
+                    fix="State it as an ISO 8601 string or a datetime.",
+                )
 
-    nominal = parse_instants(rows.loc[:, DATETIME]) if DATETIME in rows else undated
-    starts = (
-        parse_instants(rows.loc[:, START_DATETIME])
-        if START_DATETIME in rows
-        else undated
-    )
-    ends = (
-        parse_instants(rows.loc[:, END_DATETIME]) if END_DATETIME in rows else undated
-    )
+    undated = pd.Series(pd.NaT, index=rows.index, dtype=INSTANT_DTYPE)
+    nominal = instants.get(DATETIME, undated)
+    starts = instants.get(START_DATETIME, undated)
+    ends = instants.get(END_DATETIME, undated)
+
+    if strict:
+        missing_bound = starts.isna() != ends.isna()
+        if missing_bound.any():
+            raise VectorValidationError.at_rows(
+                rows,
+                missing_bound,
+                f"they state one of {START_DATETIME} and {END_DATETIME}",
+                fix="State both bounds of the period, or neither.",
+            )
+
+        reversed_period = ends < starts
+        if reversed_period.any():
+            raise VectorValidationError.at_rows(
+                rows,
+                reversed_period,
+                f"{END_DATETIME} precedes {START_DATETIME}",
+                fix="Swap or correct the bounds.",
+            )
+
+        outside = nominal.notna() & starts.notna() & ~nominal.between(starts, ends)
+        if outside.any():
+            raise VectorValidationError.at_rows(
+                rows,
+                outside,
+                f"{DATETIME} lies outside {START_DATETIME}/{END_DATETIME}",
+                fix="Move datetime into the period, or widen the period.",
+            )
 
     return starts.fillna(nominal), ends.fillna(nominal)

@@ -7,25 +7,26 @@
 | [Supervised regression](#regressionsupervised) | Image and continuous measurements | [Regression](../examples/regression.yaml) |
 
 [Classification](#classificationsupervised) and [masked image modelling](#pretrainingmim)
-have no built-in training loader. [Mean Teacher](#regressionmean_teacher) is a placeholder.
+have no built-in training loader.
 You can still [run a classification release](ml.md#classification).
 
 ## Shared raster contract
 
 ```text
-training     row → open files → preprocess → random crop → loss
+training     row → open files → preprocess → GeoTensors → random crop → loss
 evaluation   row → open files → preprocess → all chips → merge → score
 ```
 
 Each [table row](../guides/training-data.md#build-the-table) names the raster
 columns and a separate target on the prepared grid. Paths are relative to
-the table. The Dataset opens the files directly. An `ingestor` supplies
-products for regional prediction.
+the table. The Dataset opens the files directly. The released pipeline uses
+`products` for regional prediction.
 
 | Stage | Dataset contract |
 | --- | --- |
 | Training | One paired random square per row. Each source must fit `chip_size`. |
-| Validation and test | Return `(pixels, context, index)` and expose `chipper` and `targets` in source order. |
+| Segmentation validation and test | Load one complete row and its target. The LightningModule batches chips on the model device. |
+| Regression validation and test | Return `(images, index)` with named GeoTensors and expose `chipper` and `targets` in source order. |
 | Evaluation | Merge all chips for a source before scoring. Count each measurement once. |
 
 Use one process and the complete evaluation split. The merger checks that
@@ -33,8 +34,28 @@ each chip arrived exactly once. The preliminary sanity check may use fewer
 batches. Validation loss weights each source with valid targets equally.
 
 For custom files, override `open_inputs(paths)` or `open_target(path)`.
-Set `train_dataset_cls` and `eval_dataset_cls` on the DataModule. Keep the
-batch structure expected by the LightningModule or supply new evaluation hooks.
+For supervised segmentation and FixMatch, pass your `SemSegDataset` subclass
+as `dataset_cls`. Training sets `crop_size=chip_size`. Validation and testing
+use `crop_size=None` to read complete rows. Regression uses separate
+`train_dataset_cls` and `eval_dataset_cls` arguments.
+
+## Segmentation calibration
+
+Use the same [threshold calibration workflow](ml.md#calibrate-class-thresholds)
+after supervised or FixMatch training. The saved pipeline uses the selected
+thresholds during prediction.
+
+::: geosave.ml.torch.tasks.segmentation.ThresholdCalibrator
+    options:
+      heading_level: 3
+
+::: geosave.ml.torch.tasks.segmentation.iou
+    options:
+      heading_level: 3
+
+::: geosave.ml.torch.tasks.segmentation.f1
+    options:
+      heading_level: 3
 
 ## segmentation/supervised
 
@@ -54,12 +75,17 @@ module to the class count. The module and DataModule must agree on
 
 | Training batch | Shape for one date |
 | --- | --- |
-| `pixels` | Named inputs, each `(batch, band, y, x)` |
-| `context` | Named tensors such as location or date |
+| `images` | TensorDict of named GeoTensors, each with a tensor shaped `(batch, band, y, x)` |
 | `target` | Integer IDs `(batch, y, x)` |
 | Model result | Floating logits `(batch, class, y, x)` |
 
-The default datasets are [`RandomSemSegDataset`](#geosave.ml.torch.tasks.segmentation.supervised.RandomSemSegDataset) and [`SemSegDataset`](#geosave.ml.torch.tasks.segmentation.supervised.SemSegDataset).
+All labelled splits use [`SemSegDataset`](#geosave.ml.torch.tasks.segmentation.supervised.SemSegDataset).
+Training sets `crop_size=chip_size` to sample one aligned window before collation.
+Prepare each row on a common grid. Models receive named GeoTensors
+during training and pipeline inference.
+Validation and testing load one row at a time. `batch_size` limits the
+number of chips per forward pass. The complete row, target, chip batch
+and merged logits must fit in device memory.
 After augmentation each training batch needs at least one labelled pixel.
 Loss and metrics ignore nodata. Validation and test use merged logits.
 
@@ -183,16 +209,6 @@ Use `RegressionModule` and `RegressionDataModule` from this package for
 Read the [result](ml.md#regression) from `output.estimates["height"]`.
 
 ::: geosave.ml.torch.tasks.regression.supervised
-    options:
-      show_root_heading: false
-      show_submodules: false
-      heading_level: 3
-
-## regression/mean_teacher
-
-These classes are placeholders and raise `NotImplementedError`.
-
-::: geosave.ml.torch.tasks.regression.mean_teacher
     options:
       show_root_heading: false
       show_submodules: false

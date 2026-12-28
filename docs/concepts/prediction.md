@@ -38,6 +38,6 @@ The task determines what a prediction represents. An image classifier
 returns one class per group of observations. A dense model predicts at
 each pixel. See [output types and shapes](../reference/ml.md#task-outputs).
 
-Inspect a result in memory or call its [publication method](../guides/pipeline.md#publish-the-result)
+Inspect a result in memory or [write its fields](../guides/pipeline.md#publish-the-result)
 to save it. The same pipeline can produce many results with different
 inputs and execution settings.

@@ -15,7 +15,7 @@ Examples:
 
 from collections.abc import Hashable, Iterable, Mapping
 from os import PathLike
-from typing import TYPE_CHECKING, Self, overload
+from typing import TYPE_CHECKING, Literal, NotRequired, Self, TypedDict, overload
 
 import geopandas as gpd
 import xarray as xr
@@ -30,21 +30,24 @@ from upath.types.storage_options import (
     S3StorageOptions,
 )
 
-from geosave.geodata.raster.sampling.typing import ChippingOptions, TemporalOptions
+from geosave.utils.timespan import SomeTimespan
 
 __all__ = [
     "ChippingOptions",
     "DataArray",
     "DataTree",
     "Dataset",
+    "Freq",
     "GeoDataFrame",
     "NamedRasters",
     "Raster",
     "RasterLike",
+    "SomeTimespan",
     "StorageOptions",
     "TemporalOptions",
     "URLPath",
 ]
+
 
 type StorageOptions = (
     S3StorageOptions
@@ -67,24 +70,102 @@ type NamedRasters = Mapping[str, Raster]
 """Rasters keyed by name, as pipeline stages pass them, such as `{"s2": ..., "s1": ...}`."""
 
 type RasterLike = Raster | xr.DataTree | NamedRasters
-"""One input for temporal grouping or cropping, either a raster, a raster tree, or named rasters."""
+"""A raster, a raster tree or a mapping of named rasters."""
+
+type RGB = tuple[int, int, int]
+type ColorMap = dict[int, RGB] | dict[int, str]
+"""Class IDs mapped to RGB triples or hex colours."""
+
+type Freq = Literal["D", "W", "MS", "ME", "QS", "QE", "YS", "YE"] | str
+"""A pandas offset alias for grouping raster observations."""
+
+
+class TemporalOptions(TypedDict, total=False):
+    freq: Freq
+    size: int
+    stride: int
+    keep: Literal["first", "last"]
+    missing: Literal["skip", "raise"]
+
+
+type Reducer = Literal[
+    "mean", "median", "sum", "min", "max", "std", "var", "first", "last"
+]
+"""How a composite reduces the observations of one interval."""
+
+type Interpolation = Literal["linear", "nearest"]
+"""How a composite fills gaps between intervals."""
+
+type Resampling = Literal[
+    "nearest",
+    "bilinear",
+    "cubic",
+    "cubic_spline",
+    "lanczos",
+    "average",
+    "mode",
+    "max",
+    "min",
+    "med",
+    "q1",
+    "q3",
+    "sum",
+    "rms",
+]
+"""GDAL resampling methods accepted when reprojecting."""
+
+type Padding = Literal["constant", "edge", "reflect", "wrap"]
+
+type MergeWindow = Literal[
+    "boxcar",
+    "triang",
+    "blackman",
+    "hamming",
+    "hann",
+    "bartlett",
+    "parzen",
+    "bohman",
+    "blackmanharris",
+    "nuttall",
+    "barthann",
+]
+
+
+class ChippingOptions(TypedDict):
+    size: int
+    overlap: NotRequired[int | float]
+    mode: NotRequired[Padding]
+    constant_value: NotRequired[int | float]
+
 
 if TYPE_CHECKING:
-    from geosave.geodata.raster.dataarray import GeoDataArray
-    from geosave.geodata.raster.dataset import GeoDataset
-    from geosave.geodata.raster.datatree import GeoDataTree
+    from geosave.geodata.raster.xarray.dataarray import GSDataArrayAccessor
+    from geosave.geodata.raster.xarray.dataset import GSDatasetAccessor
+    from geosave.geodata.raster.xarray.datatree import GSDataTreeAccessor
     from geosave.geodata.vector.catalog import GeoCatalog
     from geosave.geodata.vector.vector import GeoVector
 
     class DataArray(xr.DataArray):
         """Xarray DataArray carrying GeoSave's `gs` accessor."""
 
-        gs: GeoDataArray
+        gs: GSDataArrayAccessor
+
+        def to_dataset(
+            self,
+            dim: Hashable = None,
+            *,
+            name: Hashable = None,
+            promote_attrs: bool = False,
+        ) -> "Dataset": ...
 
     class Dataset(xr.Dataset):
         """Xarray Dataset carrying GeoSave's `gs` accessor."""
 
-        gs: GeoDataset
+        gs: GSDatasetAccessor
+
+        # xarray's DataVariables is a Mapping of plain DataArrays.
+        @property
+        def data_vars(self) -> Mapping[Hashable, DataArray]: ...  # pyright: ignore[reportIncompatibleMethodOverride]
 
         @overload
         def __getitem__(self, key: Hashable) -> DataArray: ...
@@ -97,12 +178,20 @@ if TYPE_CHECKING:
             self, key: Hashable | Iterable[Hashable]
         ) -> Self | DataArray: ...
 
+        def to_dataarray(
+            self, dim: Hashable = "variable", name: Hashable | None = None
+        ) -> DataArray: ...
+
     class DataTree(xr.DataTree):
         """Xarray DataTree carrying GeoSave's `gs` accessor."""
 
-        gs: GeoDataTree
+        gs: GSDataTreeAccessor
 
         def __getitem__(self, key: str) -> Self | DataArray: ...
+
+        def to_dataset(
+            self, inherit: bool | Literal["all_coords", "indexes"] = True
+        ) -> Dataset: ...
 
     class GeoDataFrame(gpd.GeoDataFrame):
         """GeoPandas GeoDataFrame carrying GeoSave's `gs` and `stac` accessors."""

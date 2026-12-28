@@ -10,7 +10,7 @@ from geopy.geocoders import Nominatim
 from geopy.location import Location
 
 import geosave as gs
-from geosave.geodata.region.geocode import Place, _request_nominatim_address
+from geosave.geodata.region.geocode import Address, _request_places, reverse_geocode
 
 _MENTENG = {
     "display_name": "Menteng, Central Jakarta, Indonesia",
@@ -49,6 +49,7 @@ def nominatim(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
         return [Location(raw["display_name"], (0, 0), raw) for raw in responses]
 
     monkeypatch.setattr(Nominatim, "geocode", geocode)
+    _request_places.cache_clear()
 
     return responses
 
@@ -78,8 +79,19 @@ def test_search_places_without_a_match_is_an_empty_table(
     assert "display_name" in places.columns
 
 
-def test_place_lookup_recovers_after_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
-    point = (-7.98, 112.63)
+def test_editing_a_result_leaves_the_cached_answer_intact(
+    nominatim: list[dict[str, Any]],
+) -> None:
+    nominatim.append(_MENTENG)
+
+    gs.search_places("Menteng")["display_name"] = "changed"
+
+    assert gs.search_places("Menteng")["display_name"][0] == _MENTENG["display_name"]
+
+
+def test_reverse_geocode_raises_offline_and_caches_the_answer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     attempts = 0
 
     def reverse(self: Nominatim, query: tuple[float, float], **kwargs: Any) -> Location:
@@ -87,14 +99,20 @@ def test_place_lookup_recovers_after_timeout(monkeypatch: pytest.MonkeyPatch) ->
         attempts += 1
         if attempts == 1:
             raise GeocoderTimedOut()
-        return Location("Malang", query, {"address": {"city": "Malang"}})
+        names = {"village": "Pujon", "county": "Malang", "country_code": "id"}
+        return Location("Pujon, Malang", query, {"address": names})
 
     monkeypatch.setattr(Nominatim, "reverse", reverse)
-    _request_nominatim_address.cache_clear()
+    reverse_geocode.cache_clear()
     try:
-        assert Place.from_coordinate(*point) is None
-        assert Place.from_coordinate(*point) == Place(city="Malang")
-        assert Place.from_coordinate(*point) == Place(city="Malang")
+        with pytest.raises(GeocoderTimedOut):
+            reverse_geocode(-7.98, 112.63)
+
+        address = Address(
+            "Pujon, Malang", city="Pujon", county="Malang", country_code="id"
+        )
+        assert reverse_geocode(-7.98, 112.63) == address
+        assert reverse_geocode(-7.98, 112.63) == address
         assert attempts == 2
     finally:
-        _request_nominatim_address.cache_clear()
+        reverse_geocode.cache_clear()

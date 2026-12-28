@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from tests.conftest import write_cogs
-
 import os
 import uuid
 from urllib.parse import urlsplit
@@ -13,18 +11,20 @@ import xarray as xr
 from odc.geo.geobox import GeoBox
 from odc.geo.xr import xr_coords
 
+from geosave.geodata.io import storage
 from geosave.geodata.io.gdal_env import configure_gdal
-from geosave.geodata.stac.catalog.table import create_catalog
-from geosave.geodata.utils import storage
+from geosave.geodata.vector.catalog import create_catalog
 from geosave.typing import StorageOptions
+from geosave.utils.timespan import Timespan
 from tests.conftest import build_dataset as build
-from tests.conftest import build_tree
+from tests.conftest import build_tree, write_cogs
 
 
 def flat(paths):
     """Flatten a native raster/group path inventory in its declared order."""
     from collections.abc import Mapping
     from os import PathLike
+
     from upath import UPath
 
     if isinstance(paths, (str, PathLike, UPath)):
@@ -37,35 +37,23 @@ def flat(paths):
 
 
 def raster_item(rasters, *, id, input_datetime, properties=None, collection=None):
-    """Declare fixture assets from known raster objects, without publication."""
-    import pystac
+    """Describe stored files on one Item covering the grids in the fixture."""
     from shapely.geometry import mapping
     from shapely.ops import unary_union
 
-    from geosave.geodata.stac.extensions import classification, eo, projection, raster
+    from geosave.geodata.stac.item import StacItem
 
     footprints = []
     for _, source in rasters.values():
         footprints.append(source.gs.geobox.geographic_extent.geom)
     footprint = unary_union(footprints)
-    entry = pystac.Item(
+    entry = StacItem(
         id, None, None, input_datetime, dict(properties or {}), collection=collection
     )
     entry.geometry = mapping(footprint)
     entry.bbox = list(footprint.bounds)
-    for key, (path, source) in rasters.items():
-        asset = pystac.Asset(str(path), media_type=pystac.MediaType.COG, roles=["data"])
-        entry.add_asset(key, asset)
-        projection.write_asset(asset, source.gs.geobox)
-        bands = []
-        identities = []
-        for variable in source.data_vars.values():
-            band = raster.build_band(variable)
-            classification.write_band(asset, band, variable.gs.flags)
-            bands.append(band)
-            identities.append(eo.build_band(variable))
-        raster.write_asset(asset, bands)
-        eo.write_asset(asset, identities)
+    for key, (path, _) in rasters.items():
+        entry.add_geotiff_asset(key, path)
     return entry
 
 
@@ -86,6 +74,7 @@ def create_file_items(
     from datetime import datetime as DateTime
 
     import pystac
+
     from geosave.geodata.io.openers import open_raster
 
     with ExitStack() as opened:
@@ -93,7 +82,9 @@ def create_file_items(
         paths = files.items() if isinstance(files, Mapping) else enumerate(flat(files))
         for key, path in paths:
             raster = opened.enter_context(open_raster(path))
-            span = raster.gs.timespan or (DateTime(2025, 6, 1), DateTime(2025, 6, 1))
+            span = raster.gs.timespan or Timespan(
+                DateTime(2025, 6, 1), DateTime(2025, 6, 1)
+            )
             group = None if isinstance(files, Mapping) else span
             if not isinstance(files, Mapping):
                 key = (
@@ -109,8 +100,8 @@ def create_file_items(
             for key, (path, raster, span) in assets.items():
                 paths[key] = path
                 spans.append(span)
-            start = min(span[0] for span in spans)
-            end = max(span[1] for span in spans)
+            start = min(span.start for span in spans)
+            end = max(span.end for span in spans)
             if datetime is not None:
                 if isinstance(datetime, tuple):
                     start, end = datetime
@@ -184,6 +175,7 @@ def build_raster(
     crs: str = "EPSG:32749",
     times: int = 0,
     packed: bool = False,
+    nodata: int | None = None,
 ) -> xr.Dataset:
     """Build one raster the way an adapter would.
 
@@ -191,6 +183,7 @@ def build_raster(
         crs: CRS of the two-by-two grid.
         times: Length of the time axis, or 0 for a timeless raster.
         packed: Give each variable CF packing over stored digital numbers.
+        nodata: Override the missing code on both bands.
 
     Returns:
         Raster Dataset holding `red` and `nir` as uint16.
@@ -232,6 +225,9 @@ def build_raster(
                     "_FillValue": np.uint16(0),
                 }
             )
+    if nodata is not None:
+        for name in raw.data_vars:
+            raw[name].gs.nodata = nodata
     return raw
 
 
@@ -335,6 +331,47 @@ def geobox(*, crs: str = "EPSG:32633", shape: tuple[int, int] = (8, 8)) -> GeoBo
 
 
 @pytest.fixture
+def two_grid_items(tmp_path):
+    """Two dates of 10 m reflectance and 20 m classification on one footprint."""
+    import geosave as gs
+
+    grid = geobox(shape=(4, 4))
+    dates = np.array(["2025-06-01", "2025-06-02"], dtype="datetime64[ns]")
+    dims = ("time", "y", "x")
+    pixels = np.arange(1, 33, dtype="uint16").reshape(2, 4, 4)
+    fine = build(
+        {"red": (dims, pixels), "nir": (dims, pixels + 1)},
+        grid,
+        time=dates,
+    ).chunk(time=1)
+    for name in fine.data_vars:
+        fine[name].attrs.update(scale_factor=0.0001, _FillValue=np.uint16(0))
+    fine.red.attrs.update(common_name="red", center_wavelength=0.665, units="1")
+    fine.attrs["license"] = "CC-BY-4.0"
+
+    classes = np.array([[[1, 1], [1, 2]], [[1, 2], [2, 2]]], dtype="uint8")
+    coarse = build({"scl": (dims, classes)}, grid.zoom_out(2), time=dates, nodata=0)
+    coarse.scl.gs.class_map = {1: "land", 2: "water"}
+
+    collection = create_test_collection("optical", description="Optical")
+    items = []
+    for index in range(len(dates)):
+        image = fine.isel(time=index)
+        labels = coarse.isel(time=index)
+        item = gs.stac.StacItem.from_ds(image)
+        item.properties["eo:cloud_cover"] = [24.001125, 40.0][index]
+        item.properties["platform"] = "sentinel-2b"
+        folder = tmp_path / item.id
+        image_path = image.gs.to_cog(folder / "image.tif", compress="DEFLATE")
+        labels_path = labels.gs.to_cog(folder / "scl.tif")
+        item.add_geotiff_asset("image", image_path)
+        item.add_geotiff_asset("scl", labels_path)
+        item.set_collection(collection)
+        items.append(item)
+    return items, fine, coarse
+
+
+@pytest.fixture
 def rows(scene, label, tmp_path):
     saved = write_collection_cogs({"optical": scene, "label": label}, tmp_path / "s0")
     return item_table(saved, prefix="s0")
@@ -421,13 +458,11 @@ def remote(request):
 
 
 def assign_cells(raster, pairs):
-    """Assign one stated start/end pair per time label, as a reader would."""
-    labels = raster.gs.time_coordinate
-    starts = np.array([start for start, _ in pairs], dtype="datetime64[ns]")
-    ends = np.array([end for _, end in pairs], dtype="datetime64[ns]")
+    """Assign one start/end pair per time label."""
+    periods = np.array(pairs, dtype="datetime64[ns]").reshape(*raster.time.shape, 2)
     return raster.assign_coords(
-        start_datetime=(labels.dims, starts.reshape(labels.shape)),
-        end_datetime=(labels.dims, ends.reshape(labels.shape)),
+        start_datetime=(raster.time.dims, periods[..., 0]),
+        end_datetime=(raster.time.dims, periods[..., 1]),
     )
 
 
@@ -449,3 +484,20 @@ def build_dated_raster() -> xr.Dataset:
         raster,
         [("2025-01-01", "2025-01-15"), ("2025-01-15", "2025-02-01")],
     ).chunk(time=1)
+
+
+def build_stac_catalog() -> xr.DataTree:
+    """Two Items of one collection, each with a 10 m and a 20 m asset, plus a timeless DEM."""
+    fine = geobox(shape=(4, 4))
+    coarse = fine.zoom_out(2)
+    nodes = {"s2": xr.Dataset(attrs={"title": "s2"})}
+    for day, value in (("2025-06-01", 1.0), ("2025-06-06", 2.0)):
+        nodes[f"s2/{day}"] = xr.Dataset(coords={"time": np.datetime64(day, "ns")})
+        nodes[f"s2/{day}/B04"] = build(
+            {"B04": (("y", "x"), np.full((4, 4), value))}, fine
+        )
+        nodes[f"s2/{day}/B11"] = build(
+            {"B11": (("y", "x"), np.full((2, 2), value))}, coarse
+        )
+    nodes["dem/cop/height"] = build({"height": (("y", "x"), np.zeros((4, 4)))}, fine)
+    return xr.DataTree.from_dict(nodes)

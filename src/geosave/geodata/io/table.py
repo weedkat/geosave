@@ -2,7 +2,7 @@
 
 import pandas as pd
 
-from geosave.geodata.utils.storage import create_upath
+from geosave.geodata.io.storage import create_upath
 from geosave.typing import StorageOptions, URLPath
 
 CSV_SUFFIXES = (".csv",)

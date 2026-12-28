@@ -29,7 +29,6 @@ nav = [
         { "Geospatial data" = [
             { "Read and write" = "guides/read-write.md" },
             { "Find imagery" = "guides/find-imagery.md" },
-            { "Prepare imagery" = "guides/prepare-imagery.md" },
         ] },
         { "Use a trained pipeline" = "guides/pipeline.md" },
         { "Train and develop" = [
@@ -61,7 +60,6 @@ nav = [
         { "gs.stac" = "reference/stac.md" },
         { "gs.products" = "reference/products.md" },
         { "gs.features" = "reference/features.md" },
-        { "gs.attrs" = "reference/attrs.md" },
         { "geosave.errors" = "reference/errors.md" },
         { "geosave.typing" = "reference/typing.md" },
         { "Pipelines and outputs" = "reference/ml.md" },

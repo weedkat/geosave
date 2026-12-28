@@ -7,14 +7,13 @@ from lightning import LightningDataModule
 from torch.utils.data import DataLoader
 
 import geosave as gs
-from geosave.geodata.products.base import RasterProduct
-from geosave.geodata.utils.datetime import Freq
-from geosave.geodata.utils.storage import create_upath
-from geosave.ml.pipeline.ingestion.raster.base import RasterIngestor
-from geosave.ml.pipeline.preprocessing.raster.base import RasterPreprocessor, RasterStep
-from geosave.ml.torch.models.composition.model import Model
+from geosave.geodata.io.storage import create_upath
+from geosave.geodata.raster.products.base import RasterProduct
+from geosave.ml.pipeline.preprocessing.raster.base import RasterStep
+from geosave.ml.torch.models.module import Module
 from geosave.ml.torch.pipelines.classification import ClassificationPipeline
 from geosave.ml.torch.transforms.augmenter import Augmentation, ImageAugmenter
+from geosave.typing import Freq
 
 from .dataset import ClassificationDataset
 
@@ -25,22 +24,21 @@ if TYPE_CHECKING:
 class ClassificationDataModule(LightningDataModule):
     """Pair whole images with integer class IDs and build the released pipeline.
 
-    Each row holds one temporal group. Prepare images at the intended model
-    size before batching. Spatial augmentation applies to training imagery
-    only. The class ID describes the full group.
+    Each class ID describes one complete temporal group. Spatial augmentation
+    applies to training imagery only. You can build a prediction pipeline
+    with `create_pipeline`. Built-in loading is unavailable because
+    `ClassificationDataset` raises `NotImplementedError` during setup.
 
     Args:
         table: CSV or Parquet table. Image paths are relative to the table.
         raster_columns: Names of the input raster columns.
         target_column: Column containing an integer class ID for each row.
         split_column: Column containing train, val or test.
-        ingestor: Products keyed by raster name, for example
+        products: Products keyed by raster name, for example
             `{"image": gs.products.Sentinel2L2A(bands=["B04", "B08"])}`.
-            Regional prediction uses them to fetch missing rasters. Omit
+            Regional prediction loads each product. Omit
             for supplied rasters only.
         preprocessing: Input preparation shared with the release.
-        preprocessing_outputs: Raster names to keep or a mapping from prepared
-            keys to model keys. Omit to use all prepared rasters.
         temporal_freq: Calendar bucket frequency, daily ("D") by default.
             Use "MS" for calendar months.
         temporal_size: Consecutive buckets per group (default 1). Set to 3 with
@@ -48,8 +46,8 @@ class ClassificationDataModule(LightningDataModule):
         temporal_stride: Buckets between window starts. Defaults to 1.
         temporal_keep: Which observation to keep per raster in each bucket,
             "first" or "last" (default).
-        temporal_missing: Skip windows missing any dated input in any
-            bucket ("skip", default) or raise an error ("raise").
+        temporal_missing: If any time series lacks an observation in a bucket,
+            skip the window ("skip", default) or raise an error ("raise").
             Each labelled row must yield exactly one group.
         class_map: Consecutive IDs from zero mapped to class names.
         augmentations: Training-only Kornia transforms shared across image inputs.
@@ -66,9 +64,8 @@ class ClassificationDataModule(LightningDataModule):
         target_column: str = "target",
         split_column: str = "split",
         # Input preparation
-        ingestor: dict[str, RasterProduct] | None = None,
+        products: dict[str, RasterProduct] | None = None,
         preprocessing: Sequence[RasterStep] | None = None,
-        preprocessing_outputs: list[str] | dict[str, str] | None = None,
         temporal_freq: Freq = "D",
         temporal_size: int = 1,
         temporal_stride: int = 1,
@@ -80,7 +77,6 @@ class ClassificationDataModule(LightningDataModule):
         augmentations: Sequence[Augmentation] | None = None,
         batch_size: int,
         num_workers: int = 0,
-        # Evaluation and prediction
     ) -> None:
         super().__init__()
         self.save_hyperparameters()
@@ -93,13 +89,9 @@ class ClassificationDataModule(LightningDataModule):
         self.num_workers = num_workers
         self.augmenter = ImageAugmenter(augmentations) if augmentations else None
 
-        self.ingestor = RasterIngestor(ingestor) if ingestor else None
+        self.products = products
 
-        if not preprocessing and preprocessing_outputs is None:
-            preprocessing_outputs = raster_columns
-        self.preprocessor = RasterPreprocessor(
-            preprocessing or [], outputs=preprocessing_outputs
-        )
+        self.preprocessing = list(preprocessing or [])
 
         if len(class_map) < 2 or set(class_map) != set(range(len(class_map))):
             raise ValueError(
@@ -113,12 +105,13 @@ class ClassificationDataModule(LightningDataModule):
         self.temporal_keep: Literal["first", "last"] = temporal_keep
         self.temporal_missing: Literal["skip", "raise"] = temporal_missing
 
-    def create_pipeline(self, model: Model) -> ClassificationPipeline:
+    def create_pipeline(self, model: Module) -> ClassificationPipeline:
         """Pair the trained model with the data preparation and task settings."""
         return ClassificationPipeline(
             model,
-            ingestor=self.ingestor,
-            preprocessor=self.preprocessor,
+            products=self.products,
+            source_keys=list(self.raster_columns),
+            preprocessing=self.preprocessing,
             class_map=self.class_map,
             temporal_freq=self.temporal_freq,
             temporal_size=self.temporal_size,
@@ -154,9 +147,7 @@ class ClassificationDataModule(LightningDataModule):
             self.train_dataset = ClassificationDataset(
                 train[self.raster_columns].to_dict("records"),
                 train[self.target_column].tolist(),
-                preprocessor=self.preprocessor,
-                context_readers=module.model.context,
-                ingestor=self.ingestor,
+                preprocessing=self.preprocessing,
             )
 
         if stage in ("fit", "validate"):
@@ -167,9 +158,7 @@ class ClassificationDataModule(LightningDataModule):
             self.val_dataset = ClassificationDataset(
                 val[self.raster_columns].to_dict("records"),
                 val[self.target_column].tolist(),
-                preprocessor=self.preprocessor,
-                context_readers=module.model.context,
-                ingestor=self.ingestor,
+                preprocessing=self.preprocessing,
             )
 
         if stage == "test":
@@ -180,9 +169,7 @@ class ClassificationDataModule(LightningDataModule):
             self.test_dataset = ClassificationDataset(
                 test[self.raster_columns].to_dict("records"),
                 test[self.target_column].tolist(),
-                preprocessor=self.preprocessor,
-                context_readers=module.model.context,
-                ingestor=self.ingestor,
+                preprocessing=self.preprocessing,
             )
 
     def train_dataloader(self) -> DataLoader:
@@ -215,6 +202,15 @@ class ClassificationDataModule(LightningDataModule):
         if self.augmenter is None or self.trainer is None or not self.trainer.training:
             return batch
 
-        pixels, context, target = batch
-        images = self.augmenter(*pixels.values(), data_keys=["input" for _ in pixels])
-        return dict(zip(pixels, images, strict=True)), context, target
+        images, target = batch
+        augmented_tensors = self.augmenter(
+            *(image.tensor for image in images.values()),
+            data_keys=["input" for _ in images.keys()],
+        )
+        augmented = {
+            name: image.replace(tensor=values)
+            for (name, image), values in zip(
+                images.items(), augmented_tensors, strict=True
+            )
+        }
+        return images.replace(augmented), target

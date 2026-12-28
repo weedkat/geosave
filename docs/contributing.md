@@ -90,7 +90,7 @@ uv run panel serve scripts/smoke_explorer.py --show
 For a repeatable comparison before and after a change, run the same map
 without a browser. Each operation reports median Python time in milliseconds
 and total Dask tasks across all repetitions. Compare visible and hidden
-zooms to check whether hidden layers still read pixels.
+zooms to check whether hidden layers still read raster values.
 
 ```bash
 uv run python scripts/measure_explorer_reactivity.py --repeats 5

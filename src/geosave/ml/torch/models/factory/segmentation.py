@@ -2,8 +2,8 @@
 
 from typing import Any
 
-from ..composition.builder import ModelBuilder
-from ..composition.model import Model
+from ..builder import ModelBuilder
+from ..module import Module
 from ..registry import DECODER, ENCODER, HEAD, SEGMENTATION
 
 
@@ -21,7 +21,7 @@ def create_segmentation_model(
     decoder_args: dict[str, Any] | None = None,
     head_args: dict[str, Any] | None = None,
     architecture_args: dict[str, Any] | None = None,
-) -> Model:
+) -> Module:
     """Predict one logit map per class.
 
     Args:
@@ -54,8 +54,7 @@ def create_segmentation_model(
         }
         architecture_args = {**architecture_defaults, **(architecture_args or {})}
 
-        builder.add("model", architecture_cls, **architecture_args)
-        return builder.build()
+        return builder.instantiate(architecture_cls, **architecture_args)
 
     if architecture_args:
         raise ValueError("architecture_args requires architecture")

@@ -8,8 +8,8 @@ from typing import Any
 
 import pandas as pd
 
-from .composition.module import Module
-from .composition.published import read_published_types
+from .module import Module
+from .published import read_published_types
 from .registry import (
     CLASSIFICATION,
     DECODER,
@@ -97,8 +97,9 @@ def list_modules(*, family: str | None = None) -> pd.DataFrame:
         family: Filter by `encoder`, `decoder` or `head`.
 
     Returns:
-        A table indexed by family and registered name. Use `describe_module`
-        for constructor arguments, documentation and possible connections.
+        A table indexed by family and registered name. The `inputs` column
+        lists required keys and `opt_inputs` lists optional keys. Use
+        `describe_module` for constructor arguments and possible connections.
 
     Examples:
         >>> list_modules().loc[("decoder", "unet"), ["inputs", "outputs"]].tolist()
@@ -110,10 +111,17 @@ def list_modules(*, family: str | None = None) -> pd.DataFrame:
         for name, cls in registry.items():
             inputs, outputs = registry.keys_for(name)
             rows.append(
-                (role, name, cls.__name__, ", ".join(inputs), ", ".join(outputs))
+                (
+                    role,
+                    name,
+                    cls.__name__,
+                    ", ".join(inputs),
+                    ", ".join(cls.opt_in_keys),
+                    ", ".join(outputs),
+                )
             )
 
-    columns = pd.Index(["family", "name", "class", "inputs", "outputs"])
+    columns = pd.Index(["family", "name", "class", "inputs", "opt_inputs", "outputs"])
     return pd.DataFrame(rows, columns=columns).set_index(["family", "name"])
 
 
@@ -128,7 +136,8 @@ class ModuleInfo:
         required_args: Constructor parameters without defaults, keyed by name.
         optional_args: Constructor parameters with defaults, keyed by name.
         publishes: Attribute names and types offered to later constructors.
-        inputs: TensorDict keys read during the forward pass.
+        inputs: Required TensorDict keys for the forward pass.
+        opt_inputs: Additional keys that the forward pass accepts when supplied.
         outputs: TensorDict keys written during the forward pass.
         before: Registered names that can supply the input keys.
         after: Registered names that can use the output keys.
@@ -144,6 +153,11 @@ class ModuleInfo:
     outputs: tuple[str, ...]
     before: tuple[str, ...]
     after: tuple[str, ...]
+
+    @property
+    def opt_inputs(self) -> tuple[str, ...]:
+        """Optional forward inputs in positional order."""
+        return self.cls.opt_in_keys
 
     def __repr__(self) -> str:
         summary, _, details = inspect.cleandoc(self.cls.__doc__ or "").partition("\n\n")
@@ -180,6 +194,7 @@ class ModuleInfo:
                 "",
                 "Forward",
                 f"    Inputs     {', '.join(self.inputs) or '—'}",
+                f"    Optional   {', '.join(self.opt_inputs) or '—'}",
                 f"    Outputs    {', '.join(self.outputs) or '—'}",
                 "",
                 "Connections by key",

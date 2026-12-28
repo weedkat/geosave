@@ -1,15 +1,12 @@
 """Prepare reconstruction samples and stable indices for patch masking."""
 
-from collections.abc import Mapping
+from collections.abc import Sequence
 from typing import Literal
 
 from torch.utils.data import Dataset
 
-from geosave.geodata.raster.context.typing import ContextReader
-from geosave.geodata.raster.transform.extent import Padding
-from geosave.geodata.utils.datetime import Freq
-from geosave.ml.pipeline.preprocessing.raster.base import RasterPreprocessor
-from geosave.typing import NamedRasters
+from geosave.ml.pipeline.preprocessing.raster.base import RasterStep
+from geosave.typing import Freq, Padding
 
 
 class MIMDataset(Dataset):
@@ -18,8 +15,7 @@ class MIMDataset(Dataset):
     def __init__(
         self,
         raster_paths: list[dict[str, str]],
-        preprocessor: RasterPreprocessor,
-        context_readers: Mapping[str, ContextReader[NamedRasters]],
+        preprocessing: Sequence[RasterStep],
         *,
         temporal_freq: Freq,
         temporal_size: int,

@@ -75,9 +75,8 @@ from the same method package.
 | Check | Match |
 | --- | --- |
 | Observations | `raster_columns` to table columns. The Dataset opens the files. |
-| Model inputs | [Preprocessing outputs](preprocessing.md#select-or-rename-the-final-rasters) to model keys, bands, units and dtypes. |
+| Model inputs | [Prepared rasters](preprocessing.md#select-or-rename-the-final-rasters) to model keys, bands, units and dtypes. |
 | Targets | [Class IDs or measurement bands](../reference/tasks.md) to the network's output channels. |
-| Regional prediction | Set `ingestor` for the products a release can fetch. Omit it for local inputs only. |
 
 The supervised example uses four bands, two classes and nodata 255.
 The first fit downloads pretrained DINOv3 weights unless cached. For RGB
@@ -86,7 +85,7 @@ and keep that order at prediction time.
 
 [Inspect one row](preprocessing.md#which-keys-change) before training.
 Decode packed data before normalization. If needed, fill missing inputs
-before stacking. A dtype conversion alone preserves raw digital numbers.
+before they reach the model. A dtype conversion alone preserves raw digital numbers.
 
 The optimizer and scheduler use `class_path` and `init_args` too. The
 parser binds the options and leaves the first argument open. At training
@@ -174,9 +173,9 @@ to save the trained model and its prediction settings. Then
 shares the [quickstart notebook’s](../examples/00_quickstart.md)
 model and data setup with SmallCNN, a U-Net decoder, four bands, nine classes and 256-pixel chips.
 The file includes the class remapping and colours from the teaching dataset.
-[Notebook 00](../examples/00_quickstart.md#create-the-pipeline) adds a
-[cloud mask](../reference/ml.md#mask-predictions) after training. The CLI
-recipe leaves prediction masking off.
+[Notebook 00](../examples/00_quickstart.md#create-the-pipeline) adds regional acquisition
+and a [cloud mask](../reference/ml.md#mask-predictions) after training.
+For a CLI checkpoint, [configure these on the pipeline](release.md#configure-regional-prediction) before saving.
 The CLI recipe uses a versioned TensorBoard run and an epoch checkpoint.
 Use that checkpoint for [release](#predict-and-release). The notebook sets a
 fixed run name and resumes from `last.ckpt` until it reaches two total epochs.
@@ -211,7 +210,7 @@ labels = gs.open_raster("training-labels.tif")["label"]
 assert image.gs.geobox == labels.gs.geobox
 
 bands = ["red", "green", "blue", "nir"]
-class_map = labels.gs.flags.class_map
+class_map = labels.gs.class_map
 print(class_map)
 
 Path("pair.csv").write_text(
@@ -221,11 +220,11 @@ Path("pair.csv").write_text(
 ```
 
 The DataModule reads the `image` column, decodes the bands in the order
-above and stacks them into a single model input named `image`. Training draws
+above and passes them to the model as one input named `image`. Training draws
 one random 128 × 128 crop from the image and its matching labels.
 
 ```python
-from geosave.ml import MaskAndScale, SelectBands, Stack
+from geosave.ml import MaskAndScale, SelectBands
 from geosave.ml.torch.tasks.segmentation.supervised import SemSegDataModule
 
 data = SemSegDataModule(
@@ -234,9 +233,8 @@ data = SemSegDataModule(
     class_map=class_map,
     nodata=255,
     preprocessing=[
-        SelectBands(bands, targets=["image"]),
+        SelectBands(bands=bands, targets=["image"]),
         MaskAndScale(targets=["image"]),
-        Stack(inputs=["image"], output="image", dtype="float32"),
     ],
     chip_size=128,
     batch_size=1,
@@ -275,16 +273,17 @@ preparation above and merges the four chip predictions on the original grid.
 
 ```python
 from geosave.ml import AutoPipeline
+from geosave.ml.torch import SegmentationPipeline
 
 pipeline = AutoPipeline.from_training(module, data)
 pipeline.save_pretrained("sample-pipeline")
 
-released = AutoPipeline.from_pretrained("sample-pipeline")
+released = SegmentationPipeline.from_pretrained("sample-pipeline")
 output = released(rasters={"image": image}, device="cpu")
 class_ids = output.class_ids
 
 assert class_ids.gs.geobox == image.gs.geobox
-assert class_ids.gs.flags.class_map == class_map
+assert class_ids.gs.class_map == class_map
 print(class_ids.dims, class_ids.shape)
 ```
 

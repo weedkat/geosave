@@ -17,8 +17,13 @@ from odc.geo.geobox import GeoBox
 
 import geosave as gs
 import geosave.ml.torch.tasks.segmentation.supervised as supervised
-from geosave.ml import AutoPipeline, MaskAndScale, SelectBands, Stack
-from geosave.ml.torch import Model, Module
+from geosave.ml import (
+    AutoPipeline,
+    MaskAndScale,
+    Rename,
+    SelectBands,
+)
+from geosave.ml.torch import Module
 from geosave.ml.torch.pipelines.segmentation import SegmentationPipeline
 from tests.conftest import build_dataset
 
@@ -104,26 +109,17 @@ def build_cli(
             },
             "data": {
                 "table": write_tiles(tmp_path),
-                "ingestor": {
-                    "image": {
-                        "class_path": "geosave.geodata.products.Sentinel2L2A",
-                        "init_args": {"bands": ["B04", "B08"]},
-                    }
-                },
-                "preprocessing_outputs": {"stacked": "image"},
                 "preprocessing": [
                     {
                         "class_path": "SelectBands",
-                        "init_args": {"bands": ["B04", "B08"], "targets": ["image"]},
-                    },
-                    {"class_path": "MaskAndScale", "init_args": {"targets": ["image"]}},
-                    {
-                        "class_path": "Stack",
                         "init_args": {
-                            "output": "stacked",
-                            "inputs": ["image"],
-                            "dtype": "float32",
+                            "bands": ["B04", "B08"],
+                            "targets": ["image"],
                         },
+                    },
+                    {
+                        "class_path": "MaskAndScale",
+                        "init_args": {"targets": ["image"]},
                     },
                 ],
                 "raster_columns": ["image"],
@@ -135,7 +131,6 @@ def build_cli(
                 "chip_size": 32,
                 "chip_overlap": 8,
                 "merge_window": "hann",
-                "temporal_freq": "MS",
                 "batch_size": 2,
                 "num_workers": 0,
                 "augmentations": [
@@ -161,7 +156,16 @@ def build_cli(
 def test_a_trained_model_releases_with_its_stages_and_predicts_as_in_training(
     tmp_path,
 ):
-    cli = build_cli(tmp_path)
+    cli = build_cli(
+        tmp_path,
+        data_args={
+            "temporal_freq": "MS",
+            "temporal_size": 3,
+            "temporal_stride": 2,
+            "temporal_keep": "first",
+            "temporal_missing": "raise",
+        },
+    )
 
     cli.trainer.fit(cli.model, cli.datamodule)
 
@@ -184,7 +188,9 @@ def test_a_trained_model_releases_with_its_stages_and_predicts_as_in_training(
     )
 
     release = tmp_path / "release"
-    AutoPipeline.from_training(module, data).save_pretrained(release)
+    pipeline = data.create_pipeline(module.model)
+    pipeline.products = {"image": gs.products.Sentinel2L2A(bands=["B04", "B08"])}
+    pipeline.save_pretrained(release)
     assert {path.name for path in release.iterdir()} == {
         "config.json",
         "model.safetensors",
@@ -193,13 +199,9 @@ def test_a_trained_model_releases_with_its_stages_and_predicts_as_in_training(
     config = json.loads((release / "config.json").read_text())
     assert config["class_path"] == "geosave.ml.torch.SegmentationPipeline"
     args = config["init_args"]
-    assert args["preprocessor"]["init_args"]["outputs"] == {"stacked": "image"}
-    assert args["model"]["class_path"] == "geosave.ml.torch.Model"
-    assert isinstance(module.model, Model)
-    assert list(args["model"]["init_args"]["modules"]) == list(
-        module.model.config["modules"]
-    )
-    assert args["model"]["init_args"]["selected_out_keys"] == ["logits"]
+    assert isinstance(module.model, Module)
+    assert args["model"] == json.loads(json.dumps(module.model.to_config()))
+    assert args["model"]["selected_out_keys"] == ["logits"]
 
     released = AutoPipeline.from_pretrained(release, local_files_only=True)
     assert isinstance(released, SegmentationPipeline)
@@ -207,29 +209,26 @@ def test_a_trained_model_releases_with_its_stages_and_predicts_as_in_training(
     rasters = {"image": gs.open_raster(tmp_path / "image2.tif")}
     trained = AutoPipeline.from_training(cli.model, cli.datamodule)
     assert isinstance(trained, SegmentationPipeline)
-    assert trained.ingestor is not None
-    ingested = trained.ingestor(rasters=rasters)
-    prepared = trained.preprocessor(ingested.rasters)
-    expected = trained.predict(
-        prepared,
-        device="cpu",
-    )
+    expected = trained(rasters=rasters, device="cpu")
     xr.testing.assert_identical(
         released(rasters=rasters, device="cpu").logits, expected.logits
     )
-    assert isinstance(released.model, Model)
+    assert isinstance(released.model, Module)
     torch.testing.assert_close(
         released.model.state_dict(), cli.model.model.state_dict()
     )
     assert released.temporal_freq == "MS"
+    assert released.temporal_size == 3
+    assert released.temporal_stride == 2
+    assert released.temporal_keep == "first"
+    assert released.temporal_missing == "raise"
     assert released.chip_size == 32
     assert released.chip_overlap == 8
     assert released.merge_window == "hann"
-    assert released.ingestor is not None
-    image = released.ingestor.products["image"]
+    image = released.products["image"]
     assert isinstance(image, gs.products.Sentinel2L2A)
     assert image.bands == ["B04", "B08"]
-    assert isinstance(released.preprocessor.steps[1], MaskAndScale)
+    assert isinstance(released.preprocessing[1], MaskAndScale)
 
 
 def test_testing_scores_merged_logits(tmp_path):
@@ -238,20 +237,6 @@ def test_testing_scores_merged_logits(tmp_path):
     (results,) = cli.trainer.test(cli.model, cli.datamodule)
 
     assert 0.0 <= results["test_iou_macro"] <= 1.0
-
-
-def build_pixel_module(classes=2):
-    model = Model.from_config(
-        {
-            "modules": {
-                "head": {
-                    "class_path": "geosave.ml.torch.models.modules.DenseHead",
-                    "init_args": {"feature_channels": 1, "out_channels": classes},
-                }
-            },
-        }
-    )
-    return supervised.SemSegModule(model, num_classes=2, nodata=255)
 
 
 def test_remapping_every_class_to_nodata_stops_training_before_an_update(tmp_path):
@@ -269,22 +254,14 @@ def test_remapping_every_class_to_nodata_stops_training_before_an_update(tmp_pat
     torch.testing.assert_close(cli.model.model.state_dict(), before, rtol=0, atol=0)
 
 
-def test_the_actual_logit_shape_must_match_the_segmentation_task():
-    module = build_pixel_module(classes=3)
-    with pytest.raises(ValueError, match="logits.*2.*3"):
-        module(feature_map=torch.ones(1, 1, 4, 4))
-
-
 def test_distributed_evaluation_cannot_score_incomplete_local_sources():
-    module = build_pixel_module()
+    model = gs.create_torch_model(
+        "segmentation", encoder="small_cnn", in_channels=2, input_size=32, num_classes=2
+    )
+    module = supervised.SemSegModule(model, num_classes=2, nodata=255)
     module.trainer = SimpleNamespace(world_size=2)  # type: ignore[assignment]
     with pytest.raises(ValueError, match="one process"):
         module.on_test_epoch_start()
-
-
-def test_a_custom_model_needs_named_inputs_before_training():
-    with pytest.raises(TypeError, match="Model"):
-        supervised.SemSegModule(torch.nn.Identity(), num_classes=2, nodata=255)  # type: ignore[arg-type]
 
 
 def test_optimizer_and_scheduler_receive_their_runtime_arguments(tmp_path):
@@ -292,7 +269,7 @@ def test_optimizer_and_scheduler_receive_their_runtime_arguments(tmp_path):
         tmp_path,
         model_args={
             **CHAIN_ARGS,
-            "param_groups": [{"params": "module.encoder.*", "lr": 0.01}],
+            "param_groups": [{"params": "operation.module.encoder.*", "lr": 0.01}],
             "lr_scheduler": {
                 "class_path": "torch.optim.lr_scheduler.StepLR",
                 "init_args": {"step_size": 1, "gamma": 0.5},
@@ -310,11 +287,15 @@ def test_optimizer_and_scheduler_receive_their_runtime_arguments(tmp_path):
 
 
 def test_a_third_party_model_trains_and_releases_with_explicit_names(tmp_path):
-    network = smp.Unet(
-        encoder_name="resnet18", encoder_weights=None, in_channels=2, classes=2
+    args = {
+        "encoder_name": "resnet18",
+        "encoder_weights": None,
+        "in_channels": 2,
+        "classes": 2,
+    }
+    model = Module(
+        smp.Unet(**args), in_keys=["optical"], out_keys=["logits"], init_args=args
     )
-    segmenter = Module.wrap(network, in_keys=["optical"], out_keys=["logits"])
-    model = Model({"net": segmenter})
     module = supervised.SemSegModule(model, num_classes=2, nodata=255)
 
     data = supervised.SemSegDataModule(
@@ -325,12 +306,10 @@ def test_a_third_party_model_trains_and_releases_with_explicit_names(tmp_path):
         remap={0: 0, 1: 1},
         nodata=255,
         class_map={0: "low", 1: "high"},
-        ingestor={"image": gs.products.Sentinel2L2A(bands=["B04", "B08"])},
-        preprocessing_outputs={"image": "optical"},
         preprocessing=[
-            SelectBands(["B04", "B08"], targets=["image"]),
-            MaskAndScale(targets=["image"]),
-            Stack(output="image", inputs=["image"], dtype="float32"),
+            SelectBands(bands=["B04", "B08"]),
+            MaskAndScale(),
+            Rename(mapping={"image": "optical"}),
         ],
         chip_size=32,
         chip_overlap=8,
@@ -358,7 +337,7 @@ def test_a_third_party_model_trains_and_releases_with_explicit_names(tmp_path):
     trainer.save_checkpoint(checkpoint, weights_only=True)
     restored = supervised.SemSegModule.load_from_checkpoint(
         checkpoint,
-        model=Model.from_config(model.config),
+        model=Module.from_config(model.config),
         weights_only=False,
     )
     torch.testing.assert_close(restored.model.state_dict(), module.model.state_dict())
@@ -369,16 +348,49 @@ def test_a_third_party_model_trains_and_releases_with_explicit_names(tmp_path):
     pipeline.save_pretrained(release)
     loaded = AutoPipeline.from_pretrained(release, local_files_only=True)
     assert isinstance(loaded, SegmentationPipeline)
-    assert isinstance(loaded.model, Model)
-    assert isinstance(loaded.model["net"], Module)
-    assert loaded.preprocessor.outputs == {"image": "optical"}
-    assert list(loaded.raster_sources) == ["image"]
-    assert loaded.ingestor is not None
-    assert loaded.ingestor.products["image"].bands == ["B04", "B08"]
+    assert isinstance(loaded.model, Module)
+    assert loaded.model.to_config() == model.to_config()
+    assert isinstance(loaded.preprocessing[-1], Rename)
+    assert loaded.preprocessing[-1].mapping == {"image": "optical"}
+    assert loaded.products == {}
+    assert loaded.source_keys == ["image"]
     xr.testing.assert_identical(
         loaded(rasters=rasters, device="cpu").class_ids,
         pipeline(rasters=rasters, device="cpu").class_ids,
     )
+
+
+class ConstantTargetDataset(supervised.SemSegDataset):
+    def open_target(self, path: str) -> xr.DataArray:
+        return xr.full_like(super().open_target(path), 1)
+
+
+def test_custom_dataset_reads_crops_for_training_and_full_evaluation_rows(tmp_path):
+    data = supervised.SemSegDataModule(
+        write_tiles(tmp_path),
+        dataset_cls=ConstantTargetDataset,
+        raster_columns=["image"],
+        class_map={0: "low", 1: "high"},
+        nodata=255,
+        chip_size=32,
+        batch_size=2,
+    )
+    model = gs.create_torch_model(
+        "segmentation", encoder="small_cnn", in_channels=2, input_size=32, num_classes=2
+    )
+    module = supervised.SemSegModule(model, num_classes=2, nodata=255)
+    data.trainer = SimpleNamespace(lightning_module=module)  # type: ignore[assignment]
+
+    data.setup("fit")
+    data.setup("test")
+    for loader, size in [
+        (data.train_dataloader(), 32),
+        (data.val_dataloader(), 36),
+        (data.test_dataloader(), 44),
+    ]:
+        images, target = next(iter(loader))
+        assert images["image"].tensor.shape[-2:] == target.shape[-2:] == (size, size)
+        assert (target == 1).all()
 
 
 def test_prediction_mask_stays_out_of_training_and_survives_release(tmp_path):
@@ -392,13 +404,7 @@ def test_prediction_mask_stays_out_of_training_and_survives_release(tmp_path):
         nodata=255,
         chip_size=32,
         batch_size=2,
-        preprocessing=[
-            ClassMask(source="image", band="B04", values=[0], output="invalid"),
-            MaskAndScale(targets=["image"]),
-            Stack(inputs=["image"], output="stacked", dtype="float32"),
-        ],
-        preprocessing_outputs={"stacked": "image", "invalid": "clouds"},
-        mask="clouds",
+        preprocessing=[MaskAndScale()],
     )
     model = gs.create_torch_model(
         "segmentation", encoder="small_cnn", in_channels=2, input_size=32, num_classes=2
@@ -406,11 +412,17 @@ def test_prediction_mask_stays_out_of_training_and_survives_release(tmp_path):
     module = supervised.SemSegModule(model, num_classes=2, nodata=255)
     data.trainer = SimpleNamespace(lightning_module=module)  # type: ignore[assignment]
     data.setup("fit")
-    assert set(data.train_dataset[0][0]) == {"image"}
-    assert set(data.val_dataset[0][0]) == {"image"}
+    assert set(data.train_dataset[0][0].keys()) == {"image"}
+    assert set(data.val_dataset[0][0].keys()) == {"image"}
 
     release = tmp_path / "release"
-    data.create_pipeline(model).save_pretrained(release)
+    pipeline = data.create_pipeline(model)
+    pipeline.preprocessing = [
+        ClassMask(source="image", band="B04", values=[0], output="clouds"),
+        *data.preprocessing,
+    ]
+    pipeline.mask = "clouds"
+    pipeline.save_pretrained(release)
     pipeline = SegmentationPipeline.from_pretrained(release)
     scene = gs.open_raster(tmp_path / "image0.tif")
     scene["B04"] = xr.zeros_like(scene.B04)

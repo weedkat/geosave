@@ -6,7 +6,6 @@ to change the raster width and height in pixels (default 2048).
 
 import os
 import weakref
-from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import dask.array as da
@@ -39,15 +38,16 @@ def create_explorer() -> gs.Explorer:
         },
         coords=xr_coords(grid),
     ).astype("float32")
-    raster = raster.gs.write_rgb("red", "green", "blue")
+    raster.gs.rgb = ("red", "green", "blue")
 
     raster = raster.assign_coords(time=np.datetime64("2024-01-01"))
-    items = (
-        raster.gs.to_array()
-        .rename("image")
-        .gs.publish_items(Path(directory.name), id_template="COG")
+    item = gs.stac.StacItem.from_da(
+        raster.to_dataarray("band"),
+        key="image",
+        format_id="COG",
+        save_to=directory.name,
     )
-    catalog = gs.stac.create_catalog(items)
+    catalog = gs.stac.create_catalog([item])
     catalog["quality"] = 90
     fields = gpd.GeoDataFrame(
         {"crop": ["rice", "palm"], "area": [2.0, 5.0]},
@@ -64,10 +64,8 @@ def create_explorer() -> gs.Explorer:
 
     cover = (((x // 128) + (y // 128)) % 3).astype("uint8")
     labels = xr.DataArray(cover, dims=("y", "x"), coords=xr_coords(grid), name="cover")
-    labels = labels.gs.write_flags(
-        {0: "Water", 1: "Trees", 2: "Crops"},
-        {0: "#419bdf", 1: "#397d49", 2: "#e49635"},
-    )
+    labels.gs.class_map = {0: "Water", 1: "Trees", 2: "Crops"}
+    labels.gs.color_map = {0: "#419bdf", 1: "#397d49", 2: "#e49635"}
     classified = RasterLayer(labels, name="Land cover", alpha=0.8)
     classified.visible = False
     viewer.add(classified)

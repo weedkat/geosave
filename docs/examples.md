@@ -13,7 +13,7 @@ inputs or interact with a map.
 **[00 · Train and map land cover](examples/00_quickstart.md)**
 
 Follow a Sentinel-2 tile from annotations to a released segmentation pipeline.
-Compare training curves and optionally [calibrate class thresholds](examples/00_quickstart.md#calibrate-class-thresholds).
+Compare training curves and save the pipeline.
 
 </div>
 

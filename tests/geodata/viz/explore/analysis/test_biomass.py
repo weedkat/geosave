@@ -20,7 +20,7 @@ def test_coverage_includes_unmapped_area_and_mean_keeps_valid_zero():
     district = gpd.GeoDataFrame(
         geometry=[box(499950, 9260000, 500150, 9260200)], crs=32748
     )
-    result = measure_biomass(raw.gs.mask_and_scale(), district.to_crs(4326))
+    result = measure_biomass(raw.where(raw != -9999), district.to_crs(4326))
 
     assert result.polygon_ha == pytest.approx(4.0)
     assert result.observed_ha == pytest.approx(2.0)

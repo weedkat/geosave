@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from geosave.ml.torch.tasks.classification.supervised import ClassificationDataModule
+from tests.ml.torch.tasks.conftest import image_batch
 
 
 def test_augmentation_flips_both_sensors_and_preserves_class_ids():
@@ -19,15 +20,14 @@ def test_augmentation_flips_both_sensors_and_preserves_class_ids():
     )
     data.trainer = SimpleNamespace(training=True)  # type: ignore[assignment]
     image = torch.arange(24.0).reshape(2, 1, 3, 4)
-    pixels = {"s1": image, "s2": image + 1}
-    context = {"day": torch.tensor([[1], [32]])}
+    inputs = image_batch(s1=image, s2=image + 1)
     target = torch.tensor([1, 0])
 
-    images, dates, classes = data.on_after_batch_transfer((pixels, context, target), 0)
+    images, classes = data.on_after_batch_transfer((inputs, target), 0)
 
-    torch.testing.assert_close(images["s1"], image.flip(-1))
-    torch.testing.assert_close(images["s2"], (image + 1).flip(-1))
-    assert dates is context
+    torch.testing.assert_close(images["s1"].tensor, image.flip(-1))
+    torch.testing.assert_close(images["s2"].tensor, (image + 1).flip(-1))
+    torch.testing.assert_close(images["s1"].transform, inputs["s1"].transform)
     torch.testing.assert_close(classes, target)
 
 

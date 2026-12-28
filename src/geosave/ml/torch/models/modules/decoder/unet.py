@@ -3,10 +3,10 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from tensordict.nn import dispatch
+from tensordict import TensorDictBase
 
-from geosave.ml.torch.models.composition.module import Module
-from geosave.ml.torch.models.composition.published import Published
+from geosave.ml.torch.models.module import Module
+from geosave.ml.torch.models.published import Published
 from geosave.ml.torch.models.registry import DECODER
 
 
@@ -248,10 +248,10 @@ class Unet(Module):
 
         self.feature_channels = decoder_channels[-1]
 
-    @dispatch(auto_batch_size=False)
-    def forward(self, tensordict):
+    def forward(self, pyramid: TensorDictBase | list[torch.Tensor]) -> torch.Tensor:
         """Fuse a multi-scale pyramid into a single dense feature map."""
-        pyramid = tensordict["pyramid"].to_pytree()
+        if isinstance(pyramid, TensorDictBase):
+            pyramid = pyramid.to_pytree()
 
         # For 224 × 224 inputs, the adapter aligns ViT or CNN maps to four grids.
         # Grid side       7 → 14 → 28 → 56 → 112
@@ -267,7 +267,4 @@ class Unet(Module):
             skip = levels[len(levels) - 2 - i]
             x = block(x, skip)
 
-        tensordict["feature_map"] = self.final_up(
-            x, skip=None
-        )  # (B, decoder_channels[-1], 2H, 2W)
-        return tensordict
+        return self.final_up(x, skip=None)

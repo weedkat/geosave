@@ -1,12 +1,13 @@
 from typing import cast
 
 import timm
+import torch
 from tensordict import TensorDict
-from tensordict.nn import dispatch
 from timm.models.eva import Eva
 
-from geosave.ml.torch.models.composition.module import Module
-from geosave.ml.torch.models.composition.published import Published
+from geosave.geodata.raster.torch.geotensor import GeoTensor
+from geosave.ml.torch.models.module import Module
+from geosave.ml.torch.models.published import Published
 from geosave.ml.torch.models.registry import ENCODER
 
 # Sample each model's block depth at even quarters.
@@ -176,10 +177,10 @@ class DINOv3(BaseDINOv3):
         # DistributedDataParallel refuses.
         self.model.prune_intermediate_layers(self.out_indices, prune_norm=True)
 
-    @dispatch(auto_batch_size=False)
-    def forward(self, tensordict):
+    def forward(self, image: torch.Tensor | GeoTensor) -> tuple[TensorDict, TensorDict]:
         """Extract spatial features and prefix tokens from selected ViT blocks."""
-        image = tensordict["image"]
+        if isinstance(image, GeoTensor):
+            image = image.tensor
 
         # DINOv3 Small with 224 × 224 images and 16 × 16 patches, per block
         # [B, 201, 384] = [CLS | 4 registers | 196 patches]
@@ -196,13 +197,10 @@ class DINOv3(BaseDINOv3):
         )
 
         pyramid, prefix_tokens = zip(*pairs)
-        tensordict["pyramid"] = TensorDict.from_pytree(
-            pyramid, batch_size=image.shape[:1]
+        return (
+            TensorDict.from_pytree(pyramid, batch_size=image.shape[:1]),
+            TensorDict.from_pytree(prefix_tokens, batch_size=image.shape[:1]),
         )
-        tensordict["prefix_tokens"] = TensorDict.from_pytree(
-            prefix_tokens, batch_size=image.shape[:1]
-        )
-        return tensordict
 
 
 @ENCODER.register("dinov3_embedding")
@@ -250,12 +248,12 @@ class DINOv3Embedding(BaseDINOv3):
         )
         self.embedding_channels = int(self.model.num_features)
 
-    @dispatch(auto_batch_size=False)
-    def forward(self, tensordict):
+    def forward(self, image: torch.Tensor | GeoTensor) -> torch.Tensor:
         """Return each image's pooled embedding."""
-        image = tensordict["image"]
+        if isinstance(image, GeoTensor):
+            image = image.tensor
+
         # DINOv3 Small, 224 × 224 input, one embedding per image
         # [B, 201, 384] → [B, 384] via the backbone's pooling head
         tokens = self.model.forward_features(image)
-        tensordict["embedding"] = self.model.forward_head(tokens, pre_logits=True)
-        return tensordict
+        return self.model.forward_head(tokens, pre_logits=True)

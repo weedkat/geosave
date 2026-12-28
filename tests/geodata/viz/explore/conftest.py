@@ -1,14 +1,14 @@
-from tests.conftest import write_cogs
 import geopandas as gpd
 import numpy as np
 import pytest
 import xarray as xr
 from shapely.geometry import Point, box
 
-from geosave.geodata.stac.catalog.table import create_catalog
-from tests.conftest import build_dataset, build_dataset as build_raster
-from tests.geodata.viz.conftest import ORIGIN, create_grid
+from geosave.geodata.vector.catalog import create_catalog
+from tests.conftest import build_dataset, write_cogs
+from tests.conftest import build_dataset as build_raster
 from tests.geodata.conftest import create_file_items, create_test_collection
+from tests.geodata.viz.conftest import ORIGIN, create_grid
 
 
 @pytest.fixture(autouse=True)
@@ -35,10 +35,10 @@ def scene() -> xr.Dataset:
         create_grid(),
     )
     raster["cover"] = (("y", "x"), (values > 0.5).astype("uint8"))
-    raster = raster.gs.write_flags(
-        {0: "water", 1: "trees"}, {0: "#419bdf", 1: "#397d49"}, target=["cover"]
-    )
-    return raster.gs.write_rgb("B04", "B03", "B02")
+    raster.cover.gs.class_map = {0: "water", 1: "trees"}
+    raster.cover.gs.color_map = {0: "#419bdf", 1: "#397d49"}
+    raster.gs.rgb = ("B04", "B03", "B02")
+    return raster
 
 
 @pytest.fixture
@@ -92,7 +92,7 @@ def rgb_catalog(scene: xr.Dataset, tmp_path):
         time=np.datetime64("2024-03-05"),
     )
     for colour in ("red", "green", "blue"):
-        image[colour] = image[colour].gs.write_spectral(colour)
+        image[colour] = image[colour].assign_attrs(common_name=colour)
 
     files = write_cogs(image, tmp_path, format_paths="rgb.tif")
     collection = create_test_collection("rgb", description="Browser RGB fixture")

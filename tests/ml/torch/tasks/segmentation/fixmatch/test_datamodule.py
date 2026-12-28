@@ -40,28 +40,29 @@ def build_data(strong_augmentations):
 def test_views_share_the_same_pixels_and_context_before_adding_noise():
     data = build_data([K.RandomGaussianNoise(std=0.1, p=1.0)])
     data.trainer = SimpleNamespace(training=True)  # type: ignore[assignment]
-    pixels, context, target = build_batch()
-    image = pixels["image"]
-    sensors = {"s1": image, "s2": image + 10}
+    images, target = build_batch()
+    image = images["image"]
+    sensors = {"s1": image, "s2": image.replace(tensor=image.tensor + 10)}
     batch = {
-        "labeled": (pixels, context, target),
-        "unlabeled": (sensors, context),
+        "labeled": (images, target),
+        "unlabeled": sensors,
     }
 
     result = data.on_after_batch_transfer(batch, 0)
-    labeled, _, labels = result["labeled"]
-    torch.testing.assert_close(labeled["image"], image.flip(-1))
+    labeled, labels = result["labeled"]
+    torch.testing.assert_close(labeled["image"].tensor, image.tensor.flip(-1))
     torch.testing.assert_close(labels, target.flip(-1))
 
     weak = result["unlabeled"]["weak"]
     strong = result["unlabeled"]["strong"]
     for name, sensor in sensors.items():
-        torch.testing.assert_close(weak[name], sensor.flip(-1))
-        assert not torch.equal(strong[name], weak[name])
-        torch.testing.assert_close(strong[name], weak[name], atol=1.0, rtol=0.0)
-    for name, value in context.items():
-        assert weak[name] is value
-        assert strong[name] is value
+        torch.testing.assert_close(weak[name].tensor, sensor.tensor.flip(-1))
+        assert not torch.equal(strong[name].tensor, weak[name].tensor)
+        torch.testing.assert_close(
+            strong[name].tensor, weak[name].tensor, atol=1.0, rtol=0.0
+        )
+        torch.testing.assert_close(weak[name].transform, sensor.transform)
+        torch.testing.assert_close(strong[name].transform, sensor.transform)
 
 
 def test_strong_augmentation_must_preserve_geometry():
@@ -114,6 +115,7 @@ def test_fit_uses_an_imagery_only_table_and_releases_a_segmentation_pipeline(tmp
                     "raster_columns": ["image"],
                     "nodata": 255,
                     "class_map": {0: "low", 1: "high"},
+                    "temporal_freq": "MS",
                     "chip_size": 32,
                     "chip_overlap": 8,
                     "batch_size": 2,
@@ -128,14 +130,6 @@ def test_fit_uses_an_imagery_only_table_and_releases_a_segmentation_pipeline(tmp
                         {
                             "class_path": "geosave.ml.MaskAndScale",
                             "init_args": {"targets": ["image"]},
-                        },
-                        {
-                            "class_path": "geosave.ml.Stack",
-                            "init_args": {
-                                "output": "image",
-                                "inputs": ["image"],
-                                "dtype": "float32",
-                            },
                         },
                     ],
                     "strong_augmentations": [
@@ -160,8 +154,10 @@ def test_fit_uses_an_imagery_only_table_and_releases_a_segmentation_pipeline(tmp
         },
     )
     cli.trainer.fit(cli.model, cli.datamodule)
-    pixels, _ = cli.datamodule.unlabeled_dataset[0]
-    torch.testing.assert_close(pixels["image"][:, 0, 0], torch.tensor([0.2, 0.6]))
+    sample = cli.datamodule.unlabeled_dataset[0]
+    torch.testing.assert_close(
+        sample["image"].tensor[:, 0, 0], torch.tensor([0.2, 0.6])
+    )
 
     metrics = cli.trainer.callback_metrics
     assert torch.isfinite(metrics["val_iou_macro"])
@@ -186,7 +182,10 @@ def test_fit_uses_an_imagery_only_table_and_releases_a_segmentation_pipeline(tmp
     AutoPipeline.from_training(module, data).save_pretrained(release)
     pipeline = AutoPipeline.from_pretrained(release, local_files_only=True)
     scene = gs.open_raster(tmp_path / "image3.tif")
+    dates = np.array(["2025-01-01", "2025-01-15"], dtype="datetime64[ns]")
+    scene = scene.expand_dims(time=dates)
     prediction = pipeline(rasters={"image": scene}, device="cpu").class_ids
     assert prediction is not None
+    assert prediction.sizes["time"] == 1
     assert prediction.gs.geobox == scene.gs.geobox
-    assert prediction.gs.flags.class_map == {0: "low", 1: "high"}
+    assert prediction.gs.class_map == {0: "low", 1: "high"}

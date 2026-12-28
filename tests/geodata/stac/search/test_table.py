@@ -10,8 +10,8 @@ import pytest
 
 from geosave.errors import CollectionNotFoundError
 from geosave.geodata.stac import StacQuery
-from geosave.geodata.stac.catalog.table import create_catalog
 from geosave.geodata.stac.search.table import StacTable
+from geosave.geodata.vector.catalog import create_catalog
 from tests.conftest import write_cogs
 from tests.geodata.conftest import create_file_items, create_test_collection
 
@@ -89,8 +89,7 @@ def test_a_table_states_its_collections(catalog) -> None:
 
 def test_a_source_loads_from_a_table(catalog, scene) -> None:
     folder, _ = catalog
-    from geosave.geodata.products.stac.load import load_dataset
-    from geosave.geodata.products.stac.stamps import stamp_collection
+    from geosave.geodata.stac.load import load_dataset
 
     client = StacTable(str(folder))
     items = client.search_items(
@@ -98,7 +97,6 @@ def test_a_source_loads_from_a_table(catalog, scene) -> None:
     )
     loaded = load_dataset(
         items,
-        stamps=(stamp_collection,),
         geobox=scene.gs.geobox,
         bands=["red", "nir"],
         groupby="time",
@@ -108,7 +106,6 @@ def test_a_source_loads_from_a_table(catalog, scene) -> None:
     # odc-stac masks the file's fill value; every stored reading comes back.
     stored = scene.red.values != 0
     np.testing.assert_array_equal(loaded.red.values[stored], scene.red.values[stored])
-    assert loaded.gs.stac_collection.license == "CC-BY-4.0"
 
 
 def test_search_returns_an_item_table(scene, tmp_path) -> None:

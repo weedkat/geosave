@@ -11,10 +11,10 @@ def test_products_load_on_demand_without_ml():
 
         import geosave as gs
 
-        assert "geosave.geodata.products" not in sys.modules
+        assert "geosave.geodata.raster.products" not in sys.modules
         assert "odc.stac" not in sys.modules
 
-        optical = gs.products.Sentinel2L2A(bands=["B04"], provider=gs.products.Sentinel2Provider.element84)
+        optical = gs.products.Sentinel2L2A(bands=["B04"], provider="element84")
         radar = gs.products.Sentinel1RTC(bands=["VV"])
 
         assert optical.collection == "sentinel-2-c1-l2a"

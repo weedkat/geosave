@@ -7,24 +7,25 @@ import rasterio
 import torch
 import xarray as xr
 from rasterio.errors import NotGeoreferencedWarning
-from tensordict import TensorDictBase
-from tensordict.nn import dispatch
 from torch import nn
 
 import geosave as gs
-from geosave.errors import RasterValidationError
 from geosave.ml import (
     ClassMask,
     Composite,
-    RasterIngestor,
-    RasterPreprocessor,
+    Rename,
     SCLCloudMask,
+    SelectBand,
     SelectBands,
-    Stack,
+    preprocess_rasters,
 )
-from geosave.ml.pipeline.prediction.segmentation import SegmentationOutput
-from geosave.ml.torch import Model, Module, SegmentationPipeline
-from tests.geodata.raster.sampling.conftest import build_scene
+from geosave.ml.torch import (
+    ModelBuilder,
+    Module,
+    SegmentationOutput,
+    SegmentationPipeline,
+)
+from tests.geodata.raster.scene import build_scene
 from tests.ml.torch.pipelines.conftest import RUN, open_prepared
 
 BINARY_CLASSES = {0: "water", 1: "trees"}
@@ -55,22 +56,15 @@ def test_colours_must_name_classes_in_the_legend():
         )
 
 
-def build_model(classes: int) -> Model:
-    return Model.from_config(
-        {
-            "modules": {
-                "encoder": {
-                    "class_path": "geosave.ml.torch.models.modules.SmallCNN",
-                    "init_args": {"in_channels": 4, "input_size": 64},
-                },
-                "decoder": {"class_path": "geosave.ml.torch.models.modules.Unet"},
-                "head": {
-                    "class_path": "geosave.ml.torch.models.modules.DenseHead",
-                    "init_args": {"out_channels": classes},
-                },
-            },
-            "selected_out_keys": ["logits"],
-        }
+def build_model(classes: int) -> Module:
+    from geosave.ml.torch.models.modules import SmallCNN, Unet, DenseHead
+
+    return (
+        ModelBuilder()
+        .add("encoder", SmallCNN, in_channels=4, input_size=64)
+        .add("decoder", Unet)
+        .add("head", DenseHead, out_channels=classes)
+        .build()
     )
 
 
@@ -96,11 +90,11 @@ def test_predicted_class_ids_cover_the_source_grid_and_carry_the_legend():
     assert class_ids.gs.geobox == prepared["image"].gs.geobox
     assert class_ids.dtype == np.uint8
     assert class_ids.gs.nodata == 255
-    assert class_ids.gs.flags.class_map == CLASS_MAP
+    assert class_ids.gs.class_map == CLASS_MAP
     assert set(np.unique(class_ids.values)) <= {0, 1, 2, 255}
 
 
-def test_a_picture_without_a_crs_is_predicted_and_written_but_not_published(
+def test_a_picture_without_a_crs_can_be_predicted_and_written(
     tmp_path,
 ):
     pixels = np.random.default_rng(0).integers(0, 255, (4, 70, 90), dtype="uint8")
@@ -118,7 +112,6 @@ def test_a_picture_without_a_crs_is_predicted_and_written_but_not_published(
     with pytest.warns(NotGeoreferencedWarning):
         image = gs.open_raster(tmp_path / "picture.png")
 
-    # A date, so publication reaches the missing CRS.
     image = image.expand_dims(time=[np.datetime64("2025-06-01")])
 
     pipeline = SegmentationPipeline(
@@ -127,9 +120,6 @@ def test_a_picture_without_a_crs_is_predicted_and_written_but_not_published(
         chip_size=64,
         chip_overlap=16,
         nodata=255,
-        preprocessor=RasterPreprocessor(
-            [Stack(output="image", inputs=["image"], dtype="float32")]
-        ),
     )
     data = pipeline(rasters={"image": image}, **RUN)
 
@@ -143,9 +133,6 @@ def test_a_picture_without_a_crs_is_predicted_and_written_but_not_published(
 
     with gs.open_raster(path) as written:
         assert written.gs.geobox == image.gs.geobox
-
-    with pytest.raises(RasterValidationError, match="assign_crs"):
-        data.publish(tmp_path / "maps")
 
 
 def create_logits(probabilities: list[list[float]]) -> xr.DataArray:
@@ -228,25 +215,21 @@ class BandLogits(Module):
         self.scale = nn.Parameter(torch.ones(1))
         self.images: list[torch.Tensor] = []
 
-    @dispatch(auto_batch_size=False)
-    def forward(self, tensordict: TensorDictBase) -> TensorDictBase:
-        image = tensordict[self.in_keys[0]]
+    def forward(self, image):
+        image = image.tensor
         self.images.append(image.clone())
         if image.ndim == 5:
             image = image.mean(dim=1)
-        tensordict[self.out_keys[0]] = self.scale * image
-        return tensordict
+        return self.scale * image
 
 
 def test_overlap_merges_logits_in_time_order_and_ignores_auxiliary_rasters():
     scene = build_scene(times=pd.to_datetime(["2025-01-01", "2025-01-02"]))
-    image = scene.gs.to_array()
-    data = RasterPreprocessor(outputs=["image"])(
-        {"image": image, "clouds": scene.red >= 0}
-    )
+    image = scene.to_dataarray("band").transpose("time", ...)
+    data = {"image": scene, "clouds": scene.red >= 0}
     head = BandLogits()
     pipeline = SegmentationPipeline(
-        Model({"model": head}),
+        ModelBuilder().add("model", head).build(),
         class_map=BINARY_CLASSES,
         chip_size=6,
         chip_overlap=2,
@@ -274,20 +257,20 @@ def test_segmentation_keeps_cloudy_observations_in_the_monthly_input(tmp_path):
     data = {"s2": scene.assign(SCL=scl)}
     head = BandLogits()
     pipeline = SegmentationPipeline(
-        Model({"model": head}),
+        ModelBuilder().add("model", head).build(),
         class_map={0: "water", 1: "trees"},
         chip_size=10,
         temporal_freq="MS",
         nodata=255,
-        preprocessor=RasterPreprocessor(
-            [
-                SCLCloudMask(source="s2", output="clouds"),
-                SelectBands(["red", "nir"], targets=["s2"]),
-                Composite("MS", "mean", targets=["s2"], mask_sources={"clouds": "s2"}),
-                Stack(inputs=["s2"], output="image"),
-            ],
-            outputs=["image"],
-        ),
+        preprocessing=[
+            SelectBand(source="s2", band="SCL", output="classification"),
+            SCLCloudMask(source="classification", output="clouds"),
+            SelectBands(bands=["red", "nir"], targets=["s2"]),
+            Composite(
+                freq="MS", method="mean", targets=["s2"], mask_sources={"clouds": "s2"}
+            ),
+            Rename(mapping={"s2": "image"}),
+        ],
     )
 
     result = pipeline(
@@ -306,7 +289,9 @@ def test_sdk_product_excludes_clouds_before_predicting_interpolated_pixels():
     scene = build_scene(times=dates)
     requested = scene.gs.region
 
-    class SDKProduct(gs.products.RasterProduct):
+    class SDKProduct:
+        bands = ["red", "nir", "QA"]
+
         def load(self, region, *, geobox=None):
             assert region is requested
             assert self.bands == ["red", "nir", "QA"]
@@ -314,31 +299,28 @@ def test_sdk_product_excludes_clouds_before_predicting_interpolated_pixels():
             return scene.assign(QA=xr.where(cloudy, 32, 0))[self.bands]
 
     head = BandLogits()
-    optical = SDKProduct(bands=["red", "nir", "QA"])
+    optical = SDKProduct()
     monthly = Composite(
-        "MS",
-        "mean",
+        freq="MS",
+        method="mean",
         targets=["optical"],
         mask_sources={"clouds": "optical"},
         exclude=["clouds"],
         interpolation="linear",
     )
     pipeline = SegmentationPipeline(
-        Model({"model": head}),
+        ModelBuilder().add("model", head).build(),
         class_map={0: "water", 1: "trees"},
         chip_size=10,
         temporal_freq="MS",
         nodata=255,
-        ingestor=RasterIngestor({"optical": optical}),
-        preprocessor=RasterPreprocessor(
-            [
-                ClassMask(source="optical", output="clouds", band="QA", values=[32]),
-                SelectBands(["red", "nir"], targets=["optical"]),
-                monthly,
-                Stack(inputs=["optical"], output="image"),
-            ],
-            outputs=["image"],
-        ),
+        products={"optical": optical},
+        preprocessing=[
+            ClassMask(source="optical", output="clouds", band="QA", values=[32]),
+            SelectBands(bands=["red", "nir"], targets=["optical"]),
+            monthly,
+            Rename(mapping={"optical": "image"}),
+        ],
     )
 
     result = pipeline(region=requested, **RUN)
@@ -350,57 +332,29 @@ def test_sdk_product_excludes_clouds_before_predicting_interpolated_pixels():
     np.testing.assert_allclose(result.logits[:, 0, 0, 0], [0, 300 * 31 / 59, 300])
 
 
-def test_publish_confidence_only_preserves_scores_and_masks_uncertain_classes(tmp_path):
+def test_segmentation_maps_write_directly_to_cog(tmp_path):
     pipeline = SegmentationPipeline(
-        build_model(3),
-        class_map=CLASS_MAP,
-        chip_size=64,
-        nodata=255,
-        thresholds=1.0,
+        build_model(3), class_map=CLASS_MAP, chip_size=64, nodata=255, thresholds=1.0
     )
     output = pipeline.predict(open_prepared(), **RUN)
-    expected = output.probabilities.max("band", skipna=False)
 
-    catalog = output.publish(tmp_path, confidence=True)
-    assets = catalog.iloc[0].stac.to_item().assets
-    assert set(assets) == {"class_id", "confidence"}
-    with gs.open_raster(assets["confidence"].href) as raster:
-        np.testing.assert_allclose(raster.confidence, expected[0], atol=1e-6)
-    with gs.open_raster(assets["class_id"].href) as raster:
+    classes = output.class_ids.gs.to_cog(tmp_path / "classes.tif")
+    confidence = output.confidence.gs.to_cog(tmp_path / "confidence.tif")
+
+    with gs.open_raster(classes) as raster:
+        assert raster.gs.geobox == output.logits.gs.geobox
+        assert raster.class_id.gs.nodata == 255
+        assert raster.class_id.gs.class_map == CLASS_MAP
         np.testing.assert_array_equal(raster.class_id, output.class_ids[0])
 
-
-def test_segmentation_publishes_one_probability_band_per_class(tmp_path):
-    pipeline = SegmentationPipeline(
-        build_model(3), class_map=CLASS_MAP, chip_size=64, nodata=255
-    )
-    output = pipeline.predict(
-        open_prepared(),
-        **RUN,
-    )
-    assert output.probabilities is not None and output.confidence is not None
-    assert output.probabilities.dims == ("time", "band", "y", "x")
-
-    assets = (
-        output.publish(tmp_path, confidence=True, probabilities=True)
-        .iloc[0]
-        .stac.to_item()
-        .assets
-    )
-    assert set(assets) == {"class_id", "confidence", "probabilities"}
-    with gs.open_raster(assets["probabilities"].href) as bands:
-        assert list(bands.data_vars) == [
-            "probability_0",
-            "probability_1",
-            "probability_2",
-        ]
-        np.testing.assert_allclose(bands.to_array(), output.probabilities[0])
-    with gs.open_raster(assets["confidence"].href) as raster:
-        np.testing.assert_allclose(raster.confidence, output.confidence[0])
+    with gs.open_raster(confidence) as raster:
+        expected = output.probabilities.max("band", skipna=False)
+        np.testing.assert_allclose(raster.confidence, expected[0], atol=1e-6)
 
 
 def test_calibrated_thresholds_survive_release(tmp_path):
-    from geosave.ml import AutoPipeline, ThresholdCalibrator
+    from geosave.ml import AutoPipeline
+    from geosave.ml.torch.tasks.segmentation import ThresholdCalibrator, iou
 
     pipeline = SegmentationPipeline(
         build_model(3), class_map=CLASS_MAP, chip_size=64, nodata=255
@@ -412,16 +366,14 @@ def test_calibrated_thresholds_survive_release(tmp_path):
     output = pipeline.postprocess(logits.chunk({"x": 2}).expand_dims(time=[0]))
     assert output.class_ids.values.tolist() == [[[255, 255, 1]]]
 
-    calibrator = ThresholdCalibrator(steps=5)
-    calibrator.update(output, xr.DataArray([[0, 1, 255]], dims=("y", "x")))
+    calibrator = ThresholdCalibrator(num_classes=3, ignore_index=255, steps=5)
+    scene_logits = output.logits.isel(time=0).values
+    calibrator.update(scene_logits, np.array([[0, 1, 255]]))
     assert calibrator.compute()[0] == 0.75
-    calibrator.update(
-        output, xr.DataArray([[0, 1, 1]], dims=("y", "x")).chunk({"x": 1})
-    )
-    np.testing.assert_allclose(calibrator.scores.sel(class_id=0), [0.5, 0.5, 0.5, 1, 0])
-    np.testing.assert_allclose(
-        calibrator.scores.sel(class_id=1), [1 / 3, 1 / 3, 1 / 3, 1 / 3, 0]
-    )
+    calibrator.update(scene_logits, np.array([[0, 1, 1]]))
+    scores = iou(calibrator.tp, calibrator.fp, calibrator.fn)
+    np.testing.assert_allclose(scores[0], [0.5, 0.5, 0.5, 1, 0])
+    np.testing.assert_allclose(scores[1], [1 / 3, 1 / 3, 1 / 3, 1 / 3, 0])
 
     pipeline.thresholds = calibrator.compute()
     assert pipeline.thresholds == {0: 0.75, 1: 0.0, 2: 0.5}
@@ -430,10 +382,6 @@ def test_calibrated_thresholds_survive_release(tmp_path):
     assert isinstance(loaded, SegmentationPipeline)
     assert loaded.thresholds == pipeline.thresholds
     assert loaded.postprocess(logits).class_ids.values.tolist() == [[0, 255, 1]]
-
-    calibrator.reset()
-    with pytest.raises(ValueError, match="update"):
-        calibrator.compute()
 
 
 def test_thresholds_validate_class_ids_and_allow_disabling():
@@ -450,21 +398,21 @@ def test_thresholds_validate_class_ids_and_allow_disabling():
 
 
 def test_mask_union_follows_dates_and_excludes_pixels_from_calibration():
-    from geosave.ml import ThresholdCalibrator
+    from geosave.ml.torch.tasks.segmentation import ThresholdCalibrator, iou
 
     scene = build_scene(times=pd.to_datetime(["2025-01-01", "2025-01-02"]))
     clouds = scene.red < 10
     snow = scene.red >= 190
-    image = scene.gs.to_array()
+    image = scene.to_dataarray("band").transpose("time", ...)
     pipeline = SegmentationPipeline(
-        Model({"model": BandLogits()}),
+        ModelBuilder().add("model", BandLogits()).build(),
         class_map=BINARY_CLASSES,
         chip_size=6,
         chip_overlap=2,
         nodata=255,
         mask=["clouds", "snow"],
     )
-    output = pipeline.predict({"image": image, "clouds": clouds, "snow": snow}, **RUN)
+    output = pipeline.predict({"image": scene, "clouds": clouds, "snow": snow}, **RUN)
 
     invalid = clouds | snow
     assert output.logits.chunks is not None
@@ -473,27 +421,28 @@ def test_mask_union_follows_dates_and_excludes_pixels_from_calibration():
     np.testing.assert_array_equal(output.confidence.isnull(), invalid)
     np.testing.assert_array_equal(output.probabilities.isnull().all("band"), invalid)
 
-    calibrator = ThresholdCalibrator()
-    calibrator.update(output, xr.ones_like(scene.red, dtype="int64"))
-    assert calibrator.scores.sel(class_id=1, threshold=0).item() == 1
+    calibrator = ThresholdCalibrator(num_classes=2, ignore_index=255)
+    for scene_logits in output.logits.values:
+        calibrator.update(scene_logits, np.ones_like(scene_logits[0], dtype=np.int64))
+    scores = iou(calibrator.tp, calibrator.fp, calibrator.fn)
+    assert scores[1, 0] == 1
 
 
 def test_only_available_masks_apply_and_model_inputs_remain_required():
     scene = build_scene(times=None)
-    image = scene.gs.to_array()
     pipeline = SegmentationPipeline(
-        Model({"model": BandLogits()}),
+        ModelBuilder().add("model", BandLogits()).build(),
         class_map=BINARY_CLASSES,
         chip_size=10,
         nodata=255,
         mask=["clouds", "snow"],
     )
 
-    unmasked = pipeline(rasters=image, **RUN)
-    np.testing.assert_allclose(unmasked.logits, image)
+    unmasked = pipeline(rasters=scene, **RUN)
+    np.testing.assert_allclose(unmasked.logits, scene.to_dataarray("band"))
 
     snow = scene.red < 10
-    masked = pipeline(rasters={"image": image, "snow": snow}, **RUN)
+    masked = pipeline(rasters={"image": scene, "snow": snow}, **RUN)
     np.testing.assert_array_equal(masked.class_ids, xr.where(snow, 255, 1))
 
     with pytest.raises(KeyError, match="image"):
@@ -503,43 +452,40 @@ def test_only_available_masks_apply_and_model_inputs_remain_required():
 def test_prediction_mask_must_be_boolean_and_on_the_prediction_grid():
     scene = build_scene(times=None)
     pipeline = SegmentationPipeline(
-        Model({"model": BandLogits()}),
+        ModelBuilder().add("model", BandLogits()).build(),
         class_map=BINARY_CLASSES,
         chip_size=10,
         nodata=255,
         mask="clouds",
     )
-    image = scene.gs.to_array()
     with pytest.raises(TypeError, match="boolean"):
-        pipeline.predict({"image": image, "clouds": scene.red}, **RUN)
+        pipeline.predict({"image": scene, "clouds": scene.red}, **RUN)
     with pytest.raises(ValueError, match="prediction grid"):
-        pipeline.predict({"image": image, "clouds": scene.red[:, 1:] > 2}, **RUN)
+        pipeline.predict({"image": scene, "clouds": scene.red[:, 1:] > 2}, **RUN)
 
 
 def test_add_scl_mask_after_training_and_reload_the_pipeline(tmp_path):
     scene = build_scene(times=None)
     scl = scene.assign(SCL=xr.where(scene.red < 10, 9, 4))[["SCL"]]
-    training = RasterPreprocessor(
-        [
-            SelectBands(["red", "nir"], targets=["image"]),
-            Stack(inputs=["image"], output="image"),
-        ]
-    )
+    training = [
+        SelectBands(bands=["red", "nir"], targets=["image"]),
+    ]
     pipeline = SegmentationPipeline(
-        Model({"model": BandLogits()}),
+        ModelBuilder().add("model", BandLogits()).build(),
         class_map=BINARY_CLASSES,
         chip_size=10,
         nodata=255,
-        preprocessor=training,
+        preprocessing=training,
     )
 
-    pipeline.preprocessor = RasterPreprocessor(
-        [SCLCloudMask(scl_source="scl", output="clouds"), *training.steps],
-        outputs=["image", "clouds"],
-    )
+    pipeline.preprocessing = [
+        SelectBand(source="scl", band="SCL", output="classification"),
+        SCLCloudMask(source="classification", output="clouds"),
+        *training,
+    ]
     pipeline.mask = "clouds"
     pipeline.thresholds = {1: 0.6}
-    assert set(training({"image": scene})) == {"image"}
+    assert set(preprocess_rasters({"image": scene}, training)) == {"image"}
 
     rasters = {"image": scene, "scl": scl}
     before = pipeline(rasters=rasters, device="cpu")

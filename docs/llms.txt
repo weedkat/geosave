@@ -15,7 +15,6 @@
 
 - [Read and write](https://raw.githubusercontent.com/weedkat/geosave/main/docs/guides/read-write.md)
 - [Find imagery](https://raw.githubusercontent.com/weedkat/geosave/main/docs/guides/find-imagery.md)
-- [Prepare imagery](https://raw.githubusercontent.com/weedkat/geosave/main/docs/guides/prepare-imagery.md)
 - [Publish STAC](https://raw.githubusercontent.com/weedkat/geosave/main/docs/guides/catalogs.md)
 - [Explore and serve maps](https://raw.githubusercontent.com/weedkat/geosave/main/docs/guides/explore.md)
 
@@ -29,4 +28,4 @@
 - [Compose models](https://raw.githubusercontent.com/weedkat/geosave/main/docs/guides/models.md)
 - [Customize training](https://raw.githubusercontent.com/weedkat/geosave/main/docs/guides/develop.md)
 - [Release](https://raw.githubusercontent.com/weedkat/geosave/main/docs/guides/release.md)
-- [Predict](https://raw.githubusercontent.com/weedkat/geosave/main/docs/guides/pipeline.md) — Supply a raster, named rasters or a region. Call `output.publish(...)` on the task result.
+- [Predict](https://raw.githubusercontent.com/weedkat/geosave/main/docs/guides/pipeline.md) — Supply a raster, named rasters or a region. Save a segmentation map with `output.class_ids.gs.to_cog(...)` and classified footprints with `output.to_geoparquet(...)`.

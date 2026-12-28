@@ -8,16 +8,13 @@ from lightning import LightningDataModule
 from torch.utils.data import DataLoader
 
 import geosave as gs
-from geosave.geodata.products.base import RasterProduct
-from geosave.geodata.raster.sampling.merger import MergeWindow
-from geosave.geodata.raster.transform.extent import Padding
-from geosave.geodata.utils.datetime import Freq
-from geosave.geodata.utils.storage import create_upath
-from geosave.ml.pipeline.ingestion.raster.base import RasterIngestor
-from geosave.ml.pipeline.preprocessing.raster.base import RasterPreprocessor, RasterStep
-from geosave.ml.torch.models.composition.model import Model
+from geosave.geodata.io.storage import create_upath
+from geosave.geodata.raster.products.base import RasterProduct
+from geosave.ml.pipeline.preprocessing.raster.base import RasterStep
+from geosave.ml.torch.models.module import Module
 from geosave.ml.torch.pipelines.regression import RegressionPipeline
 from geosave.ml.torch.transforms.augmenter import Augmentation, DataKey, ImageAugmenter
+from geosave.typing import Freq, MergeWindow, Padding
 
 from .dataset import RandomRegressionDataset, RegressionDataset
 
@@ -37,13 +34,11 @@ class RegressionDataModule(LightningDataModule):
         raster_columns: Names of input raster columns.
         target_column: Column containing the path to the target file.
         split_column: Column containing train, val or test.
-        ingestor: Products keyed by raster name, for example
+        products: Products keyed by raster name, for example
             `{"image": gs.products.Sentinel2L2A(bands=["B04", "B08"])}`.
-            Regional prediction uses them to fetch missing rasters. Omit
+            Regional prediction loads each product. Omit
             for supplied rasters only.
         preprocessing: Input preparation shared with the release.
-        preprocessing_outputs: Raster names to keep or a mapping from prepared
-            keys to model keys. Omit to use all prepared rasters.
         temporal_freq: Prediction calendar bucket frequency, daily ("D") by default.
             Use "MS" for calendar months.
         temporal_size: Consecutive buckets per group (default 1). Set to 3 with
@@ -51,8 +46,8 @@ class RegressionDataModule(LightningDataModule):
         temporal_stride: Buckets between window starts. Defaults to 1.
         temporal_keep: Which observation to keep per raster in each bucket,
             "first" or "last" (default).
-        temporal_missing: Skip windows missing any dated input in any
-            bucket ("skip", default) or raise an error ("raise").
+        temporal_missing: If any time series lacks an observation in a bucket,
+            skip the window ("skip", default) or raise an error ("raise").
         chip_size: Side length of each square chip in pixels.
         chip_overlap: Shared pixels per axis (integer) or fraction of the
             side in [0, 1) (float), rounded down to whole pixels. Defaults
@@ -89,9 +84,8 @@ class RegressionDataModule(LightningDataModule):
         target_column: str = "target",
         split_column: str = "split",
         # Input preparation
-        ingestor: dict[str, RasterProduct] | None = None,
+        products: dict[str, RasterProduct] | None = None,
         preprocessing: Sequence[RasterStep] | None = None,
-        preprocessing_outputs: list[str] | dict[str, str] | None = None,
         # Temporal grouping, chipping and merging
         temporal_freq: Freq = "D",
         temporal_size: int = 1,
@@ -131,13 +125,9 @@ class RegressionDataModule(LightningDataModule):
         self.num_workers = num_workers
         self.augmenter = ImageAugmenter(augmentations) if augmentations else None
 
-        self.ingestor = RasterIngestor(ingestor) if ingestor else None
+        self.products = products
 
-        if not preprocessing and preprocessing_outputs is None:
-            preprocessing_outputs = raster_columns
-        self.preprocessor = RasterPreprocessor(
-            preprocessing or [], outputs=preprocessing_outputs
-        )
+        self.preprocessing = list(preprocessing or [])
 
         if not variables or len(set(variables)) != len(variables):
             raise ValueError("regression needs one distinct name per variable")
@@ -148,12 +138,13 @@ class RegressionDataModule(LightningDataModule):
         self.temporal_missing: Literal["skip", "raise"] = temporal_missing
         self.units = units
 
-    def create_pipeline(self, model: Model) -> RegressionPipeline:
+    def create_pipeline(self, model: Module) -> RegressionPipeline:
         """Pair the trained model with the data preparation and task settings."""
         return RegressionPipeline(
             model,
-            ingestor=self.ingestor,
-            preprocessor=self.preprocessor,
+            products=self.products,
+            source_keys=list(self.raster_columns),
+            preprocessing=self.preprocessing,
             variables=self.variables,
             temporal_freq=self.temporal_freq,
             temporal_size=self.temporal_size,
@@ -176,6 +167,7 @@ class RegressionDataModule(LightningDataModule):
                 f"{self.variables} in the same order"
             )
 
+        raster_keys = module.model.required_in_keys
         rows = gs.open_table(self.table)
         splits = rows[self.split_column]
         unknown = set(splits) - {"train", "val", "test"}
@@ -194,10 +186,10 @@ class RegressionDataModule(LightningDataModule):
             self.train_dataset = self.train_dataset_cls(
                 train[self.raster_columns].to_dict("records"),
                 train[self.target_column].tolist(),
-                preprocessor=self.preprocessor,
+                preprocessing=self.preprocessing,
                 chip_size=self.chip_size,
                 variables=self.variables,
-                context_readers=module.model.context,
+                raster_keys=raster_keys,
             )
 
         if stage in ("fit", "validate"):
@@ -208,12 +200,12 @@ class RegressionDataModule(LightningDataModule):
             self.val_dataset = self.eval_dataset_cls(
                 val[self.raster_columns].to_dict("records"),
                 val[self.target_column].tolist(),
-                preprocessor=self.preprocessor,
+                preprocessing=self.preprocessing,
                 chip_size=self.chip_size,
                 chip_overlap=self.chip_overlap,
                 chip_padding=self.chip_padding,
                 variables=self.variables,
-                context_readers=module.model.context,
+                raster_keys=raster_keys,
             )
 
         if stage == "test":
@@ -224,12 +216,12 @@ class RegressionDataModule(LightningDataModule):
             self.test_dataset = self.eval_dataset_cls(
                 test[self.raster_columns].to_dict("records"),
                 test[self.target_column].tolist(),
-                preprocessor=self.preprocessor,
+                preprocessing=self.preprocessing,
                 chip_size=self.chip_size,
                 chip_overlap=self.chip_overlap,
                 chip_padding=self.chip_padding,
                 variables=self.variables,
-                context_readers=module.model.context,
+                raster_keys=raster_keys,
             )
 
     def train_dataloader(self) -> DataLoader:
@@ -262,21 +254,27 @@ class RegressionDataModule(LightningDataModule):
         if self.trainer is None or not self.trainer.training:
             return batch
 
-        pixels, context, target = batch
+        images, target = batch
 
         if self.augmenter is not None:
             # New borders and measured zeros both have value 0 after a spatial
             # transform. Move a validity mask with the target to tell them apart.
             known = target.isfinite()
-            data_keys: list[DataKey] = ["input" for _ in pixels]
+            data_keys: list[DataKey] = ["input" for _ in images.keys()]
             data_keys.extend(["mask", "mask"])
-            *images, values, validity = self.augmenter(
-                *pixels.values(),
+            *augmented_tensors, values, validity = self.augmenter(
+                *(image.tensor for image in images.values()),
                 target.masked_fill(~known, 0),
                 known.float(),
                 data_keys=data_keys,
             )
-            pixels = dict(zip(pixels, images, strict=True))
+            augmented = {
+                name: image.replace(tensor=pixel_values)
+                for (name, image), pixel_values in zip(
+                    images.items(), augmented_tensors, strict=True
+                )
+            }
+            images = images.replace(augmented)
             target = values.masked_fill(validity == 0, torch.nan)
 
         if not target.isfinite().any():
@@ -285,4 +283,4 @@ class RegressionDataModule(LightningDataModule):
                 "values after augmentation. Check the targets and augmentations."
             )
 
-        return pixels, context, target
+        return images, target

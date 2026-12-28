@@ -26,7 +26,7 @@ model:
       class_path: torch.optim.Adam
       init_args: {lr: 0.001, weight_decay: 0.0}
     param_groups:
-      - {params: "module.encoder.*", lr: 0.0001}
+      - {params: "operation.module.encoder.*", lr: 0.0001}
     lr_scheduler:
       class_path: torch.optim.lr_scheduler.StepLR
       init_args: {step_size: 1, gamma: 0.5}
@@ -59,13 +59,6 @@ data:
       6: '#c4281b'
       7: '#a59b8f'
       8: '#b39fe1'
-    ingestor:
-      image:
-        class_path: geosave.geodata.products.Sentinel2L2A
-        init_args:
-          bands: [B02, B03, B04, B08, SCL]
-          filter: "eo:cloud_cover <= 10"
-          groupby: solar_day
     preprocessing:
       - class_path: geosave.ml.SelectBands
         init_args: {bands: [B02, B03, B04, B08], targets: [image]}
@@ -79,8 +72,6 @@ data:
           targets: [image]
       - class_path: geosave.ml.FillMissing
         init_args: {value: 0.0, targets: [image]}
-      - class_path: geosave.ml.Stack
-        init_args: {inputs: [image], output: image, dtype: float32}
     chip_size: 256
     chip_overlap: 0.25
     merge_window: hann

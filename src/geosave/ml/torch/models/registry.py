@@ -5,9 +5,9 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator, Mapping
 from typing import Any
 
-from geosave.utils import find_class_path
+from geosave.utils.serialization import find_class_path
 
-from .composition.module import Module
+from .module import Module
 
 
 class Registry(Mapping[str, type[Module]]):
@@ -21,7 +21,7 @@ class Registry(Mapping[str, type[Module]]):
         ... class Tiny(Module):
         ...     in_keys = ["image"]
         ...     out_keys = ["pyramid"]
-        ...     def forward(self, tensordict): ...
+        ...     def forward(self, image): ...
         >>> ENCODER["tiny"] is Tiny
         True
     """
@@ -29,11 +29,11 @@ class Registry(Mapping[str, type[Module]]):
     def __init__(self, role: str = "module") -> None:
         self.role = role
         self._classes: dict[str, type[Module]] = {}
-        self._keys: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {}
 
     def keys_for(self, name: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
-        """Return the registered input and output names without building the module."""
-        return self._keys[name.casefold()]
+        """Return required input names and output names for connection matching."""
+        cls = self[name]
+        return tuple(cls.in_keys), tuple(cls.out_keys)
 
     def __getitem__(self, name: str) -> type[Module]:
         try:
@@ -54,7 +54,7 @@ class Registry(Mapping[str, type[Module]]):
         return find_class_path(self[name])
 
     def config(self, name: str, /, **init_args: Any) -> dict[str, Any]:
-        """Describe a registered module for Model.from_config.
+        """Describe a registered module for Module.from_config.
 
         Args:
             name: Registered name, matched case-insensitively.
@@ -91,14 +91,6 @@ class Registry(Mapping[str, type[Module]]):
                     f"{name!r} is already registered to {known.__qualname__}"
                 )
 
-            # TensorDict converts class lists to properties on first use.
-            inputs, outputs = cls.in_keys, cls.out_keys
-            if isinstance(inputs, property):
-                inputs = inputs.__get__(cls)
-            if isinstance(outputs, property):
-                outputs = outputs.__get__(cls)
-
-            self._keys[key] = tuple(inputs), tuple(outputs)
             self._classes[key] = cls
             return cls
 

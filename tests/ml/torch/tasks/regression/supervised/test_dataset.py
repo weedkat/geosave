@@ -4,9 +4,8 @@ import dask.config
 import numpy as np
 import torch
 
-from geosave.geodata.raster.context.spatial import read_transform
-from geosave.ml import RasterPreprocessor
 from geosave.ml.torch.tasks.regression.supervised import RegressionDataset
+from geosave.ml.torch.tasks.regression.supervised.dataset import RandomRegressionDataset
 from tests.conftest import build_dataset
 from tests.geodata.conftest import _refuse
 
@@ -29,10 +28,10 @@ def test_target_decodes_packed_values_in_requested_variable_order(tmp_path, grid
         chips = RegressionDataset(
             [{"image": str(path)}],
             [str(path)],
-            preprocessor=RasterPreprocessor(),
+            preprocessing=[],
             variables=["high", "low"],
             chip_size=4,
-            context_readers={},
+            raster_keys=["image"],
         )
         target = chips.targets[0]
 
@@ -55,18 +54,41 @@ def test_single_variable_chips_keep_the_band_axis_and_match_the_source(tmp_path,
         chips = RegressionDataset(
             [{"image": str(tmp_path / "image.tif")}],
             [str(tmp_path / "height.tif")],
-            preprocessor=RasterPreprocessor([]),
+            preprocessing=[],
             variables=["height"],
             chip_size=2,
-            context_readers={"transform": read_transform},
+            raster_keys=["image"],
         )
 
-    pixels, context, index = chips[3]
-    source_target = chips.targets[0].gs.to_tensor()
+    images, index = chips[3]
+    source_target = chips.targets[0].to_dataarray("band").gs.to_tensor().tensor
 
     assert index == 3
     assert source_target.shape == (1, 4, 4)
     assert source_target.dtype == torch.float32
-    np.testing.assert_array_equal(pixels["image"][0], values[2:, 2:])
-    np.testing.assert_array_equal(context["transform"], grid[2:, 2:].transform[:6])
+    np.testing.assert_array_equal(images["image"].tensor[0], values[2:, 2:])
+    assert images["image"].geobox == grid[2:, 2:]
     np.testing.assert_array_equal(source_target, height[None])
+
+
+def test_random_training_crop_keeps_measurements_in_target_order(tmp_path, grid):
+    values = np.arange(16, dtype="float32").reshape(4, 4)
+    raster = build_dataset(
+        {"low": (("y", "x"), values), "high": (("y", "x"), values + 10)}, grid
+    )
+    path = str(tmp_path / "measurements.tif")
+    raster.gs.to_cog(path)
+
+    dataset = RandomRegressionDataset(
+        [{"image": path}],
+        [path],
+        preprocessing=[],
+        variables=["high", "low"],
+        chip_size=2,
+        raster_keys=["image"],
+    )
+    images, target = dataset[0]
+
+    assert target.shape == (2, 2, 2)
+    assert target.dtype == torch.float32
+    torch.testing.assert_close(target, images["image"].tensor.flip(0))

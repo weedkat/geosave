@@ -31,8 +31,6 @@ data:
         init_args: {targets: [image], bands: [red, nir]}
       - class_path: geosave.ml.MaskAndScale
         init_args: {targets: [image]}
-      - class_path: geosave.ml.Stack
-        init_args: {inputs: [image], output: image, dtype: float32}
     chip_size: 64
     chip_overlap: 16
     batch_size: 2

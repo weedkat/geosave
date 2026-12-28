@@ -21,16 +21,17 @@ before selecting any. This reads the grid and metadata and leaves the
 import geosave as gs
 
 scene = gs.open_raster("sample-scene.tif")
-scene.gs.variable_names, scene.gs.crs_name
+scene.gs.spatial_vars, scene.gs.crs.epsg
 ```
 
 ```text
-(('red', 'green', 'blue', 'nir'), 'EPSG:32610')
+(('red', 'green', 'blue', 'nir'), 32610)
 ```
 
 ### Save selected bands
 
 Keep the two bands needed for NDVI. The double brackets select a Dataset.
+Each spatial variable becomes one band, in the order you select them.
 For one band, use `scene["red"].gs.to_cog("output/red.tif")`.
 These examples replace their own files in `output/` on rerun.
 
@@ -40,8 +41,8 @@ image = scene[["red", "nir"]]
 cog = image.gs.to_cog("output/scene.tif", overwrite=True)
 with gs.open_raster(cog) as saved:
     assert saved.gs.geobox == scene.gs.geobox
-    assert saved.gs.variable_names == ("red", "nir")
-    assert saved["red"].gs.packing == scene["red"].gs.packing
+    assert saved.gs.spatial_vars == ("red", "nir")
+    assert saved["red"].gs.nodata == scene["red"].gs.nodata
 ```
 
 The writer returns the output path. By default it raises `FileExistsError`
@@ -57,10 +58,10 @@ need from it inside the block.
 | Time series or chunked arrays | Zarr | `image.gs.to_zarr("scene.zarr")` |
 | One self-contained scientific file | NetCDF | `image.gs.to_netcdf("scene.nc")` |
 
-To keep several dates, write the full Dataset as Zarr or NetCDF.
-For a single GeoTIFF, select one date with `series.isel(time=0)`.
-Each band must span both spatial dimensions. Select any extra dimensions,
-such as depth, before writing.
+Zarr and NetCDF keep the full Dataset, including nonspatial variables
+such as `cloud_cover(time)`. GeoTIFF and COG write only spatial variables.
+Select one date with `series.isel(time=0)` and select any extra dimensions,
+such as depth, before writing a GeoTIFF.
 Use [STAC publication](catalogs.md#publish-a-time-series) to write a
 searchable collection of GeoTIFFs.
 
@@ -68,7 +69,7 @@ searchable collection of GeoTIFFs.
 store = image.gs.to_zarr("output/scene.zarr", overwrite=True)
 
 with gs.open_raster(store) as reopened:
-    assert reopened.gs.variable_names == image.gs.variable_names
+    assert tuple(reopened.data_vars) == tuple(image.data_vars)
     assert reopened.gs.geobox == image.gs.geobox
 ```
 
@@ -79,24 +80,25 @@ on a pixel grid without a CRS
 
 ### Handle scale and missing pixels
 
-By default GeoSave opens stored pixels. Pass `mask_and_scale=True` to
-`gs.open_raster` or `gs.open_raster_tree` to exclude missing and out-of-range
-pixels before applying scale and offset. You can also
-[decode after opening](../concepts/metadata.md#declaring-and-decoding-values).
+By default GeoSave opens stored values. Pass `mask_and_scale=True` to
+`gs.open_raster` or `gs.open_raster_tree` to mask missing values and apply
+scale and offset. You can also
+[decode after opening](../concepts/metadata.md#declaring-and-decoding-values)
+with `scene.gs.mask_and_scale()`. Apply any `valid_range` limits explicitly.
 
-The bands in one GeoTIFF or COG must share a dtype, pixel meaning and
-[storage encoding](../concepts/data-model.md#validation), including a
-single nodata code. Keep imagery and class IDs in separate files.
-If a source declares
-several missing codes, decode it first and choose one unused storage code
-with `.gs.write_nodata(...)`. Use NetCDF for a signed integer band that relies
-on `_Unsigned` to change how its bits are read.
+GeoSave reads each GeoTIFF band's scale, offset and units separately.
+A GeoTIFF uses one nodata code for all bands. If a source uses several
+missing codes, choose a single unused code and map all missing pixels to
+it before writing.
+
+GeoSave writes units separately for each GeoTIFF or COG band. The bands must
+share a dtype, CF packing, flags and [storage encoding](../concepts/data-model.md#validation).
+Keep imagery and class IDs in [separate files](catalogs.md#publish-a-time-series).
 
 For Zarr and NetCDF, `encoding=` maps stored variable names to replacement
 settings. For example, `encoding={"red": {"zlib": True}}` enables NetCDF
-compression for `red` in every group that contains it. Use `time_bounds` for
-the NetCDF variable that stores the start and end of each observation.
-An unknown name raises `KeyError` before the writer opens the destination.
+compression for `red` in every group that contains it. An unknown name raises
+`KeyError` before the writer opens the destination.
 
 If you specify only `chunks` for a decoded Zarr band, it stays floating
 point. To repack it, include the dtype, scale, offset and fill code.
@@ -106,7 +108,8 @@ GDAL and CF readers agree on missing pixels. For example, repacking a band
 with `_FillValue=65535` keeps a stored zero valid. Set `fill_value`
 separately only if you intend to override the value GDAL uses.
 
-For spatial tiles, `gs.io.create_zarr` uses the first tile's current dtypes,
+For spatial tiles, pass only the spatial variables to `gs.io.create_zarr`
+and `gs.io.write_zarr_region`. GeoSave uses the first tile's current dtypes,
 attributes and time coordinates. Use packed tiles to store digital numbers
 or decoded tiles to store measurements. Pass each tile to
 `gs.io.write_zarr_region` with the same packing, dtypes and dates in the

@@ -2,20 +2,22 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable
 
 import geopandas as gpd
 import pandas as pd
 
 from geosave.errors import VectorValidationError
-from geosave.geodata.stac.catalog.layout import (
-    ABSOLUTE_HREF,
-    FOOTER_KEY,
-    ITEM_COLUMNS,
-    read_assets,
-)
+from geosave.geodata.vector.rules import Rule
+from geosave.geodata.vector.utils.arrow import read_assets
+from geosave.geodata.vector.utils.collections import FOOTER_KEY
 
-from . import Rule
+# The columns every STAC Item row has, as stac-geoparquet names them.
+ITEM_COLUMNS = ("id", "links", "assets", "stac_extensions")
+# Both a URI with its own scheme and a rooted file path stand on their own.
+ABSOLUTE_HREF = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*:|/)")
+
 
 # Where Item tables come from, for messages that ask for one.
 ITEM_SOURCES = (
@@ -24,7 +26,7 @@ ITEM_SOURCES = (
 )
 
 
-def item_columns(rows: gpd.GeoDataFrame) -> None:
+def required_item_columns(rows: gpd.GeoDataFrame) -> None:
     """Require every column stac-geoparquet lays an Item out in.
 
     Raises:
@@ -37,7 +39,7 @@ def item_columns(rows: gpd.GeoDataFrame) -> None:
         )
 
 
-def absolute_hrefs(rows: gpd.GeoDataFrame) -> None:
+def absolute_asset_hrefs(rows: gpd.GeoDataFrame) -> None:
     """Require an absolute href on every asset a row states.
 
     Raises:
@@ -65,7 +67,7 @@ def absolute_hrefs(rows: gpd.GeoDataFrame) -> None:
             )
 
 
-def unique_ids(rows: gpd.GeoDataFrame) -> None:
+def unique_ids_per_collection(rows: gpd.GeoDataFrame) -> None:
     """Require each Item id once within its collection.
 
     Raises:
@@ -126,7 +128,7 @@ def at_most_one_collection(rows: gpd.GeoDataFrame) -> None:
         )
 
 
-def plain_features(rows: gpd.GeoDataFrame) -> None:
+def writable_as_plain_geoparquet(rows: gpd.GeoDataFrame) -> None:
     """Require rows that are not, and were not, STAC Items: no Item columns, no catalog metadata.
 
     Rows that kept catalog metadata but lost Item columns are a damaged

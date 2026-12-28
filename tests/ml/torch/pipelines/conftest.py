@@ -10,6 +10,6 @@ ASSETS = Path(__file__).parents[4] / "docs" / "assets"
 RUN = {"device": "cpu", "dtype": "float32", "batch_size": 8}
 
 
-def open_prepared() -> dict[str, xr.DataArray]:
+def open_prepared() -> dict[str, xr.Dataset]:
     image = gs.open_raster(ASSETS / "training-image.tif").gs.mask_and_scale()
-    return {"image": image.gs.to_array().astype("float32")}
+    return {"image": image.astype("float32")}

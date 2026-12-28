@@ -94,9 +94,8 @@ def test_quickstart_runs(quickstart_lesson, data: Path) -> None:
     assert (release / "config.json").is_file()
     assert (release / "model.safetensors").is_file()
 
-    maps = gs.open_vector(data / "khdtk_maps/2023/catalog.parquet")
-    with gs.open_raster(maps.iloc[0].stac.to_item().assets["class_id"].href) as product:
-        assert len(product.class_id.gs.flags.class_map) == 9
+    with gs.open_raster(data / "khdtk_landcover.tif") as product:
+        assert len(product.class_id.gs.class_map) == 9
         assert product.class_id.gs.nodata == 255
 
 

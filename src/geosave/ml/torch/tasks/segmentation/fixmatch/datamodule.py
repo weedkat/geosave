@@ -6,18 +6,16 @@ from typing import Literal
 from torch.utils.data import DataLoader
 
 import geosave as gs
-from geosave.geodata.products.base import RasterProduct
-from geosave.geodata.raster.sampling.merger import MergeWindow
-from geosave.geodata.utils.datetime import Freq
-from geosave.geodata.utils.storage import create_upath
+from geosave.geodata.io.storage import create_upath
 from geosave.ml.pipeline.preprocessing.raster.base import RasterStep
 from geosave.ml.torch.tasks.segmentation.supervised.datamodule import (
     SemSegDataModule as SupervisedSemSegDataModule,
 )
 from geosave.ml.torch.transforms.augmenter import Augmentation, ImageAugmenter
 from geosave.ml.torch.transforms.views import augment_views
+from geosave.typing import Freq, MergeWindow
 
-from ..supervised.dataset import RandomSemSegDataset, SemSegDataset
+from ..supervised.dataset import SemSegDataset
 from .dataset import UnlabeledDataset
 
 
@@ -35,22 +33,17 @@ class SemSegDataModule(SupervisedSemSegDataModule):
         raster_columns: Names of the input rasters in both tables.
         target_column: Labelled target path column.
         split_column: Labelled split column.
-        ingestor: Products keyed by raster name, for example
-            `{"image": gs.products.Sentinel2L2A(bands=["B04", "B08"])}`.
-            Regional prediction uses them to fetch missing rasters. Omit
-            for supplied rasters only.
         preprocessing: Shared preparation of both tables and the release.
-        preprocessing_outputs: Raster names to keep or a mapping from prepared
-            keys to model keys. Omit to use all prepared rasters.
         temporal_freq: Prediction calendar bucket frequency, daily ("D") by default.
-            Use "MS" for calendar months.
+            Use "MS" for calendar months. Each training and evaluation row
+            already supplies one complete window.
         temporal_size: Consecutive buckets per group (default 1). Set to 3 with
             `temporal_freq="MS"` for a three-month window.
         temporal_stride: Buckets between window starts. Defaults to 1.
         temporal_keep: Which observation to keep per raster in each bucket,
             "first" or "last" (default).
-        temporal_missing: Skip windows missing any dated input in any
-            bucket ("skip", default) or raise an error ("raise").
+        temporal_missing: If any time series lacks an observation in a bucket,
+            skip the window ("skip", default) or raise an error ("raise").
         chip_size: Side length of each square chip in pixels.
         chip_overlap: Shared pixels per axis (integer) or fraction of the
             side in [0, 1) (float), rounded down to whole pixels. Defaults
@@ -73,10 +66,10 @@ class SemSegDataModule(SupervisedSemSegDataModule):
         augmentations: Kornia transforms for labelled chips and weak views.
         strong_augmentations: Kornia intensity transforms applied to the weak
             view to make the strong view.
-        batch_size: Chip count per loader.
+        batch_size: Crops per training loader batch or maximum chips per evaluation forward pass.
         num_workers: Worker count per loader.
-        train_dataset_cls: Dataset drawing a labelled crop per row.
-        eval_dataset_cls: Dataset tiling inputs for whole-source evaluation.
+        dataset_cls: Dataset for labelled rows. Training supplies a crop size.
+            Validation and testing load complete rows.
         color_map: Hex colours by class ID for prediction.
         thresholds: Minimum winning probability for all classes or by class ID.
             Unlisted classes use 0.5. Lower scores yield `nodata`. None keeps
@@ -93,9 +86,7 @@ class SemSegDataModule(SupervisedSemSegDataModule):
         target_column: str = "target",
         split_column: str = "split",
         # Input preparation
-        ingestor: dict[str, RasterProduct] | None = None,
         preprocessing: Sequence[RasterStep] | None = None,
-        preprocessing_outputs: list[str] | dict[str, str] | None = None,
         # Temporal grouping, chipping and merging
         temporal_freq: Freq = "D",
         temporal_size: int = 1,
@@ -115,8 +106,7 @@ class SemSegDataModule(SupervisedSemSegDataModule):
         strong_augmentations: Sequence[Augmentation],
         batch_size: int,
         num_workers: int = 0,
-        train_dataset_cls: type[RandomSemSegDataset] = RandomSemSegDataset,
-        eval_dataset_cls: type[SemSegDataset] = SemSegDataset,
+        dataset_cls: type[SemSegDataset] = SemSegDataset,
         # Evaluation and prediction
         color_map: dict[int, str] | None = None,
         thresholds: float | dict[int, float] | None = 0.5,
@@ -130,7 +120,6 @@ class SemSegDataModule(SupervisedSemSegDataModule):
             nodata=nodata,
             class_map=class_map,
             preprocessing=preprocessing,
-            preprocessing_outputs=preprocessing_outputs,
             temporal_freq=temporal_freq,
             temporal_size=temporal_size,
             temporal_stride=temporal_stride,
@@ -142,12 +131,10 @@ class SemSegDataModule(SupervisedSemSegDataModule):
             merge_window=merge_window,
             batch_size=batch_size,
             num_workers=num_workers,
-            train_dataset_cls=train_dataset_cls,
-            eval_dataset_cls=eval_dataset_cls,
+            dataset_cls=dataset_cls,
             color_map=color_map,
             thresholds=thresholds,
             augmentations=augmentations,
-            ingestor=ingestor,
         )
         self.unlabeled_table = unlabeled_table
         self.strong_augmenter = ImageAugmenter(strong_augmentations)
@@ -167,9 +154,9 @@ class SemSegDataModule(SupervisedSemSegDataModule):
 
         self.unlabeled_dataset = UnlabeledDataset(
             rows.loc[:, self.raster_columns].to_dict("records"),
-            self.preprocessor,
+            self.preprocessing,
             chip_size=self.chip_size,
-            context_readers=self.train_dataset.context_readers,
+            raster_keys=self.train_dataset.raster_keys,
         )
 
     def train_dataloader(self) -> dict[str, DataLoader]:
@@ -190,6 +177,5 @@ class SemSegDataModule(SupervisedSemSegDataModule):
             return batch
 
         labeled = super().on_after_batch_transfer(batch["labeled"], dataloader_idx)
-        pixels, context = batch["unlabeled"]
-        views = augment_views(pixels, context, self.augmenter, self.strong_augmenter)
+        views = augment_views(batch["unlabeled"], self.augmenter, self.strong_augmenter)
         return {"labeled": labeled, "unlabeled": views}

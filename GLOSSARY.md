@@ -9,13 +9,41 @@ geospatial tools also work on their own to prepare, publish and explore data.
 
 ### Data
 
-**Raster**:
-Pixels on a grid: a Dataset with one variable per band, or a DataArray. A grid with a CRS places them on Earth; a picture's grid has none.
+**Raster**
+
+Measurements or classifications on a grid. A CRS locates the grid on Earth.
+GeoSave opens a raster as an xarray Dataset. It can also hold data about
+the observations, such as a cloud percentage for each date.
 _Avoid_: image (except as a model input), scene, layer
 
-**Band**:
-One channel of a raster: a variable of a Dataset, or a position on a DataArray's `band` dimension.
-_Avoid_: layer, channel (except in a tensor)
+**Spatial variable**
+
+A Dataset data variable with both spatial dimensions, in any order.
+Examples include `red(time, y, x)`, `dem(y, x)` and `cloud_mask(time, y, x)`.
+
+**Nonspatial variable**
+
+A Dataset data variable missing one or both spatial dimensions, such as
+`cloud_cover(time)` or `scan_angle(x)`. Coordinates belong to neither group.
+
+**GeoTensor**:
+Raster pixels as a tensor for a model. Each item keeps its own affine
+transform, CRS and optional acquisition dates in Unix nanoseconds. Time comes
+first, then band, then `y, x`. Band names and attributes stay in xarray.
+Select an item to recover its GeoBox, then use `gs.wrap_raster` to put
+values back on the grid.
+
+**Band**
+
+One measurement or classification in a raster. Selecting a spatial variable
+such as `scene["red"]` gives its DataArray. In a multiband DataArray, the
+labels along the `band` dimension identify the bands.
+_Avoid_: layer
+
+**Channel**
+
+One position along a tensor's channel axis. Selecting `red` and `nir` in
+that order for a model makes `red` the first input channel.
 
 **Raster tree**:
 A DataTree whose leaves are rasters, as in a grouped Zarr store.
@@ -42,7 +70,7 @@ _Avoid_: feature
 **Catalog**:
 A GeoDataFrame with one STAC Item per row. Its `.stac` accessor opens the assets,
 explores the Items and saves the table as STAC GeoParquet. The model reads
-pixels and context from the selected rasters.
+values and context from the selected rasters.
 _Avoid_: inventory, index
 
 **Item**:
@@ -50,8 +78,10 @@ A STAC record describing one observation or derived product by its footprint,
 time, properties and assets. A native Item is a PySTAC object.
 _Avoid_: observation row
 
-**Asset**:
-A file an Item references by key and location (`href`). One raster asset
+**Asset**
+
+A STAC Item's reference to a resource. The asset key, such as `"image"`,
+identifies the entry in `item.assets`. Its `href` locates the file. One file
 can hold several bands. Assets of the same Item can have different grids.
 _Avoid_: layer
 
@@ -65,25 +95,25 @@ A product uses the region to find observations. A STAC Item needs a dated region
 _Avoid_: AOI, extent
 
 **Place**:
-A named location on Earth as OpenStreetMap maps it: an outline polygon, or a point when mapped as a node. `gs.search_places` finds places by name; `GeoRegion.locate` names the place at a region.
-_Avoid_: address, geocode result
+A named location on Earth as OpenStreetMap maps it: an outline polygon, or a point when mapped as a node. `gs.search_places` finds places by name; 
+_Avoid_: geocode result
+
+**Address**:
+The names of the areas a location lies in, such as its city, state and country. `GeoRegion.reverse_geocode` looks it up. It has no outline.
+_Avoid_: place
 
 **Grid**:
 The affine transform and shape that place a raster's pixels, and the CRS that places the grid on Earth; a picture without georeferencing has a grid in pixel units and no CRS. Resolution alone is not a grid.
 _Avoid_: extent, resolution
 
 **Timespan**:
-One start and one end covering a region or raster. A region includes both
-endpoints. Equal endpoints describe an instant.
+The whole time a region, raster or table covers, as a `Timespan`. It includes
+both its start and its end, in UTC. Equal ends describe an instant.
 _Avoid_: coverage, period
 
 **Observation**:
 One label on a raster's time dimension.
 _Avoid_: acquisition (unless one sensor pass), frame
-
-**Cell**:
-The period one time label stands for, from its start to its end.
-_Avoid_: bounds, interval
 
 **URL path**:
 Any path or URL GeoSave reads or writes, local or remote; the `URLPath` type, after fsspec's `urlpath`.
@@ -91,13 +121,10 @@ _Avoid_: location, URI, store
 
 ### Metadata
 
-**Attr group**:
-Attrs that mean one value together, such as a scale factor with its offset.
-_Avoid_: metadata block
+**Metadata property**
 
-**Stamp**:
-Metadata a STAC load writes from the Items onto the loaded raster.
-_Avoid_: enrichment, decoration
+A field read and assigned on `.gs`, such as `band.gs.units` or `scene.gs.title`.
+The value lives in the raster's `attrs`, which an assignment changes in place.
 
 **Nodata**:
 The stored code for a missing pixel. A target uses it for pixels without a
@@ -106,29 +133,43 @@ A decoded measurement uses NaN for a missing pixel.
 _Avoid_: ignore index
 
 **Packed data**:
-Stored values with CF declarations in `attrs`. Decoding excludes missing
-codes and values outside the declared limits before applying scale and
-offset. The declarations move to `encoding` so a writer can pack the
-measurements again.
+Stored values with CF packing in `attrs`. Decoding masks nodata and applies
+the scale factor and offset. The packing moves to `encoding` so a writer
+can pack the measurements again. Declared validity limits remain metadata.
 _Avoid_: DN outside Sentinel-2
 
-**Flags**:
-What each stored class value or bit means, as CF stores it. A **legend** is flags with display colors.
+**Raster encoding**
+
+How a decoded band is stored: xarray's `band.encoding`, with the storage dtype,
+scale factor, offset and fill code. Computing new values drops it.
+
+**Flags**
+
+CF attributes that describe the meaning of each stored class value or bit.
+`band.gs.class_map` reads the classes. Quality bits have no class map.
+A **legend** pairs class names with display colours. `band.gs.write_legend`
+returns a copy with a new one.
 _Avoid_: codes
 
-**Class map**:
-A model's class values mapped to class names; it is written onto predictions as flags.
+**Class map**
+
+A mapping from class IDs to names. GeoSave writes it to predictions as flags.
 _Avoid_: labels, classes
 
 **Color map**:
 Class values mapped to display colours.
 _Avoid_: palette (a colour sequence), colors
 
-**STAC property**:
-An Item property carried as a shared scalar coordinate or one value per
-observation along a dimension such as `time`. When several Items form one
-observation, ODC combines their values. The coordinate's `stac_property`
-attribute records the original key even when the local name changes.
+**STAC property**
+
+An Item property requested through `with_properties` becomes a coordinate
+along `time`. ODC combines values from Items in the same observation.
+
+**Observation period**:
+The start and end of the time a label stands for, held in the `start_datetime`
+and `end_datetime` coordinates along `time`. NetCDF files store it as the CF
+variable `time_bnds`.
+_Avoid_: cells, time bounds (outside CF files)
 
 ### Temporal grouping and spatial chipping
 
@@ -140,15 +181,14 @@ Consecutive buckets considered together. `size` counts buckets in a
 window and `stride` counts buckets between successive starts.
 
 **Temporal group**:
-The rasters `gs.iter_temporal` selects for one complete window. Each dated
-input contributes one observation per bucket and keeps its actual dates.
-Static inputs pass through unchanged. Entirely static inputs yield one group.
-Grouping preserves the input container, spatial extent and lazy pixel data.
+The observations selected for one complete temporal window.
+
+**Random crop**:
+A spatial window selected at random.
 
 **Dataset sample**:
 One item returned by a Dataset. In segmentation and regression, a training
-sample is a random crop of one row with its matching target pixels.
-An evaluation sample is an input chip with its index for spatial merging.
+sample is a random crop of a materialized row and its matching target.
 
 **Composite**:
 One observation reduced from several dates, such as the first complete
@@ -167,11 +207,11 @@ _Avoid_: tile, patch
 Where a chip sits: its source raster and pixel offset.
 
 **Model context**:
-Spatial and temporal features that a model uses alongside pixels, such as
-the chip's centroid or each frame's day of year. A module declares its readers in
-`context`. The model exposes external tensor names in `model.in_keys`
-and readers for derived inputs in `model.context`.
-Training and prediction derive model context from the input rasters.
+Spatial and temporal features that a model uses alongside raster values, such as
+the chip's centroid or each frame's day of year. GeoTensor exposes
+`centroid`, `year`, `day_of_year`, `week` and `hour` on the pixel device.
+Training and inference pass GeoTensors to the model. Each encoder reads
+the grid and dates of its own input window.
 _Avoid_: metadata, extras
 
 **Merge window**:
@@ -181,13 +221,15 @@ _Avoid_: window (alone)
 ### Publishing and sharing
 
 **Publish data**:
-Write rasters as assets and describe them in STAC Items. Save the Items
-together in a catalog so someone else can find and open the data.
-`.gs.publish_items()` returns one Item per observation. Each DataArray,
-Dataset variable or named DataTree leaf supplies one asset per Item.
+Describe each observation in a STAC Item and save the Items together
+in a catalog so someone else can find and open the data. For an existing
+GeoTIFF, create the Item with `gs.stac.StacItem.from_region` and link the
+file with `item.add_geotiff_asset`. For a dated raster, pass `save_to` to
+`StacItem.from_da` to write one COG or `StacItem.from_ds` to write one
+COG per spatial variable. Both methods link the new files to the Item.
 
 **Publication version**:
-One set of asset files written by one raster `output.publish(...)` call.
+One set of asset files written by one regression `output.to_stac_catalog(...)` call.
 Publishing a replacement creates a new asset folder. The catalog path and
 the Item IDs for the same observations can stay the same.
 
@@ -216,11 +258,12 @@ in a browser while the server reads the data.
 A deployable workflow defined by a `BasePipeline` subclass. Its author
 defines the components and execution order. `AutoPipeline` builds a workflow
 from a training task (`from_training`), a recipe (`from_config`) or a
-release with saved weights (`from_pretrained`).
+release with saved weights (`from_pretrained`). A `TorchPipeline` saves one
+GeoSave model alongside the workflow recipe.
 
-Use `pipeline(rasters=rasters)` for loaded inputs or
-[`pipeline(region=region)`](docs/guides/pipeline.md#predict-over-a-region)
-to acquire missing inputs. Both forms return the task output.
+Use `pipeline(rasters=rasters)` for supplied observations or
+[request regional acquisition](docs/guides/pipeline.md#predict-over-a-region)
+with `region`, `bbox` or `place`. Each call returns the task output.
 _Avoid_: processor, runner
 
 **Stage**:
@@ -229,49 +272,51 @@ A stage can also run on its own.
 _Avoid_: role, processor
 
 **PipelineInput**:
-The base class for a pipeline's application input. Concrete classes declare
-the fields accepted by each workflow.
+The base class for a prediction request. Each workflow declares and validates
+its own fields. Built-in raster inputs use `to_region()` to resolve an area
+and dates. The pipeline binds supplied observations to their source names
+before preprocessing.
 
 **NamedRasters**:
-A mapping of names to xarray Datasets or DataArrays. Raster steps declare
-`in_keys` and `out_keys`. Inspect `pipeline.raster_sources` for source keys,
-bands and fallback sources.
+A mapping of names to xarray Datasets or DataArrays. Each preprocessing
+step reads the keys named in its settings and returns an updated mapping.
 
 **PipelineOutput**:
 A pipeline's task-specific result. For example, `SegmentationOutput`
-holds merged logits and derives class IDs, confidence and probabilities on demand. Each
-built-in output implements `publish` for its data.
+holds merged logits and derives class IDs, confidence and probabilities on demand.
+Save one class map with `output.class_ids.gs.to_cog(...)`. Regression
+writes dated raster assets with `to_stac_catalog()`. Classification
+writes footprints with `to_geoparquet()`.
 
 **Raster product**:
-A collection of named measurements that can supply raw observations for
-a region. Each band retains its storage units, nodata and metadata.
+An object whose `load(region)` returns a georeferenced Dataset of raw
+observations. Each band retains its storage units, nodata and metadata.
 
 **Mask**:
 A boolean raster. A named invalidity mask flags pixels with True. A
-composite can exclude flagged observations. Inspect masks with `preprocessor(rasters, return_all=True)`.
+composite can exclude flagged observations. Inspect masks with `pipeline.preprocess(rasters)`.
 
-**RasterIngestor**:
-The stage that supplies missing rasters by name from configured products.
-Existing inputs pass through unchanged.
-_Avoid_: loader, source
+**Ingestion**:
+A pipeline's `ingest(data=data)` returns named observations. It uses supplied
+rasters directly or loads the configured products for the input region.
 
 **Materialization**:
 Evaluating deferred raster operations and retaining the values in memory
-or storage. `RasterIngestorOutput.materialize()` loads only pending acquisitions.
-Staged rasters can still be read lazily from Zarr.
+or storage. Regional ingestion loads the raw observations into memory or
+stages them in Zarr for lazy reads.
 
-**RasterPreprocessor**:
-The pipeline stage that prepares named raster inputs for the model. The
-DataModule builds one `RasterPreprocessor` from its ordered `preprocessing` steps.
-Its `preprocessing_outputs` select and optionally rename the final raster keys.
-Training and prediction share it so band order and pixel values agree.
+**Preprocessing**:
+The ordered raster steps shared by training and prediction. Each step
+receives named rasters. A `Rename` step changes mapping keys while preserving
+the raster objects. The model's input names determine which rasters it receives.
 
 **RasterStep**:
-One operation on the mapping of named rasters. A `SingleRasterStep` processes
-each entry in `targets` independently. By default its result replaces the
-selected entry. With one target, `output` adds a new key and keeps the original.
-`Stack` combines its ordered `inputs` into one DataArray. It writes only
-the required `output` key, which may name one of those inputs.
+One operation on the mapping of named rasters. Each step implements
+`__call__` and returns the updated mapping. For example, `SelectBands`
+updates the selected entries or keeps the original under its existing key
+when a separate `output` is requested.
+Model inputs stay Datasets through every step. Their bands are stacked into
+a GeoTensor just before the model.
 _Avoid_: transform
 
 **Raw outputs**:
@@ -287,7 +332,8 @@ Image classification produces one score per class and temporal group.
 **Confidence threshold**:
 The minimum winning probability for a segmentation class. A pixel below
 its winning class's threshold receives nodata. `ThresholdCalibrator` selects
-per-class thresholds by maximizing IoU across labelled validation pixels.
+per-class thresholds by maximizing a chosen score (IoU by default) across
+labelled pixels.
 
 **Estimates**:
 Regression outputs, one channel per predicted quantity, such as biomass.
@@ -307,12 +353,13 @@ _Avoid_: cache
 ### Model
 
 **Module**:
-An encoder, decoder, head or complete architecture. Built-in modules
-inherit `Module` and read and write keys in a shared TensorDict.
-_Avoid_: component, block, stage
+A PyTorch network with named inputs and outputs. Subclasses implement
+`forward`. A `Module` can also connect a third-party network or compose
+named children through TensorDict.
 
 **Model**:
-A `Model` is a named `TensorDictSequential` with release support.
+The module used for an end-to-end prediction. `ModelBuilder.add()` resolves
+published constructor arguments in order and `build()` returns a `Module`.
 
 **Named value**:
 An entry in the TensorDict. A module reads `in_keys` and writes `out_keys`.

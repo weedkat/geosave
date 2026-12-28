@@ -1,21 +1,26 @@
 """Supervised segmentation: per-pixel class logits trained on chips and their targets."""
 
 from collections.abc import Callable
+from itertools import batched
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
 from lightning import LightningModule
 from lightning.pytorch.cli import LRSchedulerCallable, OptimizerCallable
 from lightning.pytorch.utilities.types import OptimizerLRScheduler
+from tensordict import TensorDict
 from torch import nn
 
-from geosave.geodata.raster.sampling.merger import RasterMerger
-from geosave.ml.torch.metrics.base import has_updates
+from geosave.geodata.raster.torch.geotensor import GeoTensor
+from geosave.geodata.raster.torch.transforms.chips import (
+    TensorChipper,
+)
+from geosave.geodata.raster.torch.transforms.merge import TensorMerger
 from geosave.ml.torch.metrics.segmentation import (
     SegmentationMetric,
     SegmentationMetrics,
 )
-from geosave.ml.torch.models.composition.model import Model
+from geosave.ml.torch.models.module import Module
 from geosave.ml.torch.optim.param_groups import group_parameters
 
 if TYPE_CHECKING:
@@ -26,21 +31,18 @@ class SemSegModule(LightningModule):
     """Train a segmentation model on chips of class IDs: tensors in, logits, loss and metrics out.
 
     ```text
-    training_step     in   (pixels, context, target): {input: (batch, band, y, x)}, {name: tensor}, (batch, y, x) class IDs
+    training_step     in   (named GeoTensor crops, target class IDs)
                       out  loss = criterion(model(...), target)
-    validation_step   in   (pixels, context, chip_indexes) in spatial order
-                      out  merge chip logits on the source grid and score the whole
-                           group when its last chip arrives (val_loss and metrics)
+    validation_step   in   (named GeoTensor sources, target class IDs)
+                      out  merge chip logits and score each whole source once
     test              alike, on the test tiles
     ```
 
     Each training batch must contain at least one labelled pixel.
-    Each evaluation epoch uses a separate merger for chip logits.
-    The Dataset supplies the full target when a source is complete.
-    Evaluation and prediction use the same merged logits.
+    Evaluation keeps one complete source and its merged logits on the model device.
 
     Args:
-        model: A `Model` consuming named rasters and derived context.
+        model: A `Module` consuming named GeoTensors.
             Keep third-party networks inside a `Module`.
         num_classes: Logit bands, one per class of the DataModule's `class_map`.
         nodata: Class ID of target pixels without a class, as the DataModule
@@ -52,7 +54,7 @@ class SemSegModule(LightningModule):
             with a learning rate of 0.001.
         param_groups: Override optimizer options by glob on parameter names.
             The first matching pattern wins. Unmatched parameters use the
-            optimizer defaults. For example, `[{"params": "module.encoder.*", "lr": 1e-4}]`
+            optimizer defaults. For example, `[{"params": "operation.module.encoder.*", "lr": 1e-4}]`
             sets the encoder learning rate. Use `"requires_grad": False`
             to freeze a group.
         lr_scheduler: Scheduler constructor called with the optimizer.
@@ -63,7 +65,6 @@ class SemSegModule(LightningModule):
             `f1_per_class`, `precision_macro` and `recall_macro`.
 
     Raises:
-        TypeError: The supplied network is missing the GeoSave `Model` interface.
         ValueError: The nodata value is a class ID.
 
     Examples:
@@ -75,7 +76,7 @@ class SemSegModule(LightningModule):
 
     def __init__(
         self,
-        model: Model,
+        model: Module,
         num_classes: int,
         *,
         nodata: int,
@@ -86,10 +87,6 @@ class SemSegModule(LightningModule):
         metrics: list[SegmentationMetric] | None = None,
     ) -> None:
         super().__init__()
-        if not isinstance(model, Model):
-            raise TypeError(
-                "Expected a geosave.ml.torch.Model. Use Module.wrap for a PyTorch network."
-            )
 
         # Python supplies a live network. LightningCLI supplies a constructor
         # recipe in the checkpoint hyperparameters, which can be saved safely.
@@ -115,24 +112,52 @@ class SemSegModule(LightningModule):
         self.val_metrics = task_metrics.clone(prefix="val_")
         self.test_metrics = task_metrics.clone(prefix="test_")
 
-    def forward(self, **inputs: torch.Tensor) -> torch.Tensor:
-        context = self.model.context
-        pixels = next(tensor for key, tensor in inputs.items() if key not in context)
-        logits = self.model(**inputs)
-        if not isinstance(logits, torch.Tensor) or not logits.is_floating_point():
-            raise TypeError("segmentation requires one floating tensor of logits")
+    def forward(
+        self,
+        *args: TensorDict | GeoTensor | torch.Tensor,
+        **kwargs: GeoTensor | torch.Tensor | None,
+    ) -> torch.Tensor | TensorDict:
+        """Run the model on a batch of images.
 
-        expected = (pixels.shape[0], self.num_classes, *pixels.shape[-2:])
-        if logits.shape != expected:
-            raise ValueError(
-                f"expected logits shaped {expected}, got {tuple(logits.shape)}"
-            )
-        return logits
+        Args:
+            *args: Positional model inputs, including a TensorDict batch.
+            **kwargs: Named images with pixels shaped `(B, C, H, W)` or
+                `(B, T, C, H, W)` and any optional model inputs.
+
+        Returns:
+            Named inputs return logits shaped `(B, classes, H, W)`. A positional
+            TensorDict receives the model outputs and is returned in place.
+        """
+        return self.model(*args, **kwargs)
+
+    def predict_chipped(self, images: TensorDict) -> torch.Tensor:
+        """Predict batches of windows and blend logits on one source grid.
+
+        Args:
+            images: One complete row with batch size one, keyed by model input name.
+
+        Returns:
+            Float32 logits shaped `(1, class, height, width)`.
+        """
+        data = cast("SemSegDataModule", getattr(self.trainer, "datamodule"))
+        (source,) = images.unbind(0)
+        chipper = TensorChipper(
+            source,
+            size=data.chip_size,
+            overlap=data.chip_overlap,
+            mode=data.chip_padding,
+        )
+        merger = TensorMerger(chipper, window=data.merge_window)
+        for indices in batched(range(len(chipper)), data.batch_size):
+            chips = cast(TensorDict, torch.stack([chipper[index] for index in indices]))
+            chip_logits = self(**chips)
+            for index, logits in zip(indices, chip_logits, strict=True):
+                merger.add(index, logits)
+        return merger.merge().unsqueeze(0)
 
     def training_step(self, batch, batch_idx):
-        pixels, context, target = batch
-
-        logits = self(**pixels, **context)
+        images, target = batch
+        logits = self(**images)
         loss = self.criterion(logits, target)
 
         self.train_metrics.update(logits, target)
@@ -155,87 +180,34 @@ class SemSegModule(LightningModule):
     def on_validation_epoch_start(self):
         if self.trainer.world_size > 1:
             raise ValueError("Whole-source validation requires one process.")
-
         self.val_metrics.reset()
-        data = cast("SemSegDataModule", getattr(self.trainer, "datamodule"))
-        self.val_dataset = data.val_dataset
-        self.val_merger = RasterMerger(
-            self.val_dataset.chipper, window=data.merge_window, store=None
-        )
 
     def validation_step(self, batch, batch_idx):
-        pixels, context, chip_indexes = batch
-        batch_logits = self(**pixels, **context).float().cpu().numpy()
+        images, target = batch
+        logits = self.predict_chipped(images)
+        self.val_metrics.update(logits, target)
 
-        for chip_index, chip_logits in zip(
-            chip_indexes.tolist(), batch_logits, strict=True
-        ):
-            source_index = self.val_merger.add(chip_index, chip_logits)
-            if source_index is None:
-                continue
-
-            source_logits = torch.from_numpy(self.val_merger.merge(source_index))
-            target = self.val_dataset.targets[source_index].gs.to_tensor()
-            if (target == self.nodata).all():
-                continue
-
-            source_logits = source_logits.unsqueeze(0).to(self.device)
-            target = target.unsqueeze(0).to(self.device)
-            self.val_metrics.update(source_logits, target)
-
-            if not self.trainer.sanity_checking:
-                # Each labelled source contributes once to the epoch mean.
-                loss = self.criterion(source_logits, target)
-                self.log("val_loss", loss, batch_size=1)
+        # Give each labelled source equal weight, regardless of its nodata area.
+        if not self.trainer.sanity_checking and (target != self.nodata).any():
+            loss = self.criterion(logits, target)
+            self.log("val_loss", loss, batch_size=1)
 
     def on_validation_epoch_end(self):
-        # Lightning's sanity check can stop partway through a source.
         if not self.trainer.sanity_checking:
-            self.val_merger.check_complete()
-            if not has_updates(self.val_metrics):
-                raise ValueError("validation has no labelled target pixels")
             self.log_dict(self.val_metrics.compute())
-
-        del self.val_merger, self.val_dataset
 
     def on_test_epoch_start(self):
         if self.trainer.world_size > 1:
             raise ValueError("Whole-source testing requires one process.")
-
         self.test_metrics.reset()
-        data = cast("SemSegDataModule", getattr(self.trainer, "datamodule"))
-        self.test_dataset = data.test_dataset
-        self.test_merger = RasterMerger(
-            self.test_dataset.chipper, window=data.merge_window, store=None
-        )
 
     def test_step(self, batch, batch_idx):
-        pixels, context, chip_indexes = batch
-        batch_logits = self(**pixels, **context).float().cpu().numpy()
-
-        for chip_index, chip_logits in zip(
-            chip_indexes.tolist(), batch_logits, strict=True
-        ):
-            source_index = self.test_merger.add(chip_index, chip_logits)
-            if source_index is None:
-                continue
-
-            source_logits = torch.from_numpy(self.test_merger.merge(source_index))
-            target = self.test_dataset.targets[source_index].gs.to_tensor()
-            if (target == self.nodata).all():
-                continue
-
-            source_logits = source_logits.unsqueeze(0).to(self.device)
-            target = target.unsqueeze(0).to(self.device)
-            self.test_metrics.update(source_logits, target)
+        images, target = batch
+        logits = self.predict_chipped(images)
+        self.test_metrics.update(logits, target)
 
     def on_test_epoch_end(self):
-        self.test_merger.check_complete()
-        if not has_updates(self.test_metrics):
-            raise ValueError("test split has no labelled target pixels")
-
         self.log_dict(self.test_metrics.compute())
-        del self.test_merger, self.test_dataset
 
     def configure_optimizers(self) -> OptimizerLRScheduler:
         params = group_parameters(self.model, self.param_groups)

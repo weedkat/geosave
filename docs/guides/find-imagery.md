@@ -18,15 +18,15 @@ import geosave as gs
 region = gs.GeoRegion.from_bbox((-121.82, 38.52, -121.79, 38.55), timespan="2025-06")
 product = gs.products.Sentinel2L2A(
     bands=["B04", "B03", "B02", "B08", "SCL"],
-    provider=gs.products.Sentinel2Provider.element84,
+    provider="element84",
     filter="eo:cloud_cover <= 20",
 )
 ```
 
 ```python title="Needs internet access"
 series = product.load(region)
-print(series.sizes, series.gs.crs_name)
-print(series["SCL"].gs.flags.class_map)
+print(series.sizes, series.gs.crs.epsg)
+print(series["SCL"].gs.class_map)
 ```
 
 Each variable has dimensions `(time, y, x)` on a 10 m grid.
@@ -37,11 +37,9 @@ pixels lazy. An empty search raises `ValueError`. Widen the date range or
 relax the cloud filter if needed.
 
 If a Sentinel-2 tile has been reprocessed, you can
-[choose a processing baseline](../reference/products.md#choose-a-sentinel-2-processing-version).
+[choose a processing baseline](../reference/products.md#choose-a-sentinel-2-processing-baseline).
 
-The cloud filter applies to a whole tile. To exclude clouds in your area,
-[mask individual pixels and make a monthly composite](prepare-imagery.md#indices-and-masks).
-To inspect one acquisition, use the product's band names in the same NDVI
+The cloud filter applies to a whole tile. To inspect one acquisition, use the product's band names in the same NDVI
 calculation as First map.
 
 ```python title="Uses the series loaded above"
@@ -85,8 +83,8 @@ If the first result is the area you want, use
 
 ## Search
 
-Use this route when you want to inspect Item IDs and asset names before
-loading pixels. You can run it independently of the product example.
+Use this route when you want to inspect Item IDs and asset keys before
+loading raster values. You can run it independently of the product example.
 
 ```python
 import geosave as gs
@@ -114,7 +112,7 @@ print(sorted(items[0].assets))
 `search_items` returns a list of PySTAC Items. Use `client.search(query)`
 instead for a catalog GeoDataFrame you can [explore](explore.md).
 When changing providers, check `client.collections()` and the first Item's
-asset names. Both can differ between catalogs.
+asset keys. Both can differ between catalogs.
 
 | Provider | Client |
 | --- | --- |
@@ -130,10 +128,8 @@ from odc.geo.geobox import GeoBox
 
 grid = GeoBox.from_geopolygon(region.extent, crs="EPSG:32610", resolution=10)
 
-scene = gs.stac.load_dataset(
-    items, geobox=grid, bands=["red", "nir"], chunks={}, stamps=["raster"],
-)
-print(scene.gs.variable_names, scene.sizes)
+scene = gs.stac.load_dataset(items, geobox=grid, bands=["red", "nir"], chunks={})
+print(scene.gs.spatial_vars, scene.sizes)
 ```
 
 The GeoBox fixes CRS, resolution, extent and pixel placement. With `chunks={}`,
@@ -144,22 +140,22 @@ GeoSave reads `data_type` and `nodata` from `raster:bands` or from STAC 1.1
 assets and their `bands` entries. A band can override its asset's defaults.
 The `dtype` and `nodata` load options select the output type and fill value.
 
-The optional `"raster"` stamp adds each band's declared scale and offset.
-Call `scene.gs.mask_and_scale()` to decode the stored values. See
-`gs.stac.stamps.STAMPS` for the built-in stamps.
+The loaded bands keep their stored values. GeoSave checks calibration
+across Items and reads spectral attributes and class labels from the first
+Item. Use `scene.gs.mask_and_scale()` to decode the measurements.
 
 For Sentinel-2 reflectance, use `product.load(region, items=items, geobox=grid)`
 with the Earth Search product above. The product also handles missing
 catalog declarations and accounts for an offset the provider may have
-already applied to the pixels. Direct STAC loading uses the published
-metadata and your `stac_cfg` settings.
+already applied to the stored values. Direct STAC loading uses the published
+metadata and your [`stac_cfg` settings](../reference/stac.md#configure-a-collection).
 
 | Option | Effect |
 | --- | --- |
 | `groupby="solar_day"` | one time step per local solar day, mosaicking adjacent Items |
 | `like=reference` | copy another raster's grid in place of `geobox=` |
 | `patch_url=client.patch_url` | sign asset URLs for Planetary Computer or Copernicus Data Space |
-| `with_properties=["eo:cloud_cover"]` | load a variable along `time`. Add `"properties"` to `stamps` to make it a [marked coordinate](../concepts/metadata.md#stac-properties). |
+| `with_properties=["eo:cloud_cover"]` | add cloud cover as a [coordinate](../concepts/metadata.md#stac-properties) along `time` |
 
 ODC uses the first Item to choose the output bands. A band that appears only
 in later Items can be omitted. Within a collection, ODC also reuses the

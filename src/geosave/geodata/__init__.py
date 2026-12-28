@@ -7,4 +7,6 @@ The public names are declared in `geosave`. Importing this package registers
 the `gs` and `stac` accessors on the native classes.
 """
 
-from . import register as _register  # noqa: F401 registers native .gs accessors
+# Importing these modules registers their accessors.
+from .raster.xarray import dataarray, dataset, datatree  # noqa: F401
+from .vector import catalog, item, record, vector  # noqa: F401

@@ -3,10 +3,10 @@ from typing import Literal
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from tensordict.nn import dispatch
+from tensordict import TensorDictBase
 
-from geosave.ml.torch.models.composition.module import Module
-from geosave.ml.torch.models.composition.published import Published
+from geosave.ml.torch.models.module import Module
+from geosave.ml.torch.models.published import Published
 from geosave.ml.torch.models.registry import DECODER
 
 
@@ -254,11 +254,17 @@ class DPT(Module):
 
         self.feature_channels = fusion_channels
 
-    @dispatch(auto_batch_size=False)
-    def forward(self, tensordict):
+    def forward(
+        self,
+        pyramid: TensorDictBase | list[torch.Tensor],
+        prefix_tokens: TensorDictBase | list[torch.Tensor],
+    ) -> torch.Tensor:
         """Fuse multi-scale ViT features into a single dense map."""
-        pyramid = tensordict["pyramid"].to_pytree()
-        prefix_tokens = tensordict["prefix_tokens"].to_pytree()
+        if isinstance(pyramid, TensorDictBase):
+            pyramid = pyramid.to_pytree()
+        if isinstance(prefix_tokens, TensorDictBase):
+            prefix_tokens = prefix_tokens.to_pytree()
+
         reassembled_levels = []
 
         # DINOv3 at 224 × 224, spatial sizes with a shared fusion width
@@ -285,5 +291,4 @@ class DPT(Module):
             feature_map = fusion_block(features, feature_map)
 
         assert feature_map is not None, "Fusion blocks should produce a fused output"
-        tensordict["feature_map"] = feature_map
-        return tensordict
+        return feature_map

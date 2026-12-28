@@ -9,8 +9,9 @@ from lightning.pytorch.cli import LRSchedulerCallable, OptimizerCallable
 from lightning.pytorch.utilities.types import OptimizerLRScheduler
 from torch import nn
 
+from geosave.geodata.raster.torch.geotensor import GeoTensor
 from geosave.ml.torch.metrics.classification import ClassificationMetrics
-from geosave.ml.torch.models.composition.model import Model
+from geosave.ml.torch.models.module import Module
 from geosave.ml.torch.optim.param_groups import group_parameters
 
 
@@ -39,7 +40,7 @@ class ClassificationModule(LightningModule):
 
     def __init__(
         self,
-        model: Model,
+        model: Module,
         num_classes: int,
         *,
         criterion: Callable[..., nn.Module] = nn.CrossEntropyLoss,
@@ -65,13 +66,22 @@ class ClassificationModule(LightningModule):
         self.val_metrics = task_metrics.clone(prefix="val_")
         self.test_metrics = task_metrics.clone(prefix="test_")
 
-    def forward(self, **inputs: torch.Tensor) -> torch.Tensor:
-        """Return one vector of class logits for each sample in the batch."""
+    def forward(self, **inputs: torch.Tensor | GeoTensor) -> torch.Tensor:
+        """Run the model on a batch of images.
+
+        Args:
+            **inputs: Named images with pixels shaped `(B, C, H, W)` or
+                `(B, T, C, H, W)` and any optional model inputs.
+
+        Returns:
+            Class logits shaped `(B, classes)`.
+        """
         logits = self.model(**inputs)
         if not isinstance(logits, torch.Tensor) or not logits.is_floating_point():
             raise TypeError("classification requires one floating tensor of logits")
 
-        batch_size = next(iter(inputs.values())).shape[0]
+        image = inputs[self.model.required_in_keys[0]]
+        batch_size = image.shape[0]
         expected = (batch_size, self.num_classes)
         if logits.shape != expected:
             raise ValueError(
@@ -80,9 +90,9 @@ class ClassificationModule(LightningModule):
         return logits
 
     def training_step(self, batch, batch_idx):
-        pixels, context, target = batch
+        images, target = batch
 
-        logits = self(**pixels, **context)
+        logits = self(**images)
         loss = self.criterion(logits, target)
 
         self.train_metrics.update(logits, target)
@@ -101,9 +111,9 @@ class ClassificationModule(LightningModule):
         self.train_metrics.reset()
 
     def validation_step(self, batch, batch_idx):
-        pixels, context, target = batch
+        images, target = batch
 
-        logits = self(**pixels, **context)
+        logits = self(**images)
         loss = self.criterion(logits, target)
 
         self.val_metrics.update(logits, target)
@@ -114,8 +124,8 @@ class ClassificationModule(LightningModule):
         self.val_metrics.reset()
 
     def test_step(self, batch, batch_idx):
-        pixels, context, target = batch
-        logits = self(**pixels, **context)
+        images, target = batch
+        logits = self(**images)
         self.test_metrics.update(logits, target)
 
     def on_test_epoch_end(self):

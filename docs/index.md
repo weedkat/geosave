@@ -41,7 +41,7 @@ or [explore the layers on an interactive map](guides/explore.md#work-with-multip
 
 | Start with | What you can do |
 | --- | --- |
-| A place and dates | [Find imagery](guides/find-imagery.md) and [prepare bands on a common grid](guides/prepare-imagery.md). |
+| A place and dates | [Find imagery](guides/find-imagery.md). |
 | Your own files | [Open rasters and vectors](guides/read-write.md), [publish a searchable STAC catalog](guides/catalogs.md) or [serve a map](guides/explore.md#serve-a-map-for-your-team). |
 | A trained pipeline | [Predict over a region](guides/pipeline.md#predict-over-a-region) or [supply local imagery](guides/pipeline.md#use-imagery-you-already-have). [Inspect the inputs](guides/pipeline.md#inspect-the-inputs-and-reuse-the-model) to reuse `pipeline.model`. |
 | Images and labels | [Try one training step on the CPU](guides/train.md#train-on-the-sample-pair). Then [pair your own files](guides/training-data.md) for supervised segmentation or add unlabelled images with [FixMatch](reference/tasks.md#segmentationfixmatch). |

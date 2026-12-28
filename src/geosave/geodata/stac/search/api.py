@@ -63,7 +63,7 @@ class StacClient:
     def cdse(cls) -> StacClient:
         """Connect to the Copernicus Data Space Ecosystem catalog.
 
-        Searching needs no account. To read pixels, set `CDSE_S3_ACCESS_KEY`
+        Searching needs no account. To read raster values, set `CDSE_S3_ACCESS_KEY`
         and `CDSE_S3_SECRET_KEY` and pass `patch_url=client.patch_url` to the
         loader. The base package signs each `s3://eodata` href for HTTPS access.
 
@@ -108,7 +108,7 @@ class StacClient:
             >>> client.search(StacQuery(collections=["forest"]))["id"].tolist()
             ['forest_20250601', 'forest_20250611']
         """
-        from geosave.geodata.stac.catalog.table import create_catalog
+        from geosave.geodata.vector.catalog import create_catalog
 
         items = self.search_items(query)
         collection_ids = dict.fromkeys(

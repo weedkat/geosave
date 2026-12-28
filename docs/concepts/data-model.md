@@ -13,7 +13,7 @@ variables can hold NumPy arrays or lazy Dask arrays.
 | Part | Holds |
 | --- | --- |
 | `coords` | spatial axes place pixels on a [grid](grids.md), and `time` dates the observations |
-| `data_vars` | the arrays, one per band, each using the dimensions it needs |
+| `data_vars` | spatial variables such as reflectance and nonspatial variables such as cloud percentage per observation |
 | `attrs` | metadata about the values, such as their scale factor or nodata |
 
 The [sample scene](../assets/sample-scene.tif) holds four bands on the
@@ -27,7 +27,7 @@ scene = gs.open_raster("sample-scene.tif")
 red = scene["red"]
 red_and_nir = scene[["red", "nir"]]
 
-red.dims, red.shape, red_and_nir.gs.variable_names
+red.dims, red.shape, red_and_nir.gs.spatial_vars
 ```
 
 ```text
@@ -50,20 +50,41 @@ values["red"].item(), values["nir"].item()
 ```
 
 These are [stored integers](metadata.md#declaring-and-decoding-values).
-`.compute()` reads the selected data. A time series can also hold
-`red(time, y, x)` alongside a static elevation band `dem(y, x)`.
-Use `series.isel(time=0)` to select the first observation.
+`.compute()` reads the selected data.
+
+In a time series, `red(time, y, x)` and `dem(y, x)` both span the two
+spatial dimensions. Their names appear in `series.gs.spatial_vars`, in
+`series.data_vars` order. A variable such as `cloud_cover(time)` does not. Use `series.isel(time=0)` for the first observation.
+
+| Operation | What happens to the other variables |
+| --- | --- |
+| Decode the bands | `cloud_cover(time)` and other nonspatial variables stay unchanged. |
+| Plot, or compute raster or zonal statistics | Only spatial variables contribute bands. |
+| Crop | xarray slices every variable that uses a cropped axis. |
+| Reproject | Independent variables pass through. Drop fields tied to the old grid, such as `scan_angle(x)`, before changing grids. xarray raises an error if the old and new axis lengths conflict. |
+| Composite over time | Only dated bands are reduced. Static variables such as `dem(y, x)` stay in the result. Per-observation properties drop out because the new dates describe intervals. |
 
 ## Stack and split bands
 
-Use `.gs.to_array()` to put compatible bands on a labelled `band` axis.
-The order follows your selection. Split that axis back into variables
-with `.gs.to_dataset()`.
+Use xarray's `.to_dataarray("band")` to put the bands on a labelled `band`
+axis for computation. xarray stacks every data variable, so select the bands
+first, in the order you need.
+
+| Output | What travels with the pixels |
+| --- | --- |
+| `.to_dataarray("band")` | Grid, band labels and coordinates such as `time` |
+| `.to_dataarray("band").gs.to_tensor()` | Grid and dates |
+
+Stacking gives every band one dtype and drops the metadata of each band, such
+as its units, nodata and class names. [Decode](metadata.md#declaring-and-decoding-values)
+the bands before stacking, and keep the Dataset when you want to save them.
+
+Split the axis back into variables with `.to_dataset("band")`.
 
 ```python
-stacked = red_and_nir.gs.to_array()
-restored = stacked.gs.to_dataset()
-assert restored.gs.variable_names == ("red", "nir")
+stacked = red_and_nir.to_dataarray("band")
+restored = stacked.to_dataset("band")
+assert restored.gs.spatial_vars == ("red", "nir")
 
 stacked.dims, stacked.shape, stacked.band.values.tolist()
 ```
@@ -84,7 +105,7 @@ explain these objects in full.
 | Data | Object | Accessor |
 | --- | --- | --- |
 | one band, or bands stacked on `band` | `xr.DataArray` | `.gs` |
-| bands on one grid, one variable each | `xr.Dataset` | `.gs` |
+| bands on one grid and any nonspatial variables | `xr.Dataset` | `.gs` |
 | rasters on several grids, such as two satellites | `xr.DataTree` (raster tree) | `.gs` |
 | features with geometry | `GeoDataFrame` | `.gs` |
 | STAC Items, one per row (a catalog) | `GeoDataFrame` | `.stac` |
@@ -117,14 +138,14 @@ type(image.gs).__name__, type(tree.gs).__name__
 ```
 
 ```text
-('GeoDataset', 'GeoDataTree')
+('GSDatasetAccessor', 'GSDataTreeAccessor')
 ```
 
 A [raster pipeline](prediction.md) accepts supplied rasters or acquires
 products for a region. It preprocesses the resulting mapping and returns a task-specific
 `PipelineOutput`. For example, `SegmentationOutput.class_ids` is a DataArray
-and `ClassificationOutput.classifications` is a GeoDataFrame. The output defines how
-to [publish its fields](../guides/pipeline.md#publish-the-result).
+and `ClassificationOutput.classifications` is a GeoDataFrame. See how to
+[save each result](../guides/pipeline.md#publish-the-result).
 
 ## Selecting a vector row
 
@@ -147,46 +168,21 @@ item = row.stac.to_item()
 For just one Item, `catalog.iloc[[0]].stac.to_items()[0]` keeps the CRS
 on a one-row table and converts only that geometry to WGS84.
 
-## Validation
+## Checks
 
-Use the `image` and `tree` from [Raster trees](#raster-trees) below.
-Each rule is a function that checks one requirement. Pass the rules your
-operation needs to `.gs.validate()`. It runs them in order and stops at the
-first failure. The checks leave the data unchanged.
+Each operation checks what it needs and raises an error that names the problem.
 
-For a Dataset or DataArray, `.gs.validate()` first checks that ODC can
-identify a grid and that its [pixel centers](grids.md#keep-pixel-centers-on-the-grid)
-agree with the spatial axes. Add `georeferenced` when the operation needs to locate
-those pixels on Earth. To stack bands with the same units, packing and
-class definitions, also check `same_pixel_meaning`.
+| Check | Error |
+| --- | --- |
+| `.gs.geobox` on values without a pixel grid | `RasterValidationError` |
+| rasters on different grids | `xarray.AlignmentError` |
+| a class ID or nodata code outside the pixel dtype | `OverflowError` |
+| composites of packed values, or averages of class IDs | `RasterValidationError` |
+| `.gs.to_cog()` and `.gs.to_geotiff()` on bands with different dtypes, class names or packing | `RasterValidationError` |
 
-```python
-from geosave.geodata.raster.rules.common import georeferenced
-from geosave.geodata.raster.rules.dataset import same_encoding, same_pixel_meaning
-
-image.gs.validate(georeferenced, same_pixel_meaning, same_encoding)
-```
-
-`same_pixel_meaning` checks what the current pixels represent. `same_encoding`
-checks whether the bands can share a storage dtype and CF packing. For
-example, two decoded reflectance bands can have the same units but different
-stored fill codes. `.gs.to_array()` can stack their measurements and leaves
-out the conflicting encoding. When publishing a STAC Item, put those bands
-in separate COGs to preserve each encoding.
-
-A raster tree first checks that each raster is a leaf with its own grid.
-To check that pixels line up across leaves, add `aligned_grids`.
-
-```python
-from geosave.geodata.raster.rules.datatree import aligned_grids
-
-tree.gs.validate(aligned_grids)
-```
-
-Here `aligned_grids` checks the CRS, resolution and pixel alignment. Cropped
-rasters can pass this check even when their extents differ. Use
-`same_geobox` from the same module when the extents must also match.
-Raster rules inspect metadata without computing pixels. A failed rule raises
-`RasterValidationError`. Vector rules check a table or a single row and raise
-`VectorValidationError`. Catalog validation checks for STAC Item rows before
-applying any additional rules.
+On a GeoDataFrame or row, `.gs.validate()` checks that each geometry is
+present, nonempty and valid. Passing vector rules runs only the requested
+checks. For example, `valid_timespan` checks dates and interval bounds when
+supplied and accepts undated rows. Vector rules raise `VectorValidationError`.
+Catalog validation always checks the required STAC Item columns. An Item
+can have a null geometry.

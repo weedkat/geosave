@@ -2,8 +2,8 @@
 
 from typing import Any
 
-from ..composition.builder import ModelBuilder
-from ..composition.model import Model
+from ..builder import ModelBuilder
+from ..module import Module
 from ..registry import DETECTION
 
 
@@ -15,7 +15,7 @@ def create_detection_model(
     pretrained: bool = False,
     in_channels: int = 3,
     architecture_args: dict[str, Any] | None = None,
-) -> Model:
+) -> Module:
     """Locate objects and return boxes, labels and scores per image.
 
     Args:
@@ -38,5 +38,4 @@ def create_detection_model(
     }
     architecture_args = {**architecture_defaults, **(architecture_args or {})}
 
-    builder.add("detector", architecture_cls, **architecture_args)
-    return builder.build()
+    return builder.instantiate(architecture_cls, **architecture_args)

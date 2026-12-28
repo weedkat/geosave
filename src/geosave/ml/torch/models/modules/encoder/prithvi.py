@@ -4,12 +4,10 @@ from typing import TYPE_CHECKING, cast
 
 import torch
 from tensordict import TensorDict
-from tensordict.nn import dispatch
 
-from geosave.geodata.raster.context.spatial import read_centroid
-from geosave.geodata.raster.context.temporal import read_day_of_year, read_year
-from geosave.ml.torch.models.composition.module import Module
-from geosave.ml.torch.models.composition.published import Published
+from geosave.geodata.raster.torch.geotensor import GeoTensor
+from geosave.ml.torch.models.module import Module
+from geosave.ml.torch.models.published import Published
 from geosave.ml.torch.models.registry import ENCODER
 
 if TYPE_CHECKING:
@@ -174,30 +172,26 @@ class Prithvi(BasePrithvi):
         "prithvi_eo_v2_600": {"out_indices": (7, 15, 23, 31)},
     }
 
-    @dispatch(auto_batch_size=False)
-    def forward(self, tensordict):
+    def forward(self, image: torch.Tensor | GeoTensor) -> tuple[TensorDict, TensorDict]:
         """Extract multi-scale intermediate features from the ViT."""
-        image = tensordict["image"]
-        features = self.model.forward_features(self._transpose_time_band(image))
-        pyramid, prefix_tokens = self._extract_pyramid(features)
-        tensordict["pyramid"] = pyramid
-        tensordict["prefix_tokens"] = prefix_tokens
-        return tensordict
+        if isinstance(image, GeoTensor):
+            image = image.tensor
+
+        image_tensor = self._transpose_time_band(image)
+        features = self.model.forward_features(image_tensor)
+        return self._extract_pyramid(features)
 
 
 @ENCODER.register("prithvi_tl")
 class PrithviTL(BasePrithvi):
     """Prithvi encoder conditioned on acquisition time and geographic location.
 
-    The pipeline reads `centroid`, `year` and `day_of_year` from each chip.
+    A GeoTensor supplies both coordinates. Tensor calls accept either
+    coordinate tensor independently.
     """
 
-    in_keys = ["image", "centroid", "year", "day_of_year"]
-    context = {
-        "centroid": read_centroid,
-        "year": read_year,
-        "day_of_year": read_day_of_year,
-    }
+    in_keys = ["image"]
+    opt_in_keys = ("temporal_coords", "location_coords")
     out_keys = ["pyramid", "prefix_tokens"]
 
     MODEL_SPECS: dict[str, dict] = {
@@ -268,19 +262,28 @@ class PrithviTL(BasePrithvi):
             vpt_dropout=vpt_dropout,
         )
 
-    @dispatch(auto_batch_size=False)
-    def forward(self, tensordict):
-        """Extract multi-scale intermediate features, conditioned on time/location."""
-        image, centroid, year, day_of_year = (tensordict[key] for key in self.in_keys)
-        # The pretrained model counts days from zero.
-        temporal = torch.stack([year, day_of_year - 1], dim=-1).float()
-        location = centroid.float()
+    def forward(
+        self,
+        image: torch.Tensor | GeoTensor,
+        temporal_coords: torch.Tensor | None = None,
+        location_coords: torch.Tensor | None = None,
+    ) -> tuple[TensorDict, TensorDict]:
+        """Extract features using each image's location and acquisition time."""
+        if image is None:
+            raise ValueError("PrithviTL requires an image.")
+
+        if isinstance(image, GeoTensor):
+            # Pair each frame's year and zero-based day on the last axis.
+            # (B, T) + (B, T) → (B, T, 2)
+            day = image.day_of_year - 1
+            temporal_coords = torch.stack([image.year, day], dim=-1).float()
+            location_coords = image.centroid  # (B, 2) — latitude, longitude
+            image = image.tensor
+
+        image_tensor = self._transpose_time_band(image)
         features = self.model.forward_features(
-            self._transpose_time_band(image),
-            temporal_coords=temporal,
-            location_coords=location,
+            image_tensor,
+            temporal_coords=temporal_coords,
+            location_coords=location_coords,
         )
-        pyramid, prefix_tokens = self._extract_pyramid(features)
-        tensordict["pyramid"] = pyramid
-        tensordict["prefix_tokens"] = prefix_tokens
-        return tensordict
+        return self._extract_pyramid(features)

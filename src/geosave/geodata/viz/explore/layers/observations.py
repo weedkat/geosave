@@ -1,4 +1,4 @@
-"""Plan observations from Item metadata and mosaic their source pixels lazily."""
+"""Plan observations from Item metadata and mosaic their source values lazily."""
 
 from __future__ import annotations
 
@@ -8,7 +8,10 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 from odc.geo.geobox import geobox_union_conservative
+from odc.geo.xr import xr_coords
+from xarray.core.utils import equivalent
 
+from geosave.geodata.conventions import END_DATETIME, FLAG_KEYS, START_DATETIME
 from geosave.geodata.vector.utils.time import parse_timespans
 
 
@@ -68,16 +71,14 @@ def plan_observations(selected: pd.DataFrame, by: str | None) -> list[Observatio
 def calendar_buckets(
     observations: list[Observation], frames: xr.Dataset
 ) -> list[Observation]:
-    """Collect sources chronologically within the composite's half-open UTC bounds."""
+    """Collect sources chronologically within the composite's UTC periods."""
     buckets = []
     position = 0
-    for start, end in zip(
-        pd.DatetimeIndex(frames.start_datetime.values),
-        pd.DatetimeIndex(frames.end_datetime.values),
-        strict=True,
-    ):
+    starts = pd.DatetimeIndex(frames[START_DATETIME].values)
+    ends = pd.DatetimeIndex(frames[END_DATETIME].values)
+    for start, end in zip(starts, ends, strict=True):
         rows = []
-        while position < len(observations) and observations[position].start < end:
+        while position < len(observations) and observations[position].start <= end:
             rows.extend(observations[position].rows)
             position += 1
         buckets.append(Observation(start, end, tuple(rows)))
@@ -89,7 +90,7 @@ def align_tiles(tiles: dict[int, xr.Dataset]) -> dict[int, xr.Dataset]:
     first = next(iter(tiles.values()))
     grid = first.gs.geobox
     if not grid.axis_aligned or grid.resolution.y >= 0 or grid.resolution.x <= 0:
-        raise ValueError("Groups require north-up source pixels.")
+        raise ValueError("Groups require north-up source values.")
 
     for tile in tiles.values():
         if (
@@ -100,10 +101,11 @@ def align_tiles(tiles: dict[int, xr.Dataset]) -> dict[int, xr.Dataset]:
         for name, band in tile.data_vars.items():
             if band.dims != first.gs.spatial_dims:
                 raise ValueError("Each Item must have one spatial plane per band.")
-            if band.attrs.get("units") != first[name].attrs.get("units"):
+            if band.gs.units != first[name].gs.units:
                 raise ValueError(f"Units differ for {name}. Convert to one unit first.")
-            if band.gs.flags != first[name].gs.flags:
-                raise ValueError(f"Class definitions differ for {name}.")
+            for key in FLAG_KEYS:
+                if not equivalent(band.attrs.get(key), first[name].attrs.get(key)):
+                    raise ValueError(f"Class definitions differ for {name}.")
 
     try:
         grid = geobox_union_conservative([tile.gs.geobox for tile in tiles.values()])
@@ -113,10 +115,19 @@ def align_tiles(tiles: dict[int, xr.Dataset]) -> dict[int, xr.Dataset]:
             "Reproject them to one grid before grouping."
         ) from error
 
+    y, x = first.gs.spatial_dims
     aligned = {}
     for row, tile in tiles.items():
-        valid = tile.where(np.isfinite(tile))
-        aligned[row] = valid.gs.crop_to_grid(grid, constant_value=np.nan)
+        rows, cols = grid.overlap_roi(tile.gs.geobox)
+        padded = tile.where(np.isfinite(tile)).pad(
+            {
+                y: (rows.start, grid.height - rows.stop),
+                x: (cols.start, grid.width - cols.stop),
+            },
+            constant_values=np.nan,
+            keep_attrs=True,
+        )
+        aligned[row] = padded.assign_coords(xr_coords(grid, dims=(y, x)))
     return aligned
 
 

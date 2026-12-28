@@ -34,7 +34,7 @@ def test_weeks_cross_new_year_and_keep_empty_intervals(fields):
         by=None,
         observations=plan_observations(sources, None),
         sources=sources,
-        tiles=tiles,
+        open_tiles=lambda shrink: tiles,
         excluded=[],
     )
     group.clip_to(fields.iloc[[0]], name="Field")

@@ -9,7 +9,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from geosave.ml.torch.metrics.segmentation import SegmentationMetric
-from geosave.ml.torch.models.composition.model import Model
+from geosave.ml.torch.models.module import Module
 from geosave.ml.torch.tasks.segmentation.supervised.module import (
     SemSegModule as SupervisedSemSegModule,
 )
@@ -38,7 +38,7 @@ class SemSegModule(SupervisedSemSegModule):
 
     def __init__(
         self,
-        model: Model,
+        model: Module,
         num_classes: int,
         *,
         nodata: int,
@@ -69,11 +69,11 @@ class SemSegModule(SupervisedSemSegModule):
         self.unlabeled_weight = unlabeled_weight
 
     def training_step(self, batch, batch_idx):
-        pixels, context, target = batch["labeled"]
+        images, target = batch["labeled"]
         weak = batch["unlabeled"]["weak"]
         strong = batch["unlabeled"]["strong"]
 
-        logits = self(**pixels, **context)
+        logits = self(**images)
         labeled_loss = self.criterion(logits, target)
 
         with torch.no_grad():

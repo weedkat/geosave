@@ -42,7 +42,7 @@ def test_zonal_stats_joins_totals_and_density_quantiles_to_each_field():
 
     stats = fields.gs.zonal_stats(densities, ["sum", "quantile(q=0.9)"], per_area="ha")
     stacked = fields.gs.zonal_stats(
-        densities.gs.to_array(), ["sum", "quantile(q=0.9)"], per_area="ha"
+        densities.to_dataarray("band"), ["sum", "quantile(q=0.9)"], per_area="ha"
     )
     pd.testing.assert_frame_equal(stacked, stats)
     summary = fields.join(stats)
@@ -60,6 +60,7 @@ def test_zonal_stats_tracks_valid_pixel_coverage_and_mean_by_date():
     biomass = build_dataset(
         {"agb": (("time", "y", "x"), pixels)}, grid, time=times, nodata=-9999
     )
+    biomass["sensor"] = ("time", ["A", "B"])
     # The field covers the left column and half of the right column.
     field = gpd.GeoDataFrame(geometry=[box(0, 0, 1.5, 2)], crs=32748)
 

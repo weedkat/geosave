@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import panel as pn
+import param
 from panel.viewable import Viewer
 
 from ..layers.group import RasterGroup
@@ -47,6 +48,14 @@ def availability_rail(group: RasterGroup) -> dict:
 class DatePlayer(pn.ui.DiscretePlayer):
     """Keep the mapping from displayed labels to native timestamps in Python."""
 
+    @param.depends("direction", watch=True)
+    def _update_playback(self) -> None:
+        action = "pause" if self.direction else "play"
+        self.visible_buttons = ["previous", action, "next"]
+
+        if self.direction == 1 and self.value == self.values[-1]:
+            self.value = self.values[0]
+
     def _process_param_change(self, params):
         props = super()._process_param_change(params)
         # A programmatic jump must also reset the slider's last committed index.
@@ -78,7 +87,7 @@ class Timeline(Viewer):
             visible=False,
             interval=1000,
             show_loop_controls=False,
-            visible_buttons=["previous", "play", "pause", "next"],
+            visible_buttons=["previous", "play", "next"],
             size="small",
             align="center",
             sizing_mode="stretch_width",

@@ -6,14 +6,14 @@ from pathlib import Path
 from textwrap import indent
 
 ROOT = Path(__file__).resolve().parents[1]
-GEODATA = ROOT / "src/geosave/geodata"
-OPENERS = GEODATA / "io/openers.py"
+IO = ROOT / "src/geosave/geodata/io"
+OPENERS = IO / "openers.py"
 
 
 def options(path: str, name: str) -> str:
     node = next(
         n
-        for n in ast.parse((GEODATA / path).read_text()).body
+        for n in ast.parse((IO / path).read_text()).body
         if isinstance(n, ast.ClassDef) and n.name == name
     )
     doc = ast.get_docstring(node) or ""
@@ -31,16 +31,16 @@ def options(path: str, name: str) -> str:
 def generate(source: str) -> str:
     sections = {
         "GeoTIFF / COG, JPEG2000, PNG and JPEG": options(
-            "raster/io/geotiff.py", "GeoTIFFOpenOptions"
+            "raster/rasterio.py", "GeoTIFFOpenOptions"
         ),
-        "Zarr": options("raster/io/zarr.py", "ZarrOpenOptions"),
-        "NetCDF": options("raster/io/netcdf.py", "NetCDFOpenOptions"),
+        "Zarr": options("raster/zarr.py", "ZarrOpenOptions"),
+        "NetCDF": options("raster/netcdf.py", "NetCDFOpenOptions"),
         "GeoJSON and GeoPackage": (
             "    layer: GeoPackage only. Omit when the file contains a single layer.\n"
-            + options("vector/io/ogr.py", "OGROpenOptions")
+            + options("vector/ogr.py", "OGROpenOptions")
         ),
         "GeoParquet / STAC GeoParquet": options(
-            "vector/io/geoparquet.py", "GeoParquetOpenOptions"
+            "vector/geoparquet.py", "GeoParquetOpenOptions"
         ),
     }
     lines = source.splitlines(keepends=True)

@@ -1,10 +1,10 @@
 from __future__ import annotations
 
+import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from tensordict.nn import dispatch
 
-from geosave.ml.torch.models.composition.module import Module
+from geosave.ml.torch.models.module import Module
 from geosave.ml.torch.models.registry import HEAD
 
 
@@ -67,12 +67,9 @@ class DenseHead(Module):
         layers.append(nn.Conv2d(in_channels, out_channels, kernel_size=1))
         self.layers = nn.Sequential(*layers)
 
-    @dispatch(auto_batch_size=False)
-    def forward(self, tensordict):
+    def forward(self, feature_map: torch.Tensor) -> torch.Tensor:
         """Project features to per-pixel outputs, resized to `input_size` if given."""
-        feature_map = tensordict["feature_map"]
-        # Example with input_size=224 and K output channels
-        # [B, C, 112, 112] → [B, K, 112, 112] → [B, K, 224, 224]
+
         logits = self.layers(feature_map)
 
         if self.input_size is not None and logits.shape[-2:] != self.input_size:
@@ -83,5 +80,4 @@ class DenseHead(Module):
                 align_corners=False,
             )
 
-        tensordict["logits"] = logits
-        return tensordict
+        return logits

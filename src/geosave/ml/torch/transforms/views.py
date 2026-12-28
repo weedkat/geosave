@@ -2,13 +2,11 @@
 
 from typing import TypedDict
 
-import torch
-
-from geosave.geodata.raster.context.typing import ContextTensors
+from geosave.geodata.raster.torch.geotensor import GeoTensor
 
 from .augmenter import DataKey, ImageAugmenter
 
-type Inputs = dict[str, torch.Tensor]
+type Inputs = dict[str, GeoTensor]
 
 
 class Views(TypedDict):
@@ -17,7 +15,7 @@ class Views(TypedDict):
     Attributes:
         weak: Batched named tensors after the shared spatial augmentation.
         strong: The weak view's tensors with photometric perturbations drawn
-            on top, on the same pixel geometry. Context tensors pass through.
+            on top, on the same pixel geometry. Both views keep the source grid and dates.
     """
 
     weak: Inputs
@@ -25,8 +23,7 @@ class Views(TypedDict):
 
 
 def augment_views(
-    pixels: Inputs,
-    context: ContextTensors,
+    images: Inputs,
     augmenter: ImageAugmenter,
     strong_augmenter: ImageAugmenter,
 ) -> Views:
@@ -36,18 +33,24 @@ def augment_views(
     weak view labels the strong view pixel by pixel.
 
     Args:
-        pixels: Batched pixel tensors to augment together, keyed by input name.
-        context: Named chip context tensors shared by both views.
+        images: Batched GeoTensors to augment together, keyed by input name.
         augmenter: Augmentation shared with labeled training.
         strong_augmenter: Photometric augmentation drawn for the strong view.
 
     Returns:
         The weak and the strong view; other tensors are shared by both.
     """
-    keys: list[DataKey] = ["input" for _ in pixels]
-    weak_pixels = augmenter(*pixels.values(), data_keys=keys)
-    strong_pixels = strong_augmenter(*weak_pixels, data_keys=keys)
+    keys: list[DataKey] = ["input" for _ in images]
+    weak_tensors = augmenter(
+        *(image.tensor for image in images.values()), data_keys=keys
+    )
+    strong_tensors = strong_augmenter(*weak_tensors, data_keys=keys)
 
-    weak = dict(zip(pixels, weak_pixels, strict=True))
-    strong = dict(zip(pixels, strong_pixels, strict=True))
-    return {"weak": {**weak, **context}, "strong": {**strong, **context}}
+    weak = {}
+    strong = {}
+    for (name, image), first, second in zip(
+        images.items(), weak_tensors, strong_tensors, strict=True
+    ):
+        weak[name] = image.replace(tensor=first)
+        strong[name] = image.replace(tensor=second)
+    return {"weak": weak, "strong": strong}

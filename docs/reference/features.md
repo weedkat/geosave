@@ -23,16 +23,15 @@ or [save selected bands](../guides/read-write.md#save-selected-bands).
 
 | Goal | Functions | Meaning |
 | --- | --- | --- |
-| Map vegetation | [`ndvi`](#geosave.geodata.raster.features.ndvi) · [`evi`](#geosave.geodata.raster.features.evi) · [`savi`](#geosave.geodata.raster.features.savi) | Numeric index per pixel |
-| Map water or moisture | [`ndwi`](#geosave.geodata.raster.features.ndwi) · [`mndwi`](#geosave.geodata.raster.features.mndwi) · [`ndmi`](#geosave.geodata.raster.features.ndmi) | Check the required green, near-infrared and shortwave infrared bands |
-| Retain selected Sentinel-2 classes | [`scl_valid_mask`](#geosave.geodata.raster.features.scl_valid_mask) | Keep pixels where the result is true |
-| Flag clouds or shadows | [`scl_cloud_mask`](#geosave.geodata.raster.features.scl_cloud_mask) · [`shadow_mask`](#geosave.geodata.raster.features.shadow_mask) | True marks a flagged pixel |
+| Map vegetation | [`ndvi`](#geosave.geodata.raster.xarray.features.ndvi) · [`evi`](#geosave.geodata.raster.xarray.features.evi) · [`savi`](#geosave.geodata.raster.xarray.features.savi) | Numeric index per pixel |
+| Map water or moisture | [`ndwi`](#geosave.geodata.raster.xarray.features.ndwi) · [`mndwi`](#geosave.geodata.raster.xarray.features.mndwi) · [`ndmi`](#geosave.geodata.raster.xarray.features.ndmi) | Check the required green, near-infrared and shortwave infrared bands |
+| Retain selected Sentinel-2 classes | [`scl_valid_mask`](#geosave.geodata.raster.xarray.features.scl_valid_mask) | Keep pixels where the result is true |
+| Flag clouds or shadows | [`scl_cloud_mask`](#geosave.geodata.raster.xarray.features.scl_cloud_mask) · [`shadow_mask`](#geosave.geodata.raster.xarray.features.shadow_mask) | True marks a flagged pixel |
 
 The sample has no scene classification layer (SCL).
-[Try a four-pixel SCL example](products.md#product-masks) or
-[apply masks to a full scene](../guides/prepare-imagery.md#indices-and-masks).
+[Try a four-pixel SCL example](products.md#product-masks).
 
-::: geosave.geodata.raster.features
+::: geosave.geodata.raster.xarray.features
     options:
       show_root_heading: false
       show_submodules: false

@@ -3,24 +3,54 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
+from tensordict import TensorDict
 from terratorch.registry import BACKBONE_REGISTRY
 from torch import nn
 
-from geosave.geodata.raster.context.readers import read_context
-from geosave.ml.torch import Model
+from geosave.geodata.raster.torch.geotensor import GeoTensor
+from geosave.ml.torch import ModelBuilder
 from geosave.ml.torch.models.modules.encoder.prithvi import Prithvi, PrithviTL
-from geosave.typing import Dataset
+from tests.geodata.raster.conftest import optical
 
 
-def test_prithvi_tl_derives_location_and_frame_dates_from_the_image(scene: Dataset):
-    encoder = PrithviTL(weights="prithvi_eo_v2_tiny_tl", input_size=32, num_frames=2)
-    model = Model({"model": encoder})
+def test_prithvi_tl_geotensor_matches_native_coordinates():
+    encoder = PrithviTL(
+        weights="prithvi_eo_v2_tiny_tl",
+        bands=["RED", "NIR_NARROW"],
+        input_size=32,
+        num_frames=2,
+    )
+    model = ModelBuilder().add("encoder", encoder).build().eval()
+    raster = optical(shape=(32, 32)).astype("float32").to_dataarray("band")
+    image = GeoTensor.stack([raster.gs.to_tensor()])
+    temporal = torch.tensor([[[2024.0, 0.0], [2024.0, 31.0]]])
+    location = image.centroid
 
-    context = read_context({"image": scene}, model.context)
+    with torch.inference_mode():
+        expected = encoder(
+            image.tensor, temporal_coords=temporal, location_coords=location
+        )
+        result = model(TensorDict(image=image, batch_size=[1]))
+        native = model(
+            image=image.tensor, temporal_coords=temporal, location_coords=location
+        )
+        inputs = TensorDict(
+            image=image.tensor,
+            temporal_coords=temporal,
+            location_coords=location,
+            batch_size=[1],
+        )
+        routed = model(inputs)
 
-    np.testing.assert_allclose(context["centroid"], [51.0, 11.0])
-    np.testing.assert_array_equal(context["year"], [2024, 2024])
-    np.testing.assert_array_equal(context["day_of_year"], [366, 1])
+    assert model.required_in_keys == ["image"]
+    with pytest.raises(ValueError, match="requires an image"):
+        model(temporal_coords=temporal)
+    for actual, value in zip(native, expected, strict=True):
+        torch.testing.assert_close(actual.to_pytree(), value.to_pytree())
+
+    for key, value in zip(encoder.out_keys, expected, strict=True):
+        torch.testing.assert_close(routed[key].to_pytree(), value.to_pytree())
+        torch.testing.assert_close(result[key].to_pytree(), value.to_pytree())
 
 
 def test_named_bands_keep_their_pretrained_patch_embedding(tmp_path: Path) -> None:
@@ -96,11 +126,10 @@ def test_prithvi_reorders_geodata_temporal_pixels(
         frames = 2 if temporal else 1
         model(
             image,
-            centroid=torch.tensor([[51.0, 11.0]] * 2),
-            year=torch.full((2, frames), 2024),
-            day_of_year=torch.full((2, frames), 366),
+            temporal_coords=torch.tensor([[[2024.0, 365.0]] * frames] * 2),
+            location_coords=torch.tensor([[51.0, 11.0]] * 2),
         )
-        # The pretrained model counts days from zero.
+        # Native coordinates pass through unchanged.
         torch.testing.assert_close(
             backbone.context["temporal_coords"],
             torch.tensor([[[2024.0, 365.0]] * frames] * 2),
@@ -125,14 +154,6 @@ def test_without_transpose_time_band_a_series_reaches_prithvi_unchanged(
     model = encoder(out_indices=[0], num_frames=2, transpose_time_band=False)
     # Already in Prithvi's order: (batch, band, time, y, x).
     image = torch.arange(2 * 3 * 2 * 4 * 4, dtype=torch.float32).reshape(2, 3, 2, 4, 4)
-    if isinstance(model, PrithviTL):
-        model(
-            image,
-            centroid=torch.tensor([[51.0, 11.0]] * 2),
-            year=torch.full((2, 2), 2024),
-            day_of_year=torch.full((2, 2), 366),
-        )
-    else:
-        model(image)
+    model(image)
 
     torch.testing.assert_close(backbone.received, image)

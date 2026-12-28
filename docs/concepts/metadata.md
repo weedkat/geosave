@@ -5,26 +5,47 @@ xarray objects using CF conventions.
 
 | Information | Where it lives | Read | Write |
 | --- | --- | --- | --- |
-| CRS and grid | spatial coordinates | `.gs.crs`, `.gs.geobox` | `.gs.reproject` |
-| nodata | variable attrs (`_FillValue` or a single `missing_value`) | `.gs.nodata` | `.gs.write_nodata` |
-| scale, offset and valid limits | variable attrs | `.gs.packing` | `.gs.write_packing` |
-| class meanings and colours | variable attrs (`flag_values`, `flag_meanings`) | `.gs.flags` | `.gs.write_flags` |
-| units, long name | variable attrs | `.gs.description` | native `attrs` |
-| dataset title, summary and license | Dataset attrs | `.gs.acdd` | `.gs.write_acdd` |
-| linked STAC Collection and extension schemas | Dataset attrs | `.gs.stac_collection`, `.gs.stac_extensions` | `stamps=["collection"]` when loading Items |
-| observation period | `start_datetime`, `end_datetime` coordinates | `.gs.timespan` | `.gs.write_time_bounds` |
+| CRS and grid | spatial coordinates | `.gs.crs`, `.gs.geobox` | — |
+| nodata code | variable attrs (`_FillValue`) | `.gs.nodata` | assign it |
+| scale and offset | variable attrs, or encoding after decoding | `band.attrs`, `band.encoding` | the same dictionaries |
+| class names and colours | variable attrs | `.gs.class_map`, `.gs.color_map` | assign it |
+| spectral band | variable attrs | `.gs.common_name`, `.gs.center_wavelength`, `.gs.full_width_half_max` | assign it |
+| units, long name | variable attrs | `.gs.units`, `.gs.long_name` | assign it |
+| RGB composite | Dataset attrs | `.gs.rgb` | assign it |
+| dataset title, summary, keywords and license | Dataset attrs | `.gs.title`, `.gs.summary`, `.gs.keywords`, `.gs.license` | assign it |
+| observation period | `start_datetime` and `end_datetime` coordinates | `.gs.timespan` | `.gs.composite` |
+| temporal aggregation | variable attrs | `.gs.cell_methods` | `.gs.composite` |
 
-[Attr groups](../reference/attrs.md) read related attrs as one validated value.
+Assigning a property changes the raster's `attrs` in place. Assign `None` to
+remove one. Bands keep their own metadata, so loop over a Dataset to set it.
+
+```python title="With a scene holding red and nir"
+for name, wavelength in {"red": 0.665, "nir": 0.842}.items():
+    scene[name].gs.center_wavelength = wavelength
+
+scene.gs.title = "Forest cover"
+```
+
+A plain subset such as `scene[["red"]]` shares its attrs with `scene`, so call
+`copy()` first to change only the subset.
 
 ## Observation periods
 
 One acquisition can have a scalar `time` coordinate. A series has one label
-per observation along `time`. The optional `start_datetime` and
-`end_datetime` coordinates describe the period each observation covers.
-Each label can have its own pair, or all labels can share two scalar endpoints.
-Without explicit endpoints, `.gs.timespan` uses the earliest and latest
-labels as exact instants. An empty time selection has no timespan, even
-when shared endpoints remain on the raster.
+per observation along `time`. A label can also stand for a period, such as
+the month behind a composite. The `start_datetime` and `end_datetime`
+coordinates then hold each period, under the names a STAC Item uses.
+
+```python title="With a decoded series"
+monthly = scene.gs.composite("MS", "median")
+monthly.red.end_datetime  # the end of each month
+monthly.red.gs.cell_methods  # "time: median"
+```
+
+Both coordinates follow a band through selection, so `monthly.red.gs.timespan`
+covers the same months as `monthly.gs.timespan`. Without them, `.gs.timespan`
+uses the earliest and latest labels as exact instants. `.gs.cell_methods` tells
+how the values were aggregated.
 
 Use datetime coordinates for labels and endpoints. Decode numeric CF time
 coordinates before using them as dates. Rasters can store nanoseconds.
@@ -32,65 +53,42 @@ coordinates before using them as dates. Rasters can store nanoseconds.
 Reading the timespan or creating a region raises an error if converting an
 endpoint would discard any finer precision.
 
-- `series.gs.composite("MS", "median")` reduces decoded observations into
-  monthly bins and records their boundaries.
-- `monthly.gs.write_time_bounds("MS")` adds those boundaries to existing
-  month-start labels without changing the pixels.
-- When [loading Items](../guides/find-imagery.md#load-onto-a-grid),
-  `stamps=["observation_period"]` uses the earliest start and latest end
-  of the Items in each time step. For interval Items, also pass
-  `with_properties=PERIOD_REQUESTS` from
-  `geosave.geodata.products.stac.stamps.period`. An instant uses its time label
-  for both endpoints.
-
 ## STAC properties
 
-Use `with_properties` to load one value per time step. Add
-`stamps=["properties"]` to make each loaded property a coordinate, keeping
-it out of the raster bands when you publish. ODC names `eo:cloud_cover`
-`eo_cloud_cover` by default. You can choose a shorter name in the request.
+Use `with_properties` to load one value per time step. Each
+property becomes a coordinate along `time`, and `eo:cloud_cover` is named
+`eo_cloud_cover`.
 
 ```python title="With Items and a grid from Find imagery"
-scene = gs.stac.load_dataset(
-    items,
-    geobox=grid,
-    chunks={},
-    with_properties=[{"key": "eo:cloud_cover", "name": "cloud"}],
-    stamps=["properties"],
-)
+properties = [
+    "eo:cloud_cover",
+    {"key": "platform", "dtype": "str"},
+    {"key": "start_datetime", "dtype": "datetime64[ns]", "nodata": "NaT"},
+]
+scene = gs.stac.load_dataset(items, geobox=grid, chunks={}, with_properties=properties)
+clear = scene.sel(time=scene.eo_cloud_cover < 20)
 ```
 
-When several Items form one observation, ODC combines their properties.
-For example, its default numeric average gives cloud cover of 30 for two
-Items with values 20 and 40. Select one observation before reading its
-properties. `.gs.read_stac_properties()` loads only the marked coordinates
-and leaves the pixels lazy.
+ODC reads a bare name as `float32`. Request text and dates with a `dtype`.
+When several Items form one observation, ODC combines their values. Its
+default numeric average gives 30 for two Items with values 20 and 40.
+Supply a `fuser` in the request to combine them another way.
 
-The `stac_property` attribute keeps the original key through a later
-`.rename()`. Each key needs its own coordinate. If two keys such as `eo:cloud_cover` and
-`eo_cloud_cover` would share a name, give them distinct names in the load
-request. Avoid names already used by bands or coordinates such as `time`.
+New Items take their footprint and dates from the raster. The Dataset's
+`title`, `summary`, `keywords` and `license` attrs become the Item's title,
+description, keywords and license. Set other properties on the Item.
 
-GeoSave omits missing scalar properties and preserves literal text such as
-`"nan"`. When building a new Item, the region supplies `datetime` or
-`start_datetime` and `end_datetime`. Set these through the raster's dates
-and bounds. The properties `created` and `updated` describe the metadata
-itself. Supply a datetime or ISO timestamp and GeoSave converts it to UTC.
-
-The separate `"collection"` stamp stores the linked Collection metadata
-and extension schema URLs in Dataset attrs.
+```python title="With the scene loaded above"
+observation = scene.isel(time=0)
+item = gs.stac.StacItem.from_ds(observation)
+item.properties["eo:cloud_cover"] = observation.eo_cloud_cover.item()
+```
 
 ## Declaring and decoding values
 
 A sensor can store a measurement as a compact integer digital number (DN).
-Open a raster with `mask_and_scale=False` to keep those numbers for cropping,
-selection or masking. Use `mask_and_scale=True` on open, or call
-`.gs.mask_and_scale()` later, when an operation needs physical measurements.
-The band's metadata determines the conversion. The dtype alone cannot tell
-you whether pixels are decoded.
-
-Here the file uses `uint16` codes. Stored zero means missing, while a measured
-zero comes from DN 2.
+Declare how to read those numbers in the band's `attrs`, under their CF names.
+The band still holds the stored values.
 
 ```python
 import numpy as np
@@ -98,46 +96,39 @@ import xarray as xr
 
 import geosave as gs
 
-pixels = xr.DataArray(np.array([[0, 2, 4, 6]], dtype="uint16"), dims=("y", "x"))
-packing = gs.attrs.CFPacking(
-    fill_value=0,
-    valid_range=[1, 4],
-    scale_factor=np.float32(0.5),
-    add_offset=np.float32(-1),
-)
+pixels = np.array([[1000, 0]], dtype="uint16")
+scene = xr.Dataset({"red": (("y", "x"), pixels)})
+scene.red.gs.nodata = 0
+scene.red.attrs["scale_factor"] = 0.0001
 
-stored = pixels.gs.write_packing(packing)
-keep = xr.DataArray([[True, True, False, True]], dims=("y", "x"))
-
-masked = stored.gs.mask(keep)
-
-assert masked.dtype == np.uint16
-np.testing.assert_array_equal(masked, [[0, 2, 0, 6]])
-
-decoded = stored.gs.mask_and_scale()
-
-assert decoded.dtype == np.float32
-np.testing.assert_allclose(decoded, [[np.nan, 0, 1, np.nan]])
-np.testing.assert_allclose(decoded.gs.mask(keep), [[np.nan, 0, np.nan, np.nan]])
+measurements = scene.gs.mask_and_scale()
+np.testing.assert_allclose(measurements.red, [[0.1, np.nan]])
 ```
 
-1. **Declare** how to read existing pixels with `.gs.write_packing(...)`.
-   Use `.gs.write_nodata(...)` to set just the missing code. Neither method
-   changes pixel values. Integer bands require an exactly representable code.
-2. **Decode** with `.gs.mask_and_scale()` before reducing measurements.
-   GeoSave excludes the fill, every `missing_value`, and values outside
-   the inclusive `valid_range` or `valid_min` and `valid_max`. Here only
-   `2` and `4` survive. Applying `value * 0.5 - 1` gives `0` and `1`.
-3. **Mask** with `.gs.mask(keep)` at either step. Stored integers use their
-   declared code. To change it, pass an unused code as `fill=`. Existing
-   missing pixels get the new code too. Decoded measurements keep missing
-   pixels as NaN.
-4. **Write** with a [GeoSave writer](../guides/read-write.md#rasters).
-   Decoding moves the storage declarations from `attrs` into `encoding`.
-   Calling `.gs.mask_and_scale()` again leaves the measurements unchanged.
-   On a decoded band, `.gs.write_nodata(...)` changes the code used when
-   writing. Choose one before writing missing measurements to an integer
-   file if the original band had no single code.
+Here a stored 1000 becomes 0.1 and a stored 0 becomes NaN. Decoding moves
+the packing from `attrs` to `encoding`, so unchanged measurements are saved as
+they were stored. `.gs.nodata` reads the code in the current values. Decoded
+values use NaN and have none.
+
+```python
+assert scene.red.gs.nodata == 0
+assert measurements.red.gs.nodata is None
+assert measurements.red.encoding["_FillValue"] == 0
+assert measurements.red.encoding["dtype"] == np.dtype("uint16")
+```
+
+A calculation drops the encoding. To store its result as integers, choose the
+storage on the new band. Without a fill code, missing pixels cannot be stored
+as integers.
+
+```python
+halved = measurements.red * 0.5
+halved.encoding = {"dtype": "uint16", "scale_factor": 0.0001, "_FillValue": 0}
+```
+
+GeoSave leaves `valid_min`, `valid_max` and `valid_range` in `attrs` as
+ordinary metadata. Apply a mask explicitly if you want to exclude values
+outside those limits.
 
 ## Imagery and class rasters stay apart
 
@@ -145,42 +136,45 @@ Keep a class raster, such as a training target, in its own variable or
 leaf. Applying an imagery scale factor to class IDs would change the labels.
 Reserve a separate nodata value for missing labels.
 
-For example, open the [training labels](../assets/training-labels.tif)
-and count the share of each class. `gs.class_percent` reads the pixels
-and excludes the declared nodata code, 255 in this file.
+Write class names once and select pixels by name with
+[cf-xarray](https://cf-xarray.readthedocs.io/en/latest/flags.html). Each name
+is a single word.
 
 ```python
-import geosave as gs
+labels = xr.DataArray(np.array([[0, 1]], dtype="uint8"), dims=("y", "x"))
+labels.gs.class_map = {0: "water", 1: "trees"}
 
-labels = gs.open_raster("training-labels.tif")["label"]
-percent = gs.class_percent(labels)
-percent[percent > 0].round(2)
+water = labels.cf == "water"
+np.testing.assert_array_equal(water, [[True, False]])
 ```
 
-```text
-trees          18.18
-crops          18.35
-scrub          47.06
-bare_ground    16.41
-Name: percent, dtype: float64
+Assign colours after the names with
+`labels.gs.color_map = {0: "#0000FF", 1: "#00FF00"}`. Classes you leave out get
+a colour when the band is drawn.
+
+Remapping changes the pixel values and removes the old legend and nodata. Map
+the nodata code like any other value, then declare the new nodata and names on
+the result.
+
+```python
+target = labels.gs.remap({0: 1, 1: 2})
+assert target.gs.class_map is None
+target.gs.class_map = {1: "water", 2: "trees"}
 ```
 
-Use `band.gs.write_flags(class_map={0: "water", 1: "trees"})` to name class
-IDs. Pass `color_map={0: "#0000FF", 1: "#00FF00"}` to choose their colours.
-Read the mappings from `band.gs.flags.class_map` and `band.gs.flags.color_map`
-on the returned band.
+For packed quality flags, one observation can have several flags set.
+Use `scene.Fmask.cf == "cloud"` to select the HLS cloud bit. Such a band
+has no single class name per value, so its `class_map` is `None`.
 
-Each ID must fit both the current pixels and the file dtype exactly. For example,
-decoding a `uint8` label band to mask missing values leaves its storage
-dtype in the encoding. Class 300 still requires a wider storage dtype.
+Each ID must fit the pixel dtype. Class 300 needs a wider dtype than `uint8`.
 
 ## Round trips
 
 | Format | How it records observation time |
 | --- | --- |
-| Zarr | Keeps the `time`, `start_datetime` and `end_datetime` coordinates. |
-| NetCDF | Stores periods as CF bounds on `time`. Shared endpoints expand to one pair per label. GeoSave restores the two coordinates on read. |
-| GeoTIFF / COG | Stores one timestamp in `TIFFTAG_DATETIME` at whole-second precision and the period in `time_coverage_start` and `time_coverage_end`. |
+| Zarr | Keeps `time`, `start_datetime` and `end_datetime`. |
+| NetCDF | Stores the period as CF bounds named `time_bnds`. Opening a file with CF time bounds restores both coordinates. |
+| GeoTIFF / COG | Stores one timestamp in `TIFFTAG_DATETIME` and the period in `time_coverage_start` and `time_coverage_end`. Equal endpoints keep the fractional seconds of an instant. |
 
 For NetCDF and Zarr, the writers add CF axis metadata to the stored grid
 without changing the source coordinates. [Publishing a STAC Item](../guides/catalogs.md)

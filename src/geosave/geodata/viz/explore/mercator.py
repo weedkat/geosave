@@ -98,15 +98,6 @@ def find_zoom_level(view: GeoBox) -> int:
     return min(max(zoom, 0), MAX_ZOOM)
 
 
-def create_zoom_grid(bounds: BoundingBox, zoom: int) -> GeoBox:
-    """Return a Web Mercator grid covering `bounds` at the zoom level's pixel size."""
-    return GeoBox.from_bbox(
-        bounds.to_crs("EPSG:3857"),
-        crs="EPSG:3857",
-        resolution=ZOOM_0_PIXEL_SIZE / 2**zoom,
-    )
-
-
 def create_view(
     x_range: tuple[float, float], y_range: tuple[float, float], shape: tuple[int, int]
 ) -> GeoBox:

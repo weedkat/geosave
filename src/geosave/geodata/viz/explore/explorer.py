@@ -199,7 +199,6 @@ class Explorer(Viewer):
             >>> geometry = explorer.drawn_geometry
             >>> region = gs.GeoRegion.from_geometry(geometry, timespan="2025-06")
             >>> catalog = client.search(query.set_region(region))
-            >>> scene.gs.crop(geometry)
         """
         polygons = []
         for explorer in [self, *self._sessions]:
@@ -243,7 +242,7 @@ class Explorer(Viewer):
                         return
 
     def inspect_row(self, table: str, row: int) -> None:
-        """Inspect a feature or STAC Item without loading pixels or moving the map.
+        """Inspect a feature or STAC Item without loading raster values or moving the map.
 
         Args:
             table: Name of a table in this Explorer.

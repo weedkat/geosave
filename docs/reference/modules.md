@@ -27,7 +27,7 @@ The models namespace also exposes these [PyTorch interfaces](ml-torch.md).
 
 | Purpose | Public names |
 | --- | --- |
-| Compose | [Model](ml-torch.md#geosave.ml.torch.Model) · [Module](ml-torch.md#geosave.ml.torch.Module) · [ModelBuilder](ml-torch.md#geosave.ml.torch.ModelBuilder) · [Published](ml-torch.md#geosave.ml.torch.Published) |
+| Compose | [Module](ml-torch.md#geosave.ml.torch.Module) · [ModelBuilder](ml-torch.md#geosave.ml.torch.ModelBuilder) · [Published](ml-torch.md#geosave.ml.torch.Published) |
 | Discover | [list_models](ml-torch.md#geosave.ml.torch.list_models) · [list_modules](ml-torch.md#geosave.ml.torch.list_modules) · [list_encoder_weights](ml-torch.md#geosave.ml.torch.list_encoder_weights) |
 | Inspect | [describe_module](ml-torch.md#geosave.ml.torch.describe_module) · [ModuleInfo](ml-torch.md#geosave.ml.torch.ModuleInfo) |
 
@@ -76,9 +76,8 @@ channel count from the band list in `encoder_args`. Extra keys in
 argument dictionaries are ignored, including misspellings. A missing required
 argument still raises a constructor error.
 
-When using `Model.from_config`, put constructor arguments in the
-corresponding module's `init_args`. For each omitted argument, the builder uses
-the last module that published a value under that name.
+`ModelBuilder.add()` uses the most recent published value for an omitted
+argument. `Module.from_config()` reconstructs each module from its saved arguments.
 
 ## Reusable modules
 

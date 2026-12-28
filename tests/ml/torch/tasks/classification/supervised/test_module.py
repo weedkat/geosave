@@ -11,7 +11,7 @@ from lightning.pytorch.cli import LightningCLI
 from odc.geo.geobox import GeoBox
 
 import geosave as gs
-from geosave.ml import AutoPipeline
+from geosave.ml import AutoPipeline, preprocess_rasters
 from geosave.ml.torch.tasks.classification.supervised import (
     ClassificationModule,
 )
@@ -35,7 +35,7 @@ def test_loss_and_accuracy_use_one_class_per_sample():
 
     logits = module(image=image)
     assert logits.shape == (3, 2)
-    loss = module.training_step(({"image": image}, {}, target), 0)
+    loss = module.training_step(({"image": image}, target), 0)
 
     torch.testing.assert_close(loss, torch.nn.functional.cross_entropy(logits, target))
     accuracy = (logits.argmax(dim=1) == target).float().mean()
@@ -125,7 +125,8 @@ def test_cli_release_keeps_the_preparation_and_legend(tmp_path):
     module = cli.model.eval()
     data = cli.datamodule
     sample = {"image": gs.open_raster(tmp_path / "test-1.tif")}
-    pixels = data.preprocessor(sample)["image"].gs.to_tensor()
+    image = preprocess_rasters(sample, data.preprocessing)["image"]
+    pixels = image.to_dataarray("band").gs.to_tensor().float().tensor
     np.testing.assert_allclose(pixels[0], red + 1)
     np.testing.assert_allclose(pixels[1], red)
     with torch.inference_mode():

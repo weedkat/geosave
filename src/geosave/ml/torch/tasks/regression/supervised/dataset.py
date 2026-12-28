@@ -1,20 +1,18 @@
 """Random training crops and systematic evaluation chips for regression."""
 
-from collections.abc import Mapping
+from collections.abc import Sequence
 
 import xarray as xr
 from dask.base import compute
+from tensordict import TensorDict
 from torch.utils.data import Dataset
 
 import geosave as gs
-from geosave.errors import RasterValidationError
-from geosave.geodata.raster.context.readers import read_context
-from geosave.geodata.raster.context.typing import ContextReader
-from geosave.geodata.raster.sampling.chipper import RasterChipper
-from geosave.geodata.raster.transform.extent import Padding
-from geosave.geodata.raster.utils.rasters import get_shared_grid
-from geosave.ml.pipeline.preprocessing.raster.base import RasterPreprocessor
-from geosave.typing import NamedRasters
+from geosave.geodata.raster.xarray.transforms.chips import RasterChipper
+from geosave.geodata.raster.xarray.utils.grid import common_geobox
+from geosave.ml.pipeline.preprocessing.raster.base import RasterStep, preprocess_rasters
+from geosave.ml.torch.tasks.sampling import crop_pair
+from geosave.typing import NamedRasters, Padding
 
 
 class RegressionDataset(Dataset):
@@ -26,8 +24,8 @@ class RegressionDataset(Dataset):
     Args:
         raster_paths: Named input paths for each row.
         target_paths: Target files in the same row order.
-        preprocessor: Steps applied to the input rasters.
-        context_readers: Readers for context derived from the sampled grid and dates.
+        preprocessing: Steps applied to the input rasters.
+        raster_keys: Prepared rasters to sample for the model.
         chip_size: Side length of the square sample in pixels.
         chip_overlap: Shared pixels or fraction of the chip size on each axis.
         chip_padding: How to extend inputs beyond the source grid.
@@ -39,15 +37,15 @@ class RegressionDataset(Dataset):
         raster_paths: list[dict[str, str]],
         target_paths: list[str],
         *,
-        preprocessor: RasterPreprocessor,
-        context_readers: Mapping[str, ContextReader[NamedRasters]],
+        preprocessing: Sequence[RasterStep],
+        raster_keys: list[str],
         chip_size: int,
         chip_overlap: int | float = 0,
         chip_padding: Padding = "reflect",
         variables: list[str],
     ) -> None:
-        self.preprocessor = preprocessor
-        self.context_readers = context_readers
+        self.preprocessing = preprocessing
+        self.raster_keys = raster_keys
         self.variables = variables
 
         inputs = [self.open_inputs(paths) for paths in raster_paths]
@@ -55,17 +53,16 @@ class RegressionDataset(Dataset):
             inputs, size=chip_size, overlap=chip_overlap, mode=chip_padding
         )
         self.targets: list[xr.Dataset] = []
-        for source, path in zip(self.chipper.sources, target_paths, strict=True):
+        for rasters, path in zip(inputs, target_paths, strict=True):
             target = self.open_target(path)
-            target.gs.validate()
-            if target.gs.geobox != source.geobox:
-                raise RasterValidationError(f"target {path!r} is on a different grid")
+            common_geobox({**rasters, path: target})
             self.targets.append(target)
 
     def open_inputs(self, paths: dict[str, str]) -> NamedRasters:
         """Open and preprocess one row of named rasters lazily."""
         rasters = {name: gs.open_raster(path) for name, path in paths.items()}
-        return self.preprocessor(rasters)
+        prepared = preprocess_rasters(rasters, self.preprocessing)
+        return {name: prepared[name] for name in self.raster_keys}
 
     def open_target(self, path: str) -> xr.Dataset:
         """Open this row's target measurements in prediction order."""
@@ -82,7 +79,7 @@ class RegressionDataset(Dataset):
         return len(self.chipper)
 
     def __getitem__(self, index: int):
-        """Return one input chip, its context and its index."""
+        """Return one GeoTensor per input and the chip index."""
         return self.__getitems__([index])[0]
 
     def __getitems__(self, indices: list[int]):
@@ -92,18 +89,19 @@ class RegressionDataset(Dataset):
             A list of samples in the requested order before collation.
 
             ```text
-            (pixels, context, index)
-             pixels   tensors by input name, (band, y, x) or (time, band, y, x)
-             context  tensors by context input name
+            (images, index)
+             images   GeoTensors by input name, (band, y, x) or (time, band, y, x)
              index    chip index for merging predictions
             ```
         """
         chips = compute(*[self.chipper[index] for index in indices])
         samples = []
         for index, chip in zip(indices, chips, strict=True):
-            pixels = {name: raster.gs.to_tensor() for name, raster in chip.items()}
-            context = read_context(chip, self.context_readers, output="tensor")
-            samples.append((pixels, context, index))
+            images = {
+                name: scene.to_dataarray("band").gs.to_tensor().float()
+                for name, scene in chip.items()
+            }
+            samples.append((TensorDict(images, batch_size=[]), index))
         return samples
 
 
@@ -116,8 +114,8 @@ class RandomRegressionDataset(Dataset):
     Args:
         raster_paths: Named input paths for each row.
         target_paths: Target files in the same row order.
-        preprocessor: Steps applied to the input rasters.
-        context_readers: Readers for context derived from the sampled grid and dates.
+        preprocessing: Steps applied to the input rasters.
+        raster_keys: Prepared rasters to sample for the model.
         chip_size: Side length of the square sample in pixels.
         variables: Measurement bands in model output order.
     """
@@ -127,13 +125,13 @@ class RandomRegressionDataset(Dataset):
         raster_paths: list[dict[str, str]],
         target_paths: list[str],
         *,
-        preprocessor: RasterPreprocessor,
-        context_readers: Mapping[str, ContextReader[NamedRasters]],
+        preprocessing: Sequence[RasterStep],
+        raster_keys: list[str],
         chip_size: int,
         variables: list[str],
     ) -> None:
-        self.preprocessor = preprocessor
-        self.context_readers = context_readers
+        self.preprocessing = preprocessing
+        self.raster_keys = raster_keys
         self.variables = variables
 
         self.chip_size = chip_size
@@ -142,12 +140,7 @@ class RandomRegressionDataset(Dataset):
         for paths, target_path in zip(raster_paths, target_paths, strict=True):
             inputs = self.open_inputs(paths)
             target = self.open_target(target_path)
-            grid = get_shared_grid(inputs, validate=True)
-            target.gs.validate()
-            if grid != target.gs.geobox:
-                raise RasterValidationError(
-                    f"target {target_path!r} is on a different grid"
-                )
+            grid = common_geobox({**inputs, target_path: target})
             if not 0 < chip_size <= min(grid.shape):
                 raise ValueError(
                     f"chip_size {chip_size} must fit inside {tuple(grid.shape)} for {target_path!r}"
@@ -159,7 +152,8 @@ class RandomRegressionDataset(Dataset):
     def open_inputs(self, paths: dict[str, str]) -> NamedRasters:
         """Open and preprocess one row of named rasters lazily."""
         rasters = {name: gs.open_raster(path) for name, path in paths.items()}
-        return self.preprocessor(rasters)
+        prepared = preprocess_rasters(rasters, self.preprocessing)
+        return {name: prepared[name] for name in self.raster_keys}
 
     def open_target(self, path: str) -> xr.Dataset:
         """Open this row's target measurements in prediction order."""
@@ -180,16 +174,16 @@ class RandomRegressionDataset(Dataset):
 
         Returns:
             ```text
-            (pixels, context, target)
-             pixels   tensors by input name, (band, y, x) or (time, band, y, x)
-             context  tensors by context input name
+            (images, target)
+             images   GeoTensors by input name, (band, y, x) or (time, band, y, x)
              target   float32 measurements, (variable, y, x)
             ```
         """
-        inputs = gs.random_crop(self.inputs[index], size=self.chip_size)
-        target = self.targets[index].gs.crop_to_grid(get_shared_grid(inputs))
-        inputs, target = compute(inputs, target)
-
-        pixels = {name: raster.gs.to_tensor() for name, raster in inputs.items()}
-        context = read_context(inputs, self.context_readers, output="tensor")
-        return pixels, context, target.gs.to_tensor()
+        inputs, target = compute(self.inputs[index], self.targets[index])
+        images = {
+            name: scene.to_dataarray("band").gs.to_tensor().float()
+            for name, scene in inputs.items()
+        }
+        # Joint computation can reuse the input Dataset in its original band order.
+        target = target[self.variables].to_dataarray("band")
+        return crop_pair(images, target.gs.to_tensor(), self.chip_size)

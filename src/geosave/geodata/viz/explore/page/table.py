@@ -9,7 +9,7 @@ import pandas as pd
 import panel as pn
 from odc.geo.geom import BoundingBox
 
-from geosave.geodata.vector.utils.time import parse_instants
+from geosave.utils.datetime import parse_instants
 
 from ..catalog import Catalog
 from ..layers.vector import VectorLayer, table_columns

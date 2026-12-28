@@ -8,12 +8,9 @@ import pytest
 import torch
 from odc.geo.geobox import GeoBox
 
-from geosave.geodata.raster.context.spatial import read_centroid
-from geosave.geodata.raster.context.temporal import read_day_of_year
-from geosave.geodata.raster.transform.extent import Padding
-from geosave.ml import MaskAndScale, RasterPreprocessor, SelectBands, Stack
+import geosave as gs
+from geosave.ml import MaskAndScale, SelectBands
 from geosave.ml.torch.tasks.segmentation.supervised.dataset import (
-    RandomSemSegDataset,
     SemSegDataset,
 )
 from tests.conftest import build_dataset
@@ -45,10 +42,9 @@ def build_target_dataset(paths, target_path, remap=None):
     return SemSegDataset(
         [paths],
         [target_path],
-        preprocessor=RasterPreprocessor(),
+        preprocessing=[],
         remap=remap,
-        chip_size=4,
-        context_readers={},
+        raster_keys=list(paths),
     )
 
 
@@ -61,6 +57,7 @@ def test_a_target_opens_as_class_ids_with_nodata(tmp_path):
         build_target_dataset(paths, target_path, {0: 0, 10: 1, 30: 255})
         .targets[0]
         .gs.to_tensor()
+        .tensor
     )
 
     expected = np.eye(8, dtype="int64")
@@ -72,9 +69,13 @@ def test_a_target_opens_as_class_ids_with_nodata(tmp_path):
 def test_a_target_of_class_ids_opens_unchanged_without_remap(tmp_path):
     flags = np.eye(8, dtype="uint8")
     flags[0, 0] = 255
-    paths, target_path = write_tile(tmp_path, flags)
+    paths = {"image": write_raster(tmp_path / "image.tif")}
+    target_path = tmp_path / "target.nc"
+    labels = build_dataset({"flag": (("y", "x"), flags)}, GRID)
+    labels.assign(annotator=7).gs.to_netcdf(target_path)
 
-    target = build_target_dataset(paths, target_path).targets[0].gs.to_tensor()
+    dataset = build_target_dataset(paths, str(target_path))
+    target = dataset.targets[0].gs.to_tensor().tensor
 
     assert target.dtype == torch.int64
     np.testing.assert_array_equal(target, flags)
@@ -87,7 +88,7 @@ def test_raw_class_ids_are_read_lazily_and_passed_to_the_loss(tmp_path):
     with dask.config.set(scheduler=_refuse):
         chips = build_target_dataset(paths, target_path)
 
-    target = chips.targets[0].gs.to_tensor()[-4:, -4:]
+    target = chips.targets[0].gs.to_tensor().tensor[-4:, -4:]
     assert target[-1, -1] == 2
     with pytest.raises(IndexError, match="out of bounds"):
         torch.nn.CrossEntropyLoss(ignore_index=255)(
@@ -131,23 +132,24 @@ def build_series_chips(folder):
         return SemSegDataset(
             [{"image": str(folder / "image.nc")}],
             [str(folder / "target.tif")],
-            preprocessor=RasterPreprocessor([]),
+            preprocessing=[],
             remap=None,
-            chip_size=4,
-            context_readers={"day_of_year": read_day_of_year},
+            raster_keys=["image"],
         )
 
 
 def test_one_row_can_pair_several_frames_with_one_target_and_yield_many_chips(tmp_path):
     chips = build_series_chips(tmp_path)
 
-    assert len(chips) == 4
-    pixels, context, _ = chips[0]
-    assert pixels["image"].shape == (2, 1, 4, 4)
-    assert pixels["image"][:, 0, 0, 0].tolist() == [0, 64]
-    assert context["day_of_year"].tolist() == [1, 32]
+    assert len(chips) == 1
+    images, _ = chips[0]
+    chipper = gs.TensorChipper(images["image"], size=4)
+    assert len(chipper) == 4
+    assert chipper[0].tensor.shape == (2, 1, 4, 4)
+    assert chipper[0].tensor[:, 0, 0, 0].tolist() == [0, 64]
+    assert chipper[0].day_of_year.tolist() == [1, 32]
     torch.testing.assert_close(
-        chips.targets[0].gs.to_tensor(), torch.eye(8, dtype=torch.int64)
+        chips.targets[0].gs.to_tensor().tensor, torch.eye(8, dtype=torch.int64)
     )
 
 
@@ -163,131 +165,125 @@ def test_random_training_crop_pairs_pixels_and_labels_by_row(tmp_path):
         targets.append(target)
 
     with dask.config.set(scheduler=_refuse):
-        dataset = RandomSemSegDataset(
+        dataset = SemSegDataset(
             rows,
             targets,
-            preprocessor=RasterPreprocessor(),
-            chip_size=4,
-            context_readers={"centroid": read_centroid},
+            crop_size=4,
+            preprocessing=[],
+            raster_keys=["image"],
         )
 
     assert len(dataset) == len(rows)
     for index in [1, 0]:
-        pixels, context, labels = dataset[index]
+        images, labels = dataset[index]
+        image = images["image"]
         assert labels.shape == (4, 4)
         assert labels.min() >= 64 * index
-        assert context["centroid"].shape == (2,)
-        torch.testing.assert_close(pixels["image"][0].long(), labels)
+        torch.testing.assert_close(image.tensor[0].long(), labels)
+        offset = int(labels[0, 0]) - 64 * index
+        top, left = divmod(offset, 8)
+        assert image.geobox == GRID[top : top + 4, left : left + 4]
+
+
+def test_a_random_crop_preserves_an_input_named_target(tmp_path):
+    paths, target = write_tile(tmp_path, np.eye(8, dtype="uint8"))
+    dataset = SemSegDataset(
+        [{"target": paths["image"]}],
+        [target],
+        crop_size=4,
+        preprocessing=[],
+        raster_keys=["target"],
+    )
+    images, labels = dataset[0]
+
+    assert torch.all(images["target"].tensor == 2000)
+    assert labels.shape == (4, 4)
+    assert labels.max() <= 1
 
 
 def test_a_model_input_cannot_be_overwritten_by_the_target(tmp_path):
     paths, target = write_tile(tmp_path, np.eye(8, dtype="uint8"))
     chips = build_target_dataset({"target": paths["image"]}, target)
-    pixels, _, _ = chips[0]
-    labels = chips.targets[0].gs.to_tensor()
+    images, labels = chips[0]
 
-    assert torch.all(pixels["target"] == 2000)
+    assert torch.all(images["target"].tensor == 2000)
     torch.testing.assert_close(labels, torch.eye(8, dtype=torch.int64))
 
 
-def test_without_steps_a_chip_holds_the_stored_dtype(tmp_path):
+def test_without_steps_a_chip_holds_the_stored_values_as_float32(tmp_path):
     flags = np.eye(8, dtype="uint8")
     raster_paths, target_path = write_tile(tmp_path, flags)
 
     chips = SemSegDataset(
         [raster_paths],
         [target_path],
-        preprocessor=RasterPreprocessor([]),
+        preprocessing=[],
         remap=None,
-        chip_size=4,
-        context_readers={},
+        raster_keys=["image"],
     )
-    pixels, _, _ = chips[0]
-    target = chips.targets[0].gs.to_tensor()
+    images, target = chips[0]
+    pixels = gs.TensorChipper(images["image"], size=4)[0].tensor
 
-    assert pixels["image"].dtype == torch.uint16
-    assert pixels["image"].shape == (len(BANDS), 4, 4)
-    assert torch.all(pixels["image"] == 2000)
+    assert pixels.dtype == torch.float32
+    assert pixels.shape == (len(BANDS), 4, 4)
+    assert torch.all(pixels == 2000)
     assert target.dtype == torch.int64
 
 
-def build_chips(
-    tmp_path, flags, chip_size, context_readers=None, mode: Padding = "reflect"
-):
+def build_rows(tmp_path, flags):
     raster_paths, target_path = write_tile(tmp_path, flags)
 
     return SemSegDataset(
         [raster_paths],
         [target_path],
-        preprocessor=RasterPreprocessor(
-            [
-                SelectBands(BANDS, targets=["image"]),
-                MaskAndScale(targets=["image"]),
-                Stack(output="image", inputs=["image"], dtype="float32"),
-            ]
-        ),
+        preprocessing=[
+            SelectBands(bands=BANDS, targets=["image"]),
+            MaskAndScale(targets=["image"]),
+        ],
         remap={0: 0, 1: 1},
-        chip_size=chip_size,
-        chip_padding=mode,
-        context_readers=context_readers or {},
+        raster_keys=["image"],
     )
 
 
-def test_evaluation_chip_returns_pixels_context_and_index(tmp_path):
+def test_evaluation_loads_one_full_row(tmp_path):
     flags = np.arange(64, dtype="uint8").reshape(8, 8) % 2
+    dataset = build_rows(tmp_path, flags)
+    images, target = dataset[0]
 
-    chips = build_chips(tmp_path, flags, 4, {"centroid": read_centroid})
-    pixels, context, chip_index = chips[3]
-
-    assert len(chips) == 4
-    assert chip_index == 3
-    assert set(pixels) == {"image"}
-    assert pixels["image"].shape == (4, 4, 4)
-    torch.testing.assert_close(pixels["image"], torch.full((4, 4, 4), 0.2))
-    assert set(context) == {"centroid"}
-    assert context["centroid"].shape == (2,)
-    np.testing.assert_array_equal(chips.targets[0].values, flags)
+    assert len(dataset) == 1
+    assert set(images.keys()) == {"image"}
+    torch.testing.assert_close(images["image"].tensor, torch.full((4, 8, 8), 0.2))
+    assert images["image"].geobox == GRID
+    np.testing.assert_array_equal(target, flags)
 
 
 def test_evaluation_pads_only_the_inputs(tmp_path):
     flags = np.arange(64, dtype="uint8").reshape(8, 8) % 2
-    chips = build_chips(tmp_path, flags, 6)
-    pixels, _, _ = chips[3]
-    assert pixels["image"].shape[-2:] == (6, 6)
-    np.testing.assert_array_equal(chips.targets[0].values, flags)
-
-
-def test_a_batch_reads_as_its_chips_do_one_by_one(tmp_path):
-    flags = np.arange(64, dtype="uint8").reshape(8, 8) % 2
-    chips = build_chips(tmp_path, flags, 4, {"centroid": read_centroid})
-
-    batch = chips.__getitems__([2, 0])
-
-    for (pixels, context, chip_index), expected_index in zip(batch, [2, 0]):
-        expected = chips[expected_index]
-        assert chip_index == expected_index
-        torch.testing.assert_close(pixels["image"], expected[0]["image"])
-        torch.testing.assert_close(context["centroid"], expected[1]["centroid"])
+    images, target = build_rows(tmp_path, flags)[0]
+    chipper = gs.TensorChipper(images["image"], size=6)
+    assert chipper[3].tensor.shape[-2:] == (6, 6)
+    np.testing.assert_array_equal(target, flags)
 
 
 def test_a_dataset_pickles_into_dataloader_workers(tmp_path):
     flags = np.arange(64, dtype="uint8").reshape(8, 8) % 2
-    chips = build_chips(tmp_path, flags, 4)
+    dataset = build_rows(tmp_path, flags)
+    unpickled = pickle.loads(pickle.dumps(dataset))
 
-    unpickled = pickle.loads(pickle.dumps(chips))
-
-    torch.testing.assert_close(unpickled[3][0]["image"], chips[3][0]["image"])
+    torch.testing.assert_close(
+        unpickled[0][0]["image"].tensor, dataset[0][0]["image"].tensor
+    )
 
 
 def test_random_crop_must_fit_the_row(tmp_path):
     paths, target = write_tile(tmp_path, np.zeros((8, 8), dtype="uint8"))
     with pytest.raises(ValueError, match="must fit"):
-        RandomSemSegDataset(
+        SemSegDataset(
             [paths],
             [target],
-            preprocessor=RasterPreprocessor(),
-            context_readers={},
-            chip_size=9,
+            preprocessing=[],
+            raster_keys=["image"],
+            crop_size=9,
         )
 
 
@@ -301,21 +297,16 @@ def test_each_sensor_is_its_own_pixel_input(tmp_path):
     chips = SemSegDataset(
         [{"s2": s2, "s1": s1}],
         [str(target)],
-        preprocessor=RasterPreprocessor(
-            [
-                SelectBands(BANDS, targets=["s2", "s1"]),
-                MaskAndScale(targets=["s2", "s1"]),
-                Stack(output="s2", inputs=["s2"]),
-                Stack(output="s1", inputs=["s1"]),
-            ]
-        ),
+        preprocessing=[
+            SelectBands(bands=BANDS, targets=["s2", "s1"]),
+            MaskAndScale(targets=["s2", "s1"]),
+        ],
         remap={0: 0, 1: 1},
-        chip_size=4,
-        context_readers={"centroid": read_centroid},
+        raster_keys=["s2", "s1"],
     )
-    pixels, context, _ = chips[3]
+    images, _ = chips[0]
 
-    assert list(pixels) == ["s2", "s1"]
-    assert pixels["s1"].shape == (4, 4, 4)
-    assert context["centroid"].shape == (2,)
+    assert list(images.keys()) == ["s2", "s1"]
+    assert images["s1"].tensor.shape == (4, 8, 8)
+    assert images["s1"].geobox == images["s2"].geobox
     np.testing.assert_array_equal(chips.targets[0].values, flags)

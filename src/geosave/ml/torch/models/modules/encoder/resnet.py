@@ -5,12 +5,13 @@ from __future__ import annotations
 from typing import cast
 
 import timm
+import torch
 from tensordict import TensorDict
-from tensordict.nn import dispatch
 from timm.models import FeatureInfo
 
-from geosave.ml.torch.models.composition.module import Module
-from geosave.ml.torch.models.composition.published import Published
+from geosave.geodata.raster.torch.geotensor import GeoTensor
+from geosave.ml.torch.models.module import Module
+from geosave.ml.torch.models.published import Published
 from geosave.ml.torch.models.registry import ENCODER
 
 
@@ -62,16 +63,13 @@ class ResNet18(Module):
         self.input_size = input_size
         self.vit_adapter = False
 
-    @dispatch(auto_batch_size=False)
-    def forward(self, tensordict):
+    def forward(self, image: torch.Tensor | GeoTensor) -> TensorDict:
         """Return feature maps from the four residual stages, finest first."""
-        image = tensordict["image"]
+        if isinstance(image, GeoTensor):
+            image = image.tensor
 
         # 224 × 224 input with default channels, finest to coarsest
         # stride       4             8             16            32
         # [C, H, W]    [64, 56, 56] → [128, 28, 28] → [256, 14, 14] → [512, 7, 7]
         pyramid = self.model(image)
-        tensordict["pyramid"] = TensorDict.from_pytree(
-            pyramid, batch_size=image.shape[:1]
-        )
-        return tensordict
+        return TensorDict.from_pytree(pyramid, batch_size=image.shape[:1])

@@ -22,13 +22,13 @@ import geosave as gs
 
 scene = gs.open_raster("sample-scene.tif")
 
-print(scene.gs.variable_names)
-print(scene.gs.crs_name, scene.gs.resolution)
+print(scene.gs.spatial_vars)
+print(scene.gs.crs.epsg, scene.gs.geobox.resolution)
 ```
 
 ```text
 ('red', 'green', 'blue', 'nir')
-EPSG:32610 Resolution(x=10, y=-10)
+32610 Resolution(x=10, y=-10)
 ```
 
 `scene` is an xarray **Dataset**. Each band is a variable. Selecting
@@ -57,9 +57,9 @@ print(round(ndvi.mean().compute().item(), 3))
 0.404
 ```
 
-[`gs.features.ndvi`](../reference/features.md#geosave.geodata.raster.features.ndvi)
+[`gs.features.ndvi`](../reference/features.md#geosave.geodata.raster.xarray.features.ndvi)
 decodes the bands’ scale, offset and missing values. Its result is one
-[lazy](../concepts/lazy.md) band. Here `.compute()` reads the pixels
+[lazy](../concepts/lazy.md) band. Here `.compute()` reads the band values
 needed for the mean. The name `ndvi` will identify the band in the saved file.
 
 ```python
@@ -77,7 +77,7 @@ cell. A Python script can go straight to the file below.
 
 ## Save and reopen
 
-[`ndvi.gs.to_cog()`](../reference/accessors.md#geosave.geodata.raster.dataarray.GeoDataArray.to_cog)
+[`ndvi.gs.to_cog()`](../reference/accessors.md#geosave.geodata.raster.xarray.dataarray.GSDataArrayAccessor.to_cog)
 writes the named band as a Cloud Optimized GeoTIFF.
 Running this example again replaces the example output.
 
@@ -87,7 +87,7 @@ saved = gs.open_raster(path)
 
 assert saved.gs.geobox == scene.gs.geobox
 assert saved["ndvi"].equals(ndvi)
-print(saved.gs.variable_names)
+print(saved.gs.spatial_vars)
 ```
 
 ```text
@@ -116,12 +116,11 @@ to inspect the image beneath NDVI.
 
 - **File not found** — Check `Path.cwd()` after `from pathlib import Path`,
   or give [`gs.open_raster`](../reference/geosave.md#geosave.open_raster) the full path.
-- **`KeyError` for a band** — Read `scene.gs.variable_names`. For Sentinel-2
+- **`KeyError` for a band** — Read `scene.gs.spatial_vars`. For Sentinel-2
   files named by band code, use `nir="B08", red="B04"`. An RGB image alone
   lacks near-infrared measurements.
 - **Unexpected values** — Check the [packing and nodata metadata](../concepts/metadata.md#declaring-and-decoding-values)
   before applying any manual scaling.
 
-Next, [crop and align imagery](../guides/prepare-imagery.md),
-[publish the sample and its NDVI](../guides/catalogs.md) or
+Next, [publish the sample and its NDVI](../guides/catalogs.md) or
 [train a segmentation model on an image and labels](../guides/train.md#train-on-the-sample-pair).

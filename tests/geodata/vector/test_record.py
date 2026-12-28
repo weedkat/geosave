@@ -8,7 +8,8 @@ import pytest
 from shapely.geometry import box
 
 from geosave.errors import VectorValidationError
-from geosave.geodata.stac.catalog.table import create_catalog
+from geosave.geodata.vector.catalog import create_catalog
+from geosave.utils.timespan import Timespan
 from tests.geodata.stac.conftest import entry
 
 
@@ -18,7 +19,7 @@ def test_an_item_row_reads_its_region_in_wgs84():
     region = catalog.iloc[0].gs.region
 
     assert region.crs == "EPSG:4326"
-    assert region.timespan == (pd.Timestamp("2025-01-01"), pd.Timestamp("2025-01-01"))
+    assert region.timespan == Timespan.parse(("2025-01-01T00:00", "2025-01-01T00:00"))
 
 
 def test_a_plain_row_reads_as_wgs84():
@@ -32,7 +33,7 @@ def test_a_plain_row_reads_as_wgs84():
 
     assert region.crs == "EPSG:4326"
     assert region.extent.geom.equals(fields.geometry.iloc[0])
-    assert region.timespan == (pd.Timestamp("2025-06-01"), pd.Timestamp("2025-06-01"))
+    assert region.timespan == Timespan.parse(("2025-06-01T00:00", "2025-06-01T00:00"))
 
 
 def test_a_projected_row_is_refused():

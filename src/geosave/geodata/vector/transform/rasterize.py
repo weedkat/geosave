@@ -11,7 +11,7 @@ import xarray as xr
 from odc.geo.geobox import GeoBox
 from rasterio import features
 
-from geosave.geodata.raster.utils.wrap import wrap_raster
+from geosave.geodata.raster.xarray.dataarray import wrap_raster
 
 if TYPE_CHECKING:
     from geosave.typing import Dataset
@@ -21,35 +21,38 @@ def rasterize(
     rows: gpd.GeoDataFrame, grid: GeoBox, *, nodata: int | float | None
 ) -> Dataset:
     """Burn one observation's properties onto a grid in the same CRS."""
-    values = rows.drop(columns=rows.geometry.name)
-    present = values.notna().any(axis=1)
-    geometry = rows.geometry.loc[present]
-    values = values.loc[present]
+    attributes = rows.drop(columns=rows.geometry.name)
+    has_attributes = attributes.notna().any(axis=1)
+    geometries = rows.geometry.loc[has_attributes]
+    attributes = attributes.loc[has_attributes]
 
     # Burn row positions once so all properties come from the same feature.
-    feature_ids = np.full(grid.shape, -1, dtype="int32")
-    if not geometry.empty:
+    row_indices = np.full(grid.shape, -1, dtype="int32")
+    if not geometries.empty:
         features.rasterize(
-            zip(geometry, range(len(geometry))),
-            out=feature_ids,
+            zip(geometries, range(len(geometries))),
+            out=row_indices,
             transform=grid.transform,
         )
 
-    covered = feature_ids >= 0
-    source_rows = feature_ids[covered]
+    covered = row_indices >= 0
+    covered_row_indices = row_indices[covered]
     fill = np.nan if nodata is None else nodata
 
     variables = {}
-    for name, column in values.items():
-        data = _pixel_values(column, fill)
-        pixels = np.full(grid.shape, fill, dtype=data.dtype)
-        pixels[covered] = data[source_rows]
-        variables[name] = wrap_raster(pixels, grid, nodata=fill)
+    for name, column in attributes.items():
+        column_values = _column_values(column, fill)
+        raster_values = np.full(grid.shape, fill, dtype=column_values.dtype)
+        raster_values[covered] = column_values[covered_row_indices]
+
+        band = wrap_raster(raster_values, grid)
+        band.gs.nodata = fill
+        variables[name] = band
 
     return cast("Dataset", xr.Dataset(variables))
 
 
-def _pixel_values(column: pd.Series, fill: int | float) -> np.ndarray:
+def _column_values(column: pd.Series, fill: int | float) -> np.ndarray:
     """Encode flags as integers and promote integers when NaN marks missing pixels."""
     dtype = column.dropna().to_numpy().dtype
     if dtype.kind == "b":

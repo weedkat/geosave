@@ -30,7 +30,9 @@ def zonal_stats(
     """Project polygons once and summarise each observation in source row order."""
     from exactextract import exact_extract
 
-    if isinstance(raster, xr.DataArray) and BAND_DIMENSION in raster.dims:
+    if isinstance(raster, xr.Dataset):
+        raster = raster[list(raster.gs.spatial_vars)]
+    elif BAND_DIMENSION in raster.dims:
         raster = raster.gs.to_dataset()
 
     crs = raster.odc.crs

@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from functools import cache
 from typing import cast
 
 import geopandas as gpd
 import pandas as pd
+import pystac
 import xarray as xr
+from odc.geo.geobox import GeoBox
 
 from .group import RasterGroup
 from .observations import align_tiles, plan_observations
@@ -15,6 +18,11 @@ from .raster import RasterLayer
 
 # Relative orbit numbers alone do not identify passes.
 PASS_COLUMNS = ("pass_id", "sat:absolute_orbit", "s2:datatake_id", "datatake_id")
+
+# GDAL stores overviews in 512-pixel tiles. Larger chunks download the
+# neighbours of every tile a view touches, again for each part it reads.
+NATIVE_CHUNK_SIZE = 1024
+OVERVIEW_CHUNK_SIZE = 512
 
 
 def pass_column(frame: pd.DataFrame) -> str | None:
@@ -50,52 +58,107 @@ def collection_name(frame: gpd.GeoDataFrame, catalog: str, raster: xr.Dataset) -
         return key
     if catalog != "Items":
         return catalog
-    if any(band.gs.flags for band in raster.data_vars.values()):
+    if any("flag_meanings" in band.attrs for band in raster.data_vars.values()):
         return "Classification"
     return "Raster"
+
+
+def open_item(item: pystac.Item, grid: GeoBox, *, chunk_size: int) -> xr.Dataset:
+    """Open one Item's bands lazily on a grid, naming its RGB composite."""
+    from geosave.geodata.stac.load import load_dataset
+
+    raster = load_dataset(
+        [item], geobox=grid, chunks={dim: chunk_size for dim in grid.dimensions}
+    )
+    raster = raster[list(raster.gs.spatial_vars)]
+
+    rgb = {}
+    for name, band in raster.data_vars.items():
+        color = band.gs.common_name
+        if color in ("red", "green", "blue"):
+            rgb.setdefault(color, name)
+    if len(rgb) == 3:
+        raster.gs.rgb = (rgb["red"], rgb["green"], rgb["blue"])
+    return raster
+
+
+def coarsen_grid(grid: GeoBox, group: GeoBox, shrink: int) -> GeoBox:
+    """Return the part of the group's coarser grid that one tile covers.
+
+    Tiles rarely start at a multiple of `shrink`, so coarsening each on its own
+    would misalign them. Rounding keeps the pixels whose centre has data.
+    Others would read as 0 when an Item declares no nodata.
+    """
+    coarse = group.zoom_out(shrink)
+    window = []
+    for native, size in zip(group.overlap_roi(grid), coarse.shape, strict=True):
+        start = min(round(native.start / shrink), size - 1)
+        stop = max(round(native.stop / shrink), start + 1)
+        window.append(slice(start, stop))
+    return coarse[tuple(window)]
 
 
 def open_collection(frame: gpd.GeoDataFrame, catalog: str) -> RasterLayer:
     """Open the selected Items on their native grids in original catalog order."""
     import odc.stac
 
-    from geosave.geodata.products.stac.load import load_dataset
-
     sources = cast(gpd.GeoDataFrame, frame.sort_index())
     by = pass_column(sources)
     observations = plan_observations(sources, by)
-    items = sources.stac.to_items()
-    tiles = {}
-    for row, item, parsed in zip(
-        sources.index, items, odc.stac.parse_items(items), strict=True
+    items = dict(zip(sources.index, sources.stac.to_items(), strict=True))
+
+    native = {}
+    for (row, item), parsed in zip(
+        items.items(), odc.stac.parse_items(items.values()), strict=True
     ):
         grids = list(parsed.geoboxes())
         if not grids:
             raise ValueError(f"No raster grid for {item.id}.")
+        grid = grids[0]
         # An individual multi-resolution Item is a display preview on its
         # finest grid. Never use resampled bands for a native-grid analysis.
-        if len(grids) > 1 and len(sources) > 1:
-            raise ValueError("Each grouped Item needs one native grid for all bands.")
-        grid = grids[0]
-        raster = load_dataset(
-            [item],
-            geobox=grid,
-            chunks={dim: 1024 for dim in grid.dimensions},
-            stamps=["raster", "classification", "rgb"]
-            if len(grids) == 1
-            else ["classification", "rgb"],
-        )
         if len(grids) > 1:
-            return RasterLayer(raster, name=collection_name(sources, catalog, raster))
-        tiles[row] = raster.gs.mask_and_scale().isel(time=0, drop=True)
+            if len(sources) > 1:
+                raise ValueError(
+                    "Each grouped Item needs one native grid for all bands."
+                )
+            raster = open_item(item, grid, chunk_size=NATIVE_CHUNK_SIZE)
+            return RasterLayer(
+                raster,
+                name=collection_name(sources, catalog, raster),
+                open_coarser=lambda shrink: open_item(
+                    item, grid.zoom_out(shrink), chunk_size=OVERVIEW_CHUNK_SIZE
+                ),
+            )
+        native[row] = grid
+
+    # Copies of the group and its other intervals reuse the opened tiles.
+    @cache
+    def open_tiles(shrink: int) -> dict[int, xr.Dataset]:
+        grids = native
+        chunk_size = NATIVE_CHUNK_SIZE
+        if shrink > 1:
+            chunk_size = OVERVIEW_CHUNK_SIZE
+            group = next(iter(open_tiles(1).values())).gs.geobox
+            grids = {
+                row: coarsen_grid(grid, group, shrink) for row, grid in native.items()
+            }
+
+        tiles = {}
+        for row, item in items.items():
+            raster = open_item(item, grids[row], chunk_size=chunk_size)
+            decoded = raster.gs.mask_and_scale()
+            # The group supplies its own time index. Keep the other observation coordinates.
+            tiles[row] = decoded.isel(time=0).drop_vars("time")
+        return align_tiles(tiles)
 
     return RasterGroup(
-        collection_name(sources, catalog, next(iter(tiles.values()))),
+        collection_name(sources, catalog, next(iter(open_tiles(1).values()))),
         catalog=catalog,
         by=by,
         observations=observations,
         sources=sources,
-        tiles=align_tiles(tiles),
+        open_tiles=open_tiles,
         excluded=[],
     )
 

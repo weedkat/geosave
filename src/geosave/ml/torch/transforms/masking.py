@@ -50,7 +50,7 @@ def patch_mask(
     patches = torch.zeros_like(scores, dtype=torch.bool)
     patches.scatter_(1, selected, True)
     grid = patches.reshape(batch, 1, rows, columns)
-    pixels = grid.repeat_interleave(patch_size, dim=2).repeat_interleave(
+    mask = grid.repeat_interleave(patch_size, dim=2).repeat_interleave(
         patch_size, dim=3
     )
-    return pixels[:, :, :height, :width].expand_as(target)
+    return mask[:, :, :height, :width].expand_as(target)

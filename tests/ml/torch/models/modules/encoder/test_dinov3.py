@@ -2,8 +2,8 @@
 
 import pytest
 import torch
-from tensordict.nn import TensorDictSequential
 
+from geosave.ml.torch import ModelBuilder
 from geosave.ml.torch.models.modules.encoder.dinov3 import DINOv3, DINOv3Embedding
 
 MODEL_NAME = "vit_small_patch16_dinov3.lvd1689m"
@@ -35,7 +35,7 @@ def test_dinov3_embedding_is_timms_pooled_pre_logits_output(image):
         weights=MODEL_NAME, pretrained=False, input_size=32
     ).eval()
 
-    chain = TensorDictSequential(encoder).eval()
+    chain = ModelBuilder().add("encoder", encoder).build().eval()
 
     with torch.no_grad():
         embedding = chain(image=image)

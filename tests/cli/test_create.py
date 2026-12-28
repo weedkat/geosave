@@ -18,7 +18,7 @@ from typer.testing import CliRunner
 import geosave as gs
 from geosave.cli.create import create_workspace
 from geosave.cli.main import app
-from geosave.ml import AutoPipeline
+from geosave.ml import AutoPipeline, preprocess_rasters
 from geosave.ml.torch import SegmentationPipeline
 from geosave.ml.torch.tasks.segmentation.supervised import (
     SemSegDataModule,
@@ -98,7 +98,7 @@ def test_force_reports_all_conflicts_before_copying(tmp_path):
     assert (root / "main.py").read_text() == "user code"
 
 
-def test_segmentation_reflectance_keeps_the_ingestors_dates():
+def test_segmentation_reflectance_keeps_acquisition_dates():
     config = yaml.safe_load((CONFIGS / "supervised.yaml").read_text())
     parser = ArgumentParser()
     parser.add_argument("--data", type=SemSegDataModule)
@@ -113,14 +113,11 @@ def test_segmentation_reflectance_keeps_the_ingestors_dates():
     for band in acquisitions.data_vars.values():
         band.attrs["scale_factor"] = 0.0001
 
-    observations = data.ingestor(rasters={"image": acquisitions})
-    image = data.preprocessor(observations.rasters)["image"]
+    image = preprocess_rasters({"image": acquisitions}, data.preprocessing)["image"]
 
-    assert isinstance(image, xr.DataArray)
-    assert image.dims == ("time", "band", "y", "x")
+    assert isinstance(image, xr.Dataset)
     xr.testing.assert_identical(image.time, acquisitions.time)
-    assert image.dtype == np.float32
-    np.testing.assert_allclose(image.sel(band="B08").values, 0.6)
+    np.testing.assert_allclose(image.B08.values, 0.6)
 
 
 # A small model without downloads stands in for the guide's pretrained one.
@@ -202,16 +199,14 @@ def test_a_segmentation_workspace_trains_releases_and_maps(tmp_path):
     released = AutoPipeline.from_pretrained(tmp_path / "release", local_files_only=True)
     assert isinstance(released, SegmentationPipeline)
 
-    # Ingested imagery is dated; a published Item needs the date.
     date = np.array(["2025-06-01"], dtype="datetime64[ns]")
     scene = gs.open_raster(tmp_path / "data/test/scene_d.tif").expand_dims(time=date)
-    assert list(released.raster_sources) == ["image"]
     output = released(rasters=scene)
-    catalog = output.publish(tmp_path / "maps")
+    path = output.class_ids.gs.to_cog(tmp_path / "classes.tif")
 
     assert type(released.model) is type(module.model)
-    assert output.class_ids.gs.flags.class_map == {
+    assert output.class_ids.gs.class_map == {
         0: "background",
         1: "target",
     }
-    assert len(catalog) == 1
+    assert path.is_file()

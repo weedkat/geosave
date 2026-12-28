@@ -6,11 +6,11 @@ import matplotlib
 import numpy as np
 import pytest
 import xarray as xr
+from geopy.exc import GeocoderUnavailable
 from matplotlib.axes import Axes
 from odc.geo.geobox import GeoBox
 
-from geosave.geodata.raster import attrs
-from geosave.geodata.region.geocode import Place
+from geosave.geodata.region.geocode import Address
 from geosave.geodata.region.region import GeoRegion
 from tests.conftest import build_dataset as build_raster
 
@@ -31,9 +31,8 @@ def geobox() -> GeoBox:
 def optical() -> xr.Dataset:
     values = np.arange(16, dtype="uint16").reshape(4, 4) * 100
     raster = build_raster({"B04": (("y", "x"), values)}, geobox())
-    return raster.gs.write_packing(
-        attrs.CFPacking(scale_factor=1e-4), target=["B04"]
-    ).gs.write_nodata(0, target=["B04"])
+    raster.B04.attrs.update(scale_factor=1e-4, _FillValue=np.uint16(0))
+    return raster
 
 
 @pytest.fixture
@@ -43,11 +42,9 @@ def labels() -> xr.Dataset:
         [[0, 1, 8, 0], [1, 8, 0, 1], [8, 0, 1, 8], [0, 1, 8, 0]], dtype="uint8"
     )
     raster = build_raster({"landcover": (("y", "x"), class_ids)}, geobox())
-    return raster.gs.write_flags(
-        {0: "water", 1: "trees", 8: "snow"},
-        {0: "#419bdf", 1: "#397d49", 8: "#b39fe1"},
-        target=["landcover"],
-    )
+    raster.landcover.gs.class_map = {0: "water", 1: "trees", 8: "snow"}
+    raster.landcover.gs.color_map = {0: "#419bdf", 1: "#397d49", 8: "#b39fe1"}
+    return raster
 
 
 @pytest.fixture
@@ -61,7 +58,8 @@ def rgb() -> xr.Dataset:
         },
         geobox(),
     )
-    return raster.gs.write_rgb("B04", "B03", "B02")
+    raster.gs.rgb = ("B04", "B03", "B02")
+    return raster
 
 
 def drawn_values(element) -> np.ndarray:
@@ -107,9 +105,8 @@ class TestClassMap:
             [[0, 1, 8, 0], [1, 8, 0, 1], [8, 0, 1, 8], [0, 1, 8, 0]], dtype="uint8"
         )
         raster = build_raster({"cover": (("y", "x"), class_ids)}, geobox(), nodata=0)
-        raster = raster.gs.write_flags(
-            {1: "trees", 8: "snow"}, {1: "#397d49", 8: "#b39fe1"}, target=["cover"]
-        )
+        raster.cover.gs.class_map = {1: "trees", 8: "snow"}
+        raster.cover.gs.color_map = {1: "#397d49", 8: "#b39fe1"}
 
         plot = raster.gs.plot("cover")
         drawn = map_of(plot)
@@ -129,9 +126,10 @@ class TestClassMap:
     def test_custom_nodata_color_keeps_the_label_and_changes_only_the_plot(
         self, labels: xr.Dataset
     ) -> None:
-        cover = labels.landcover.gs.write_nodata(0).gs.write_flags(
-            {0: "unlabelled", 1: "trees", 8: "snow"}, {0: "#000000"}
-        )
+        cover = labels.landcover
+        cover.gs.nodata = 0
+        cover.gs.class_map = {0: "unlabelled", 1: "trees", 8: "snow"}
+        cover.gs.color_map = {0: "#000000"}
 
         plot = cover.gs.plot(nodata_color="#ff0080")
         drawn = map_of(plot)
@@ -158,9 +156,8 @@ class TestConstraints:
         self, rgb: xr.Dataset
     ) -> None:
         # Reflectance sits well inside [0, 1]; drawn as-is it would be near black.
-        reflectance = (rgb.astype("float32") / 16 * 0.3).gs.write_rgb(
-            "B04", "B03", "B02"
-        )
+        reflectance = rgb.astype("float32") / 16 * 0.3
+        reflectance.gs.rgb = ("B04", "B03", "B02")
 
         drawn = reflectance.gs.plot()
 
@@ -171,14 +168,19 @@ class TestOutput:
     def test_location_includes_the_centroid_even_offline(
         self, rgb: xr.Dataset, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        place = Place(city="Semarang", state="Central Java", country="Indonesia")
-        monkeypatch.setattr(GeoRegion, "locate", lambda _: place)
+        address = Address(
+            "Semarang", city="Semarang", state="Central Java", country="Indonesia"
+        )
+        monkeypatch.setattr(GeoRegion, "reverse_geocode", lambda _: address)
         longitude, latitude = rgb.gs.region.lonlat
         centroid = f"{abs(latitude):.4f}°S  {longitude:.4f}°E"
         caption = panel_axes(rgb.gs.plot())[0].get_xlabel()
         assert caption == f"Semarang, Central Java, Indonesia\n{centroid}"
 
-        monkeypatch.setattr(GeoRegion, "locate", lambda _: None)
+        def offline(_: GeoRegion) -> None:
+            raise GeocoderUnavailable()
+
+        monkeypatch.setattr(GeoRegion, "reverse_geocode", offline)
         caption = panel_axes(rgb.B04.gs.plot())[0].get_xlabel()
         assert caption == f"Place unavailable\n{centroid}"
 
@@ -186,7 +188,7 @@ class TestOutput:
         self, rgb: xr.Dataset, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setattr(
-            GeoRegion, "locate", lambda _: pytest.fail("unexpected lookup")
+            GeoRegion, "reverse_geocode", lambda _: pytest.fail("unexpected lookup")
         )
         dated = rgb.assign_coords(time=np.datetime64("2024-03-05"))
         plot = dated.gs.plot(show_location=False) + dated.B04.gs.plot(xlabel="Tile A")
@@ -213,6 +215,13 @@ class TestOutput:
 
 
 class TestVariables:
+    def test_only_spatial_variables_can_be_drawn(self, optical: xr.Dataset) -> None:
+        scene = optical.assign(sensor="Sentinel-2")
+        assert np.nanmax(drawn_values(scene.gs.plot())) == 1500
+
+        with pytest.raises(KeyError, match="sensor"):
+            scene.gs.plot("sensor")
+
     def test_explicit_band_overrides_recorded_composite(self, rgb: xr.Dataset) -> None:
         plot = rgb.gs.plot("B04", xlabel="")
         assert isinstance(plot, hv.Image)
@@ -226,7 +235,7 @@ class TestVariables:
     def test_several_variables_need_a_name_or_a_recorded_composite(
         self, rgb: xr.Dataset
     ) -> None:
-        # Dropping the attrs drops the colour interpretation write_rgb recorded.
+        # Dropping the attrs also removes the recorded RGB channels.
         with pytest.raises(ValueError, match="records no composite"):
             rgb.drop_attrs().gs.plot()
 

@@ -6,60 +6,54 @@ import pandas as pd
 import pytest
 import xarray as xr
 
-import geosave as gs
 from geosave.ml import (
     AlignGrid,
     ClassMask,
     Composite,
     MaskAndScale,
-    RasterPreprocessor,
     S2CloudlessMask,
     SCLCloudMask,
+    SelectBand,
     SelectBands,
+    preprocess_rasters,
 )
 from tests.geodata.conftest import _refuse
-from tests.geodata.raster.features.conftest import sentinel
-from tests.geodata.raster.sampling.conftest import GRID, build_scene
+from tests.geodata.raster.xarray.features.conftest import sentinel
+from tests.geodata.raster.scene import GRID, build_scene
 
 
-def test_separate_scl_uses_the_named_file_with_matching_grid_and_dates():
-    scene = sentinel()
-    optical = scene[["B04"]]
-    scl = scene[["SCL"]]
-    process = RasterPreprocessor(
-        [SCLCloudMask(source="s2", output="clouds", scl_source="qa")]
-    )
-    with pytest.raises(KeyError, match="qa"):
-        process({"s2": optical, "other": scl})
-    selected = process({"s2": optical, "qa": scl, "other": scl})
-    assert "clouds" in selected
-    with pytest.raises(ValueError, match="grid"):
-        process({"s2": optical, "qa": scl.assign_coords(x=scl.x + 20)})
-    with pytest.raises(ValueError, match="dates"):
-        process({"s2": optical, "qa": scl.isel(time=[1, 0])})
+def test_select_band_reads_only_the_named_dataset():
+    scene = sentinel({"time": 1})
+    rasters = {"image": scene[["B04"]], "qa": scene[["SCL"]]}
+    with dask.config.set(scheduler=_refuse):
+        with pytest.raises(KeyError, match="SCL"):
+            SelectBand(source="image", band="SCL", output="classification")(rasters)
+        with pytest.raises(KeyError, match="missing"):
+            SelectBand(source="missing", band="SCL", output="classification")(rasters)
+        selected = SelectBand(source="qa", band="SCL", output="classification")(rasters)
+        assert selected["classification"].data is scene.SCL.data
+        assert selected["image"] is rasters["image"]
 
 
 def test_detector_bands_stay_out_of_the_model_and_use_decoded_l1c():
     scene = sentinel({"time": 1, "y": 16, "x": 16})
-    process = RasterPreprocessor(
-        [
-            S2CloudlessMask(source="s2", output="clouds", probability_threshold=0.5),
-            SelectBands(["B04"], targets=["s2"]),
-        ]
-    )
+    process = [
+        S2CloudlessMask(source="s2", output="clouds", probability_threshold=0.5),
+        SelectBands(bands=["B04"], targets=["s2"]),
+    ]
     with dask.config.set(scheduler=_refuse):
-        result = process({"s2": scene})
+        result = preprocess_rasters({"s2": scene}, process)
     assert list(result["s2"].data_vars) == ["B04"]
     assert result["clouds"].dtype == bool
     assert result["clouds"].dims == scene.B04.dims
     with pytest.raises(KeyError, match="B10"):
-        process({"s2": scene.drop_vars("B10")})
+        preprocess_rasters({"s2": scene.drop_vars("B10")}, process)
     with pytest.raises(ValueError, match="floating-point L1C"):
-        process({"s2": scene.astype("uint16")})
+        preprocess_rasters({"s2": scene.astype("uint16")}, process)
     packed = scene.copy()
     packed.B04.attrs["scale_factor"] = 0.0001
     with pytest.raises(ValueError, match="packed"):
-        process({"s2": packed})
+        preprocess_rasters({"s2": packed}, process)
 
 
 @pytest.mark.parametrize(("exclude", "january"), [(None, 50), (["clouds"], 0)])
@@ -68,27 +62,25 @@ def test_clouds_follow_composite_labels_including_interpolated_gaps(exclude, jan
     scene = build_scene(times=times)
     scl = xr.where((scene.red >= 100) & (scene.red < 200), 9, 4)
     optical = scene.assign(SCL=scl)
-    process = RasterPreprocessor(
-        [
-            SCLCloudMask(source="s2", output="clouds"),
-            SelectBands(["red"], targets=["s2"]),
-            Composite(
-                "MS",
-                "median",
-                targets=["s2"],
-                mask_sources={"clouds": "s2"},
-                interpolation="linear",
-                exclude=exclude,
-            ),
-        ]
-    )
+    process = [
+        SelectBand(source="s2", band="SCL", output="classification"),
+        SCLCloudMask(source="classification", output="clouds"),
+        SelectBands(bands=["red"], targets=["s2"]),
+        Composite(
+            freq="MS",
+            method="median",
+            targets=["s2"],
+            mask_sources={"clouds": "s2"},
+            interpolation="linear",
+            exclude=exclude,
+        ),
+    ]
 
     with dask.config.set(scheduler=_refuse):
-        rasters = process({"s2": optical})
+        rasters = preprocess_rasters({"s2": optical}, process)
     clouds = rasters["clouds"]
     assert clouds.dtype == bool
-    for name in ("time", "start_datetime", "end_datetime"):
-        np.testing.assert_array_equal(clouds[name], rasters["s2"][name])
+    np.testing.assert_array_equal(clouds.time, rasters["s2"].time)
     np.testing.assert_array_equal(clouds[:, 0, 0], [False, True, False])
     np.testing.assert_allclose(
         rasters["s2"].red[:, 0, 0], [january, january + (200 - january) * 31 / 59, 200]
@@ -99,24 +91,24 @@ def test_clouds_follow_composite_labels_including_interpolated_gaps(exclude, jan
 def test_clouds_follow_only_the_months_shared_with_radar():
     optical = build_scene(times=pd.to_datetime(["2025-01-01", "2025-02-01"]))
     radar = build_scene(times=pd.to_datetime(["2025-02-08", "2025-04-09"]))
-    process = RasterPreprocessor(
-        [
-            SCLCloudMask(source="s2", output="clouds"),
-            SelectBands(["red"], targets=["s2"]),
-            Composite(
-                "MS",
-                "mean",
-                targets=["s2", "s1"],
-                mask_sources={"clouds": "s2"},
-                exclude=["clouds"],
-            ),
-        ]
-    )
-    data = process(
+    process = [
+        SelectBand(source="s2", band="SCL", output="classification"),
+        SCLCloudMask(source="classification", output="clouds"),
+        SelectBands(bands=["red"], targets=["s2"]),
+        Composite(
+            freq="MS",
+            method="mean",
+            targets=["s2", "s1"],
+            mask_sources={"clouds": "s2"},
+            exclude=["clouds"],
+        ),
+    ]
+    data = preprocess_rasters(
         {
             "s2": optical.assign(SCL=xr.where(optical.red < 100, 4, 9)),
             "s1": radar,
-        }
+        },
+        process,
     )
     assert data["clouds"].time.dt.month.values.tolist() == [2]
     assert data["clouds"].all().compute().item()
@@ -133,7 +125,7 @@ def test_two_month_composites_share_one_calendar_across_sensors_and_masks():
     )
     clouds = (optical.red >= 200) & (optical.red < 300)
     composite = Composite(
-        "2MS", "last", targets=["s2", "s1"], mask_sources={"clouds": "s2"}
+        freq="2MS", method="last", targets=["s2", "s1"], mask_sources={"clouds": "s2"}
     )
 
     with dask.config.set(scheduler=_refuse):
@@ -143,7 +135,9 @@ def test_two_month_composites_share_one_calendar_across_sensors_and_masks():
 
     for raster in result.values():
         assert raster.time.dt.month.values.tolist() == [1, 3, 5]
-        assert raster.end_datetime.dt.month.values.tolist() == [3, 5, 7]
+    for name in ("s1", "s2"):
+        ends = result[name].end_datetime
+        assert ends.dt.month.values.tolist() == [2, 4, 6]
     np.testing.assert_array_equal(result["s1"].red, radar.red)
     np.testing.assert_array_equal(result["s2"].red, optical.red.isel(time=[0, 2, 3]))
     np.testing.assert_array_equal(result["clouds"][:, 0, 0], [False, True, False])
@@ -152,20 +146,22 @@ def test_two_month_composites_share_one_calendar_across_sensors_and_masks():
 def test_grid_alignment_uses_nearest_for_clouds_even_with_bilinear_measurements():
     optical = build_scene(GRID.zoom_out(2), times=None)
     scl = xr.where(optical.red < 10, 4, 9)
-    process = RasterPreprocessor(
-        [
-            SCLCloudMask(source="s2", output="clouds"),
-            SelectBands(["red"], targets=["s2"]),
-            AlignGrid("reference", targets=["s2", "clouds"], resampling="bilinear"),
-        ]
-    )
+    process = [
+        SelectBand(source="s2", band="SCL", output="classification"),
+        SCLCloudMask(source="classification", output="clouds"),
+        SelectBands(bands=["red"], targets=["s2"]),
+        AlignGrid(
+            reference="reference", targets=["s2", "clouds"], resampling="bilinear"
+        ),
+    ]
 
     with dask.config.set(scheduler=_refuse):
-        result = process(
+        result = preprocess_rasters(
             {
                 "s2": optical.assign(SCL=scl),
                 "reference": build_scene(times=None),
-            }
+            },
+            process,
         )
     clouds = result["clouds"]
     assert clouds.dtype == bool
@@ -179,7 +175,7 @@ def test_aligning_a_flag_to_a_wider_grid_leaves_unobserved_pixels_unflagged():
     reference = build_scene(times=None)
     image = reference.isel(x=slice(0, 5))
     rasters = {"reference": reference, "image": image, "clouds": image.red >= 2}
-    align = AlignGrid("reference", targets=["image", "clouds"])
+    align = AlignGrid(reference="reference", targets=["image", "clouds"])
 
     with dask.config.set(scheduler=_refuse):
         aligned = align(rasters)
@@ -191,11 +187,10 @@ def test_aligning_a_flag_to_a_wider_grid_leaves_unobserved_pixels_unflagged():
 
 
 def test_unconfigured_inputs_preserve_packing_and_original_dates():
-    scene = sentinel().gs.write_packing(
-        gs.attrs.CFPacking(scale_factor=0.1), target=["B04"]
-    )
+    scene = sentinel()
+    scene.B04.attrs["scale_factor"] = 0.1
     data = {"s2": scene}
-    result = RasterPreprocessor([SelectBands(["B04"], targets=["s2"])])(data)
+    result = preprocess_rasters(data, [SelectBands(bands=["B04"], targets=["s2"])])
     xr.testing.assert_identical(result["s2"], scene[["B04"]])
 
 
@@ -209,11 +204,12 @@ def test_monthly_composites_skip_nodata_and_keep_decoded_zero(method, overlap):
     scene.red.attrs.update(_FillValue=0, scale_factor=0.0001, add_offset=-0.1)
     scene = scene.chunk({"time": 1})
 
-    process = RasterPreprocessor(
-        [MaskAndScale(targets=["image"]), Composite("MS", method, targets=["image"])]
-    )
+    process = [
+        MaskAndScale(targets=["image"]),
+        Composite(freq="MS", method=method, targets=["image"]),
+    ]
     with dask.config.set(scheduler=_refuse):
-        result = process({"image": scene})
+        result = preprocess_rasters({"image": scene}, process)
 
     assert list(result) == ["image"]
     assert result["image"].sizes["time"] == 1
@@ -222,9 +218,11 @@ def test_monthly_composites_skip_nodata_and_keep_decoded_zero(method, overlap):
 
 def test_masks_are_product_specific_and_another_sensor_cannot_supply_a_band():
     scene = sentinel()
-    process = RasterPreprocessor([S2CloudlessMask(source="s2", output="clouds")])
+    process = [S2CloudlessMask(source="s2", output="clouds")]
     with pytest.raises(KeyError, match="B10"):
-        process({"s2": scene.drop_vars("B10"), "other": scene[["B10"]]})
+        preprocess_rasters(
+            {"s2": scene.drop_vars("B10"), "other": scene[["B10"]]}, process
+        )
 
 
 def test_multiple_masks_share_scl_and_exclude_only_the_requested_pixels():
@@ -235,13 +233,14 @@ def test_multiple_masks_share_scl_and_exclude_only_the_requested_pixels():
     scl.attrs["long_name"] = "Scene classification"
     optical = scene.assign(SCL=scl)
     steps = [
-        SCLCloudMask(source="s2", output="s2_clouds"),
+        SelectBand(source="s2", band="SCL", output="classification"),
+        SCLCloudMask(source="classification", output="s2_clouds"),
         ClassMask(source="s2", output="snow", band="SCL", values=[11]),
         ClassMask(source="s2", output="saturated", band="SCL", values=[1]),
-        SelectBands(["red"], targets=["s2"]),
+        SelectBands(bands=["red"], targets=["s2"]),
     ]
     data = {"s2": optical}
-    rasters = RasterPreprocessor(steps)(data)
+    rasters = preprocess_rasters(data, steps)
     assert list(rasters["s2"].data_vars) == ["red"]
     for key in ("s2_clouds", "snow", "saturated"):
         assert "long_name" not in rasters[key].attrs
@@ -250,13 +249,13 @@ def test_multiple_masks_share_scl_and_exclude_only_the_requested_pixels():
     np.testing.assert_array_equal(rasters["saturated"][:, 0, 0], [False, False, True])
 
     monthly = Composite(
-        "MS",
-        "mean",
+        freq="MS",
+        method="mean",
         targets=["s2"],
         mask_sources={"s2_clouds": "s2", "snow": "s2", "saturated": "s2"},
         exclude=["s2_clouds", "snow"],
     )
-    result = RasterPreprocessor([*steps, monthly])(data)
+    result = preprocess_rasters(data, [*steps, monthly])
     np.testing.assert_array_equal(result["s2"].red[0], scene.red[2])
     assert result["saturated"].all().compute().item()
     assert not result["s2_clouds"].any().compute().item()
@@ -268,19 +267,19 @@ def test_supplied_mask_keeps_sum_gaps_and_a_missing_pixel_is_never_a_clear_obser
     )
     flags = (scene.red >= 100) & (scene.red < 200)
     scene["red"] = scene.red.where(scene.red != 1)
+    scene = scene[["red"]].assign(coverage=("time", [0.9, 0.8, 0.7]))
     data = {"image": scene, "haze": flags}
     monthly = Composite(
-        "MS",
-        "sum",
+        freq="MS",
+        method="sum",
         targets=["image"],
         mask_sources={"haze": "image"},
         exclude=["haze"],
         interpolation="linear",
     )
-    process = RasterPreprocessor([SelectBands(["red"], targets=["image"]), monthly])
-
     with dask.config.set(scheduler=_refuse):
-        result = process(data)
+        result = preprocess_rasters(data, [monthly])
+    assert "coverage" not in result["image"]
     np.testing.assert_allclose(result["image"].red[:, 0, 0], [0, 200 * 31 / 59, 200])
     np.testing.assert_array_equal(result["haze"][:, 0, 0], [False, True, False])
     np.testing.assert_array_equal(result["haze"][:, 0, 1], [True, True, False])
@@ -288,9 +287,11 @@ def test_supplied_mask_keeps_sum_gaps_and_a_missing_pixel_is_never_a_clear_obser
 
 def test_supplied_masks_must_match_the_source_before_compositing():
     scene = build_scene()
-    process = RasterPreprocessor(
-        [Composite("MS", "mean", targets=["image"], mask_sources={"haze": "image"})]
-    )
+    process = [
+        Composite(
+            freq="MS", method="mean", targets=["image"], mask_sources={"haze": "image"}
+        )
+    ]
     flags = scene.red > 5
     for invalid, message in [
         (flags.astype("uint8"), "boolean"),
@@ -299,11 +300,11 @@ def test_supplied_masks_must_match_the_source_before_compositing():
         (flags.assign_coords(x=flags.x + 5), "grid"),
     ]:
         with pytest.raises(ValueError, match=message):
-            process({"image": scene, "haze": invalid})
+            preprocess_rasters({"image": scene, "haze": invalid}, process)
 
-    monthly = Composite("MS", "mean", targets=["image"], exclude=["mist"])
+    monthly = Composite(freq="MS", method="mean", targets=["image"], exclude=["mist"])
     with pytest.raises(ValueError, match="mist"):
-        RasterPreprocessor([monthly])({"image": scene, "haze": flags})
+        preprocess_rasters({"image": scene, "haze": flags}, [monthly])
 
 
 @pytest.mark.parametrize(
@@ -325,22 +326,21 @@ def test_composite_selects_the_same_date_for_all_bands_and_masks(
         red=scene.red.where(~scene.red.isin([102, 103])),
         nir=scene.nir.where(~scene.red.isin([1, 3])),
     ).chunk({"time": 1})
-    process = RasterPreprocessor(
-        [
-            SCLCloudMask(source="image", output="clouds"),
-            SelectBands(["red", "nir"], targets=["image"]),
-            Composite(
-                "MS",
-                method,
-                targets=["image"],
-                mask_sources={"clouds": "image"},
-                exclude=exclude,
-            ),
-        ]
-    )
+    process = [
+        SelectBand(source="image", band="SCL", output="classification"),
+        SCLCloudMask(source="classification", output="clouds"),
+        SelectBands(bands=["red", "nir"], targets=["image"]),
+        Composite(
+            freq="MS",
+            method=method,
+            targets=["image"],
+            mask_sources={"clouds": "image"},
+            exclude=exclude,
+        ),
+    ]
     newest_first = scene.isel(time=[1, 0])
     with dask.config.set(scheduler=_refuse):
-        result = process({"image": newest_first})
+        result = preprocess_rasters({"image": newest_first}, process)
 
     image = result["image"].compute()
     mask = result["clouds"].compute()
@@ -348,31 +348,30 @@ def test_composite_selects_the_same_date_for_all_bands_and_masks(
     np.testing.assert_allclose(image.nir[0, 0, :4], np.array(red) + 0.5)
     np.testing.assert_array_equal(mask[0, 0, :4], clouds)
     assert mask.dtype == bool
-    for name in ("time", "start_datetime", "end_datetime"):
-        np.testing.assert_array_equal(mask[name], image[name])
+    np.testing.assert_array_equal(mask.time, image.time)
 
 
 def test_first_skips_unknown_quality_and_keeps_the_flag_of_the_selected_date():
     scene = build_scene(times=pd.to_datetime(["2025-01-02", "2025-01-17"]))
-    scl = xr.where(scene.red < 100, 0, 9).astype("uint8").gs.write_nodata(0)
-    process = RasterPreprocessor(
-        [
-            SCLCloudMask(source="image", output="clouds", scl_source="qa"),
-            ClassMask(source="qa", output="unknown", band="SCL", values=[0]),
-            SelectBands(["red"], targets=["image"]),
-            MaskAndScale(targets=["image"]),
-            Composite(
-                "MS",
-                "first",
-                targets=["image"],
-                mask_sources={"clouds": "image", "unknown": "image"},
-                exclude=["unknown"],
-            ),
-        ]
-    )
+    scl = xr.where(scene.red < 100, 0, 9).astype("uint8")
+    scl.gs.nodata = 0
+    process = [
+        SelectBand(source="qa", band="SCL", output="classification"),
+        SCLCloudMask(source="classification", output="clouds"),
+        ClassMask(source="qa", output="unknown", band="SCL", values=[0]),
+        SelectBands(bands=["red"], targets=["image"]),
+        MaskAndScale(targets=["image"]),
+        Composite(
+            freq="MS",
+            method="first",
+            targets=["image"],
+            mask_sources={"clouds": "image", "unknown": "image"},
+            exclude=["unknown"],
+        ),
+    ]
     data = {"image": scene, "qa": scene.assign(SCL=scl)[["SCL"]]}
     with dask.config.set(scheduler=_refuse):
-        result = process(data)
+        result = preprocess_rasters(data, process)
 
     np.testing.assert_array_equal(result["image"].red[0], scene.red[1])
     assert result["clouds"].all().compute().item()

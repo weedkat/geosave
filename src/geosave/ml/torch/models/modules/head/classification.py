@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import torch
 import torch.nn as nn
-from tensordict.nn import dispatch
+from tensordict import TensorDictBase
 
-from geosave.ml.torch.models.composition.module import Module
+from geosave.ml.torch.models.module import Module
 from geosave.ml.torch.models.registry import HEAD
 
 
@@ -48,12 +49,12 @@ class ClassificationHead(Module):
         self.dropout = nn.Dropout(dropout)
         self.projection = nn.Linear(pyramid_channels[-1], num_classes)
 
-    @dispatch(auto_batch_size=False)
-    def forward(self, tensordict):
+    def forward(self, pyramid: TensorDictBase | list[torch.Tensor]) -> torch.Tensor:
         """Project the pooled deepest level to class logits."""
-        pyramid = tensordict["pyramid"].to_pytree()
+        if isinstance(pyramid, TensorDictBase):
+            pyramid = pyramid.to_pytree()
+
         # Spatial averaging then projection gives one score per class per image.
         # [B, C, H, W] → [B, C, H·W] → [B, C] → [B, num_classes]
         pooled = pyramid[-1].flatten(2).mean(dim=-1)
-        tensordict["logits"] = self.projection(self.dropout(pooled))
-        return tensordict
+        return self.projection(self.dropout(pooled))

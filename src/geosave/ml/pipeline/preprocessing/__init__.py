@@ -1,1 +1,1 @@
-"""The preprocessor and its ordered steps on named rasters."""
+"""Ordered transformations of named observations."""

@@ -5,6 +5,7 @@ from datetime import datetime
 import pytest
 
 from geosave.geodata.stac import StacQuery
+from geosave.utils.timespan import Timespan
 
 
 def test_query_rejects_bbox_and_intersects_together() -> None:
@@ -59,4 +60,4 @@ def test_set_region_preserves_polygon_and_replaces_selectors():
 
     assert timeless.intersects == changed.intersects
     assert "datetime" not in timeless.to_search_params()
-    assert region.timespan == changed.datetime
+    assert region.timespan == Timespan.parse("2024-02")

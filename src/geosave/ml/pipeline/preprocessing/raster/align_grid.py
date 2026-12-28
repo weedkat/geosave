@@ -2,7 +2,7 @@
 
 import xarray as xr
 
-from geosave.geodata.raster.transform.warp import Resampling
+from geosave.typing import Resampling
 from geosave.typing import NamedRasters, Raster
 
 from .base import RasterStep
@@ -13,7 +13,8 @@ def align_mask(mask: xr.DataArray, reference: Raster) -> xr.DataArray:
     grid = reference.gs.geobox
     if mask.gs.geobox != grid:
         # Both 0 and 1 are valid flag values. Uncovered pixels stay unflagged.
-        flags = mask.astype("uint8").gs.write_nodata(255)
+        flags = mask.astype("uint8")
+        flags.gs.nodata = 255
         mask = flags.gs.reproject(grid, resampling="nearest") == 1
     if mask.gs.spatial_dims != reference.gs.spatial_dims:
         mask = mask.rename(
@@ -33,7 +34,8 @@ class AlignGrid(RasterStep):
     to all its variables. To interpolate imagery alongside a classification,
     separate the class band first or derive a boolean mask and select only
     the measurements. A boolean DataArray always uses nearest neighbors.
-    Its pixels outside the original footprint are False.
+    Its pixels outside the original footprint are False. Apply `MaskAndScale`
+    to packed measurements before interpolation or aggregation.
 
     Args:
         reference: Key supplying the destination CRS, transform, shape and
@@ -51,8 +53,8 @@ class AlignGrid(RasterStep):
 
     def __init__(
         self,
-        reference: str,
         *,
+        reference: str,
         targets: list[str],
         resampling: Resampling = "nearest",
     ) -> None:
@@ -61,16 +63,12 @@ class AlignGrid(RasterStep):
         self.targets = targets
         self.reference = reference
         self.resampling: Resampling = resampling
-        self.in_keys = [reference, *targets]
-        self.out_keys = targets
 
     def __call__(self, rasters: NamedRasters) -> NamedRasters:
         """Return the mapping with each target on the reference grid."""
         reference = rasters[self.reference]
         grid = reference.gs.geobox
         reference_dims = reference.gs.spatial_dims
-        if grid is None or reference_dims is None:
-            raise ValueError(f"AlignGrid reference {self.reference!r} has no grid")
 
         result = dict(rasters)
         for name in self.targets:

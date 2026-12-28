@@ -1,1 +1,1 @@
-"""Native xarray raster accessors, metadata, transforms, features, sampling and I/O."""
+"""Raster metadata, xarray operations, features and GeoTensor conversion."""

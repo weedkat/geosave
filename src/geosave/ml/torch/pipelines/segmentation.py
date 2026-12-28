@@ -1,11 +1,13 @@
 """Semantic segmentation and change detection on the source grid."""
 
 from collections.abc import Sequence
-from itertools import batched
 from typing import Literal, Self
 
+import numpy as np
 import torch
 import xarray as xr
+from dask.base import compute
+from odc.geo.geom import BoundingBox
 from pydantic import (
     Field,
     ValidatorFunctionWrapHandler,
@@ -13,37 +15,51 @@ from pydantic import (
     model_validator,
 )
 
-from geosave.geodata.raster.sampling.chipper import RasterChipper
-from geosave.geodata.raster.sampling.merger import MergeWindow, RasterMerger
-from geosave.geodata.raster.sampling.temporal import (
-    group_timespan,
-    iter_temporal,
-    stack_temporal,
+from geosave.geodata.io.storage import create_upath
+from geosave.geodata.raster.products.base import RasterProduct
+from geosave.geodata.raster.xarray.transforms.temporal_windows import (
+    concat_temporal_windows,
+    iter_temporal_windows,
 )
-from geosave.geodata.raster.transform.extent import Padding
-from geosave.geodata.raster.utils.tensor import resolve_torch_dtype
+from geosave.geodata.region.geocode import search_places
 from geosave.geodata.region.region import GeoRegion
-from geosave.geodata.utils.datetime import Freq
-from geosave.geodata.utils.storage import create_upath
-from geosave.ml.pipeline.base import BasePipeline
-from geosave.ml.pipeline.ingestion.raster.base import RasterIngestor
-from geosave.ml.pipeline.prediction.segmentation import (
-    SegmentationOutput,
-    _resolve_thresholds,
+from geosave.ml.pipeline.preprocessing.raster.base import RasterStep, preprocess_rasters
+from geosave.ml.pipeline.staging import stage_rasters
+from geosave.ml.pipeline.typing import PipelineInput, PipelineOutput
+from geosave.ml.torch.models.module import Module
+from geosave.ml.torch.pipelines.base import (
+    TorchPipeline,
+    group_timespan,
+    predict_rasters,
 )
-from geosave.ml.pipeline.preprocessing.raster.base import RasterPreprocessor
-from geosave.ml.pipeline.typing import PipelineInput
-from geosave.ml.pipeline.utils import dispatch
-from geosave.ml.torch.models.composition.model import Model
-from geosave.ml.torch.pipelines.utils import collate_inputs, resolve_device
-from geosave.typing import NamedRasters, Raster, URLPath
+from geosave.typing import (
+    DataArray,
+    Freq,
+    MergeWindow,
+    NamedRasters,
+    Padding,
+    Raster,
+    URLPath,
+    typed,
+)
+from geosave.utils.timespan import SomeTimespan, Timespan
 
 
 class SegmentationInput(PipelineInput):
-    """Provide exactly one of region or rasters for segmentation."""
+    """Supply rasters, a region, a bounding box or a place for segmentation."""
 
     region: GeoRegion | None = Field(
-        default=None, description="Area and dates to acquire."
+        default=None, description="Area with its own dates."
+    )
+    bbox: BoundingBox | tuple[float, float, float, float] | None = Field(
+        default=None,
+        description="WGS84 (west, south, east, north) or a bounding box with a CRS.",
+    )
+    place: str | None = Field(
+        default=None, description="Place name that resolves to a single boundary."
+    )
+    timespan: SomeTimespan | None = Field(
+        default=None, description="Dates to acquire for bbox or place."
     )
     rasters: Raster | NamedRasters | None = Field(
         default=None, description="A raster or named observations."
@@ -56,16 +72,152 @@ class SegmentationInput(PipelineInput):
     ) -> Raster | NamedRasters | None:
         # Validate each raster without copying the caller's mapping.
         validate(value)
+        if value is not None and not isinstance(value, Raster) and not value:
+            raise ValueError("Supply at least one named raster.")
         return value
 
     @model_validator(mode="after")
     def _check_source(self) -> Self:
-        if (self.region is None) == (self.rasters is None):
-            raise ValueError("Provide exactly one of 'region' or 'rasters'.")
+        sources = (self.region, self.bbox, self.place, self.rasters)
+        if sum(source is not None for source in sources) != 1:
+            raise ValueError(
+                "Provide exactly one of 'region', 'bbox', 'place' or 'rasters'."
+            )
+
+        if self.place is not None and not self.place.strip():
+            raise ValueError("Provide a nonempty place name.")
+
+        if self.timespan is not None:
+            if self.bbox is None and self.place is None:
+                raise ValueError("Use 'timespan' only with 'bbox' or 'place'.")
+            # Reject invalid dates before a place lookup can make a network request.
+            Timespan.parse(self.timespan)
+
         return self
 
+    def to_region(self) -> GeoRegion:
+        """Resolve the requested area and dates without acquiring imagery.
 
-class SegmentationPipeline(BasePipeline[SegmentationInput, SegmentationOutput]):
+        A place name triggers a search through `gs.search_places` and must
+        match a single polygon or multipolygon. A supplied region passes
+        through unchanged.
+
+        Returns:
+            The region to pass to the configured products.
+
+        Raises:
+            ValueError: The request supplies rasters, the bounds are invalid,
+                or the place does not identify a single area.
+        """
+        if self.region is not None:
+            return self.region
+        if self.bbox is not None:
+            return GeoRegion.from_bbox(self.bbox, timespan=self.timespan)
+        if self.place is None:
+            raise ValueError("Supplied rasters have no requested acquisition region.")
+
+        places = search_places(self.place)
+        if places.empty:
+            raise ValueError(f"No place found for {self.place!r}.")
+        if len(places) > 1:
+            raise ValueError(
+                f"Multiple places match {self.place!r}. Choose a boundary with "
+                "gs.search_places() and pass it as 'region'."
+            )
+
+        region = places.iloc[0].gs.region
+        if region.extent.geom_type not in ("Polygon", "MultiPolygon"):
+            raise ValueError(
+                f"{self.place!r} has no area boundary. Supply 'bbox' or 'region'."
+            )
+        return region.set_time(self.timespan)
+
+
+class SegmentationOutput(PipelineOutput):
+    """Merged class logits and the legend for interpreting their bands.
+
+    Attributes:
+        logits: Float32 scores shaped `(time, band, y, x)` or `(band, y, x)`.
+        class_map: Class names by zero-based band position.
+        nodata: Value for missing or low-confidence predictions.
+        color_map: Optional colours by class ID.
+        thresholds: Minimum winning probability per class, resolved by the
+            pipeline. None keeps every valid winner.
+    """
+
+    logits: DataArray
+    class_map: dict[int, str]
+    nodata: int
+    color_map: dict[int, str] | None = None
+    thresholds: dict[int, float] | None = None
+
+    @model_validator(mode="after")
+    def _check_bands(self) -> Self:
+        bands = self.logits.sizes.get("band")
+        if bands is None or bands != len(self.class_map):
+            raise ValueError(
+                f"the model returns {bands} logit bands, "
+                f"but class_map has {len(self.class_map)} classes"
+            )
+        if set(self.class_map) != set(range(bands)):
+            raise ValueError("class_map must use consecutive class IDs starting at 0")
+        if (
+            self.thresholds is not None
+            and self.thresholds.keys() != self.class_map.keys()
+        ):
+            raise ValueError("thresholds must have one cutoff per class")
+        return self
+
+    @property
+    def class_ids(self) -> DataArray:
+        """Return the winning class on each pixel with its legend and nodata."""
+        dtype = np.result_type(
+            np.min_scalar_type(len(self.class_map) - 1),
+            np.min_scalar_type(self.nodata),
+        )
+        winners = self.logits.argmax("band", skipna=False)
+        if self.thresholds is None:
+            valid = self.logits.notnull().all("band")
+        else:
+            confidence = self.confidence
+            cutoffs = np.array(
+                [self.thresholds[i] for i in range(len(self.class_map))],
+                dtype=confidence.dtype,
+            )
+            minimum = xr.apply_ufunc(
+                cutoffs.take,
+                winners,
+                dask="parallelized",
+                output_dtypes=[confidence.dtype],
+            )
+            valid = confidence >= minimum
+        class_ids = winners.where(valid, self.nodata).astype(dtype)
+        class_ids.gs.nodata = self.nodata
+        class_ids.gs.class_map = self.class_map
+        class_ids.gs.color_map = self.color_map
+        return class_ids.rename("class_id")
+
+    def _softmax_weights(self) -> DataArray:
+        shifted = self.logits - self.logits.max("band", skipna=False)
+        return xr.ufuncs.exp(shifted)
+
+    @property
+    def probabilities(self) -> DataArray:
+        """Return softmax probabilities in class ID order."""
+        weights = self._softmax_weights()
+        probabilities = weights / weights.sum("band", skipna=False)
+        bands = [f"probability_{i}" for i in range(len(self.class_map))]
+        return probabilities.assign_coords(band=bands).rename("probabilities")
+
+    @property
+    def confidence(self) -> DataArray:
+        """Return the winning probability per pixel."""
+        # Subtracting the maximum makes the winning weight exp(0) = 1.
+        total = self._softmax_weights().sum("band", skipna=False)
+        return (1.0 / total).rename("confidence")
+
+
+class SegmentationPipeline(TorchPipeline[SegmentationInput, SegmentationOutput]):
     """Predict semantic segmentation logits on the source grid.
 
     Each temporal group produces one band per class. The output derives
@@ -73,8 +225,10 @@ class SegmentationPipeline(BasePipeline[SegmentationInput, SegmentationOutput]):
 
     Args:
         model: Trained model operating on prepared inputs.
-        preprocessor: Ordered preparation of named rasters.
-        ingestor: Products available for regional predictions.
+        preprocessing: Ordered preparation of named rasters.
+        source_keys: Required raster names before preprocessing. Training supplies
+            its raster columns. Otherwise the configured product names apply.
+        products: Products keyed by source name for regional prediction.
         class_map: Class value to name, one per logit band: logit band `i`
             is class value `i`.
         temporal_freq: Calendar bucket frequency, daily ("D") by default.
@@ -84,8 +238,8 @@ class SegmentationPipeline(BasePipeline[SegmentationInput, SegmentationOutput]):
         temporal_stride: Buckets between window starts. Defaults to 1.
         temporal_keep: Which observation to keep per raster in each bucket,
             "first" or "last" (default).
-        temporal_missing: Skip windows missing any dated input in any
-            bucket ("skip", default) or raise an error ("raise").
+        temporal_missing: If any time series lacks an observation in a bucket,
+            skip the window ("skip", default) or raise an error ("raise").
         chip_size: Side length of each square chip in pixels.
         chip_overlap: Shared pixels per axis (integer) or fraction of the
             side in [0, 1) (float), rounded down to whole pixels. Defaults
@@ -117,19 +271,23 @@ class SegmentationPipeline(BasePipeline[SegmentationInput, SegmentationOutput]):
     Examples:
         >>> pipeline = SegmentationPipeline(
         ...     model, class_map={0: "water", 1: "trees"}, nodata=255,
-        ...     chip_size=224, chip_overlap=0.25, preprocessor=preprocessor,
+        ...     chip_size=224, chip_overlap=0.25, preprocessing=preprocessing,
         ... )
         >>> output = pipeline(rasters=scene)
         >>> logits = output.logits
     """
 
+    input_type = SegmentationInput
+    output_type = SegmentationOutput
+
     def __init__(
         self,
-        model: Model,
+        model: Module,
         *,
         class_map: dict[int, str],
-        preprocessor: RasterPreprocessor | None = None,
-        ingestor: RasterIngestor | None = None,
+        preprocessing: Sequence[RasterStep] | None = None,
+        source_keys: list[str] | None = None,
+        products: dict[str, RasterProduct] | None = None,
         temporal_freq: Freq = "D",
         temporal_size: int = 1,
         temporal_stride: int = 1,
@@ -159,11 +317,17 @@ class SegmentationPipeline(BasePipeline[SegmentationInput, SegmentationOutput]):
             if class_id not in class_map:
                 raise ValueError(f"unknown class ID {class_id} in color_map")
 
+        if source_keys is not None and (
+            not source_keys or len(set(source_keys)) != len(source_keys)
+        ):
+            raise ValueError("source_keys must contain one or more unique names.")
+
         self.model = model
-        self.ingestor = ingestor
-        self.preprocessor = (
-            preprocessor if preprocessor is not None else RasterPreprocessor()
+        self.source_keys = source_keys
+        self.products: dict[str, RasterProduct] = (
+            products if products is not None else {}
         )
+        self.preprocessing = list(preprocessing or [])
 
         self.temporal_freq = temporal_freq
         self.temporal_size = temporal_size
@@ -182,6 +346,23 @@ class SegmentationPipeline(BasePipeline[SegmentationInput, SegmentationOutput]):
         self.mask = mask
         self.thresholds = thresholds
 
+    def __repr__(self) -> str:
+        lines = [super().__repr__()]
+        if self.source_keys:
+            lines.append(f"Source rasters: {', '.join(self.source_keys)}")
+        if self.products:
+            lines.append("Products")
+            for name, product in self.products.items():
+                lines.append(f"    {name} · {type(product).__name__}")
+        else:
+            lines.append("Local rasters only (no products configured)")
+
+        lines.append("Preprocessing")
+        for step in self.preprocessing:
+            lines.append(f"    {type(step).__name__}")
+        lines.append(f"Model        {type(self.model).__name__}")
+        return "\n".join(lines)
+
     @property
     def thresholds(self) -> dict[int, float] | None:
         """Return the per-class cutoffs used for prediction and saved releases."""
@@ -189,81 +370,144 @@ class SegmentationPipeline(BasePipeline[SegmentationInput, SegmentationOutput]):
 
     @thresholds.setter
     def thresholds(self, value: float | dict[int, float] | None) -> None:
-        self._thresholds = _resolve_thresholds(value, self.class_map)
+        if value is None:
+            self._thresholds = None
+            return
 
-    @property
-    def raster_sources(self) -> dict[str, dict[str, str | None]]:
-        """Return external keys and bands mapped to their optional fallback sources."""
-        sources = self.preprocessor.raster_sources()
-        if sources:
-            return sources
-        products = self.ingestor.products if self.ingestor is not None else {}
-        return {name: {} for name in products or ("image",)}
-
-    def __repr__(self) -> str:
-        lines = [super().__repr__()]
-        if self.ingestor is not None:
-            lines.append(type(self.ingestor).__name__)
-            for name, product in self.ingestor.products.items():
-                lines.append(
-                    f"    {name} · {type(product).__name__}    {', '.join(product.bands)}"
-                )
+        if isinstance(value, dict):
+            unknown = value.keys() - self.class_map.keys()
+            if unknown:
+                raise ValueError(f"unknown class IDs in thresholds: {unknown}")
+            thresholds = {i: value.get(i, 0.5) for i in self.class_map}
         else:
-            lines.append("Local rasters only (no ingestor configured)")
+            thresholds = dict.fromkeys(self.class_map, float(value))
 
-        lines.append(type(self.preprocessor).__name__)
-        for step in self.preprocessor.steps:
-            lines.append(
-                f"    {type(step).__name__}    {', '.join(step.in_keys)} → {', '.join(step.out_keys)}"
-            )
-        for source, target in (self.preprocessor.outputs or {}).items():
-            lines.append(f"    {source} → {target}")
-        lines.append(f"Model        {type(self.model).__name__}")
-        return "\n".join(lines)
-
-    def prepare(
-        self, data: SegmentationInput, *, staging_folder: URLPath | None = None
-    ) -> NamedRasters:
-        """Acquire a region or normalize supplied rasters and apply preprocessing."""
-        if data.region is not None:
-            if self.ingestor is None:
-                raise ValueError("Regional prediction requires an ingestor.")
-            rasters = self.ingestor(data.region).materialize(staging_folder)
-        elif isinstance(data.rasters, Raster):
-            names = tuple(self.raster_sources)
-            if names != ("image",):
+        for class_id, cutoff in thresholds.items():
+            if not 0 <= cutoff <= 1:
                 raise ValueError(
-                    f"A bare raster supplies 'image'. Pass a mapping with source keys {names}."
+                    f"threshold for class {class_id} must be between 0 and 1"
                 )
-            rasters = {"image": data.rasters}
-        else:
-            assert data.rasters is not None
-            rasters = data.rasters
+        self._thresholds = thresholds
 
-        return self.preprocessor(rasters)
-
-    @dispatch
     def __call__(
         self,
-        data: SegmentationInput,
         *,
+        rasters: Raster | NamedRasters | None = None,
+        region: GeoRegion | None = None,
+        bbox: BoundingBox | tuple[float, float, float, float] | None = None,
+        place: str | None = None,
+        timespan: SomeTimespan | None = None,
         device: str = "auto",
         dtype: str = "float32",
         batch_size: int = 8,
+        raster_chip_size: int | None = None,
         staging_folder: URLPath | None = None,
     ) -> SegmentationOutput:
-        """Predict from a typed input or its fields as keywords."""
+        """Predict a class for each pixel.
+
+        Supply exactly one of `rasters`, `region`, `bbox` or `place`.
+
+        Args:
+            rasters: Named observations or a single raster for one known source.
+            region: Area and dates for product acquisition.
+            bbox: WGS84 (west, south, east, north) or a box with a CRS.
+            place: Place name that resolves to a single boundary.
+            timespan: Acquisition dates for `bbox` or `place`.
+            device: Inference device or `"auto"` for automatic selection.
+            dtype: Floating-point precision for inference.
+            batch_size: Maximum number of samples per model call.
+            raster_chip_size: Side length of the pieces read from a large raster,
+                as described in `predict`.
+            staging_folder: Directory for intermediate data.
+
+        Returns:
+            The validated segmentation output.
+        """
+        data = SegmentationInput(
+            rasters=rasters, region=region, bbox=bbox, place=place, timespan=timespan
+        )
+
         if type(batch_size) is not int or batch_size < 1:
             raise ValueError("batch_size must be a positive integer")
 
-        prepared = self.prepare(data, staging_folder=staging_folder)
+        observations = self.ingest(data=data, staging_folder=staging_folder)
+        prepared = self.preprocess(rasters=observations)
+
         return self.predict(
-            prepared,
+            rasters=prepared,
             device=device,
             dtype=dtype,
             batch_size=batch_size,
+            raster_chip_size=raster_chip_size,
             staging_folder=staging_folder,
         )
+
+    def ingest(
+        self, *, data: SegmentationInput, staging_folder: URLPath | None = None
+    ) -> NamedRasters:
+        """Return named observations before preprocessing.
+
+        Args:
+            data: Validated segmentation input. Supplied rasters skip acquisition.
+            staging_folder: Stage acquired products in `rasters.zarr` and reopen
+                them lazily. Omit to load acquired observations into memory.
+
+        Returns:
+            The supplied rasters or one Dataset per configured product.
+
+        Raises:
+            ValueError: A single raster has no unique source or regional
+                acquisition has no products.
+            KeyError: A required source is missing.
+            TypeError: A product returned something other than a Dataset.
+            FileExistsError: The staging store already exists.
+        """
+        source_keys = self.source_keys or list(self.products)
+        if isinstance(data.rasters, Raster):
+            if not source_keys and not self.preprocessing:
+                source_keys = self.model.required_in_keys
+            if len(source_keys) != 1:
+                raise ValueError(
+                    "A single raster requires one known source. "
+                    f"Supply named rasters or configure source_keys. Got {source_keys}."
+                )
+            return {source_keys[0]: data.rasters}
+
+        if data.rasters is None and not self.products:
+            raise ValueError("Regional prediction requires configured products.")
+
+        sources = self.products if data.rasters is None else data.rasters
+        missing = [key for key in source_keys if key not in sources]
+        if missing:
+            raise KeyError(
+                f"Missing raster sources {missing}. Available: {list(sources)}."
+            )
+        if data.rasters is not None:
+            return data.rasters
+
+        region = data.to_region()
+        rasters = {}
+        for name, product in self.products.items():
+            scene = product.load(region)
+            if not isinstance(scene, xr.Dataset):
+                raise TypeError(f"Product {name!r} must return a Dataset.")
+            rasters[name] = scene
+
+        if staging_folder is not None:
+            return stage_rasters(rasters, staging_folder)
+
+        return compute(rasters)[0]
+
+    def preprocess(self, rasters: NamedRasters) -> NamedRasters:
+        """Apply the model's ordered preprocessing steps.
+
+        Args:
+            rasters: Observations keyed by source name.
+
+        Returns:
+            The final raster mapping, including any masks and intermediate keys.
+        """
+        return preprocess_rasters(rasters=rasters, steps=self.preprocessing)
 
     @torch.inference_mode()
     def predict(
@@ -273,16 +517,34 @@ class SegmentationPipeline(BasePipeline[SegmentationInput, SegmentationOutput]):
         device: str = "auto",
         dtype: str = "float32",
         batch_size: int = 8,
+        raster_chip_size: int | None = None,
         staging_folder: URLPath | None = None,
     ) -> SegmentationOutput:
-        """Return the merged logits for each temporal group."""
-        context_readers = self.model.context
-        pixel_keys = self.model.pixel_keys
+        """Return the merged logits for each temporal group.
+
+        Args:
+            rasters: Prepared rasters keyed by model input name.
+            device: Inference device or `"auto"` for automatic selection.
+            dtype: Floating-point precision for inference.
+            batch_size: Maximum number of model chips per call.
+            raster_chip_size: Side length of the pieces in pixels, extended to
+                hold whole model chips. Defaults to the Dask chunk size, or
+                1024 for a raster in memory.
+            staging_folder: Directory for the merged logits.
+        """
+        raster_keys = self.model.required_in_keys
+        missing = [key for key in raster_keys if key not in rasters]
+        if missing:
+            raise KeyError(
+                f"Missing model raster inputs {missing} after preprocessing. "
+                f"Available rasters: {list(rasters)}."
+            )
+
         mask_keys = [self.mask] if isinstance(self.mask, str) else self.mask or ()
         mask_keys = [key for key in mask_keys if key in rasters]
 
-        temporal_inputs = {key: rasters[key] for key in [*pixel_keys, *mask_keys]}
-        groups = iter_temporal(
+        temporal_inputs = {key: rasters[key] for key in [*raster_keys, *mask_keys]}
+        groups = iter_temporal_windows(
             temporal_inputs,
             freq=self.temporal_freq,
             size=self.temporal_size,
@@ -294,52 +556,46 @@ class SegmentationPipeline(BasePipeline[SegmentationInput, SegmentationOutput]):
         inputs_by_group: list[NamedRasters] = []
         masks: list[xr.DataArray] = []
         for group in groups:
-            pixels = {key: group[key] for key in pixel_keys}
-            inputs_by_group.append(pixels)
+            group_rasters = {key: group[key] for key in raster_keys}
+            inputs_by_group.append(group_rasters)
             if mask_keys:
                 masks.append(
-                    self._invalid_pixels(group, next(iter(pixels.values())), mask_keys)
+                    self._invalid_mask(
+                        group, next(iter(group_rasters.values())), mask_keys
+                    )
                 )
 
-        chipper = RasterChipper(
-            inputs_by_group,
-            size=self.chip_size,
-            overlap=self.chip_overlap,
-            mode=self.chip_padding,
-            constant_value=self.chip_constant_value,
-        )
+        if not inputs_by_group:
+            raise ValueError("no complete temporal group for segmentation")
 
         store = None
         if staging_folder is not None:
             store = create_upath(staging_folder) / "logits"
-        merger = RasterMerger(chipper, window=self.merge_window, store=store)
 
-        target_device = resolve_device(device)
-        precision = resolve_torch_dtype(dtype)
-        self.model.to(target_device).eval()
-
-        merged_logits = []
-        for batch in batched(chipper.iter_loaded(), batch_size):
-            indices, chips = zip(*batch, strict=True)
-            inputs = collate_inputs(chips, context_readers, target_device)
-
-            with torch.autocast(
-                target_device.type, dtype=precision, enabled=precision != torch.float32
-            ):
-                batch_logits = self.model(**inputs)
-
-            values = batch_logits.float().cpu().numpy()
-            merged_logits.extend(merger.merge_batch(indices, values))
+        merged_logits = predict_rasters(
+            self.model,
+            inputs_by_group,
+            chip_size=self.chip_size,
+            chip_overlap=self.chip_overlap,
+            chip_padding=self.chip_padding,
+            chip_constant_value=self.chip_constant_value,
+            merge_window=self.merge_window,
+            raster_chip_size=raster_chip_size,
+            device=device,
+            dtype=dtype,
+            batch_size=batch_size,
+            store=store,
+        )
 
         for index, invalid in enumerate(masks):
             merged_logits[index] = merged_logits[index].where(~invalid)
 
         timespans = [group_timespan(group) for group in inputs_by_group]
-        logits = stack_temporal(merged_logits, timespans)
+        logits = concat_temporal_windows(merged_logits, timespans)
         return self.postprocess(logits)
 
     @staticmethod
-    def _invalid_pixels(
+    def _invalid_mask(
         group: NamedRasters, image: Raster, mask_keys: Sequence[str]
     ) -> xr.DataArray:
         """Combine prediction masks on one source grid before chipping."""
@@ -366,7 +622,7 @@ class SegmentationPipeline(BasePipeline[SegmentationInput, SegmentationOutput]):
     def postprocess(self, logits: xr.DataArray) -> SegmentationOutput:
         """Attach the legend and confidence threshold to the merged logits."""
         return SegmentationOutput(
-            logits=logits.rename("logits"),
+            logits=typed(logits.rename("logits")),
             class_map=self.class_map,
             nodata=self.nodata,
             color_map=self.color_map,

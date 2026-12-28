@@ -2,7 +2,6 @@
 
 import pytest
 import torch
-from tensordict.nn import dispatch
 from torch import nn
 
 import geosave as gs
@@ -60,7 +59,7 @@ def test_regression_release_preserves_output_count_and_shared_unit():
         "regression", out_channels=2, input_size=64, head_args={"shared_unit": "kg"}
     )
     assert model["head"].out_keys == ["logits"]
-    restored = models.Model.from_config(model.config)
+    restored = models.Module.from_config(model.config)
     head = restored["head"]
     assert isinstance(head, models.modules.DenseHead)
     assert restored(image=torch.rand(1, 3, 64, 64)).shape == (1, 2, 64, 64)
@@ -130,11 +129,8 @@ class PixelClassifier(Module):
         super().__init__()
         self.head = nn.Conv2d(in_channels, num_classes, kernel_size=1)
 
-    @dispatch(auto_batch_size=False)
-    def forward(self, tensordict):
-        image = tensordict["image"]
-        tensordict["logits"] = self.head(image)
-        return tensordict
+    def forward(self, image):
+        return self.head(image)
 
 
 def test_release_uses_importable_class_after_custom_registry_is_gone(
@@ -153,8 +149,8 @@ def test_release_uses_importable_class_after_custom_registry_is_gone(
         )
         model.save_pretrained(tmp_path)
 
-    loaded = models.Model.from_pretrained(tmp_path, local_files_only=True)
-    assert isinstance(loaded["model"], PixelClassifier)
+    loaded = models.Module.from_pretrained(tmp_path, local_files_only=True)
+    assert isinstance(loaded, PixelClassifier)
     image = torch.rand(2, 4, 16, 16)
     torch.testing.assert_close(loaded(image=image), model(image=image))
 
@@ -189,7 +185,7 @@ def test_direct_segmentation_factory_and_config_build_the_same_model():
     assert decoder_args == {"use_norm": False}
     assert head_args == {"dropout": 0.1}
 
-    rebuilt = models.Model.from_config(model.config)
+    rebuilt = models.Module.from_config(model.config)
     assert rebuilt.config == model.config
     assert rebuilt(image=torch.rand(2, 4, 64, 64)).shape == (2, 3, 64, 64)
 
@@ -202,12 +198,13 @@ def test_release_restores_weights_without_requesting_pretraining_again(
     model = gs.create_torch_model("classification", encoder="variant", pretrained=True)
 
     model.save_pretrained(tmp_path)
-    restored = models.Model.from_pretrained(tmp_path, local_files_only=True)
+    restored = models.Module.from_pretrained(tmp_path, local_files_only=True)
 
     encoder = model["encoder"]
     assert isinstance(encoder, VariantEncoder)
     assert encoder.loaded is True
     assert restored["encoder"].loaded is False
+    assert encoder.init_args is not None
     assert encoder.init_args["pretrained"] is True
     assert model.config["modules"]["encoder"]["init_args"]["pretrained"] is False
 

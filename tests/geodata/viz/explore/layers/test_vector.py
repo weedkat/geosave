@@ -84,7 +84,7 @@ def test_panning_reuses_glyphs_until_the_style_changes(fields):
 
 @pytest.mark.parametrize("shifted", [False, True])
 def test_catalog_display_aligns_every_grid_onto_the_finest_node(tmp_path, shifted):
-    from datetime import datetime, UTC
+    from datetime import UTC, datetime
 
     import numpy as np
     import xarray as xr
@@ -96,16 +96,18 @@ def test_catalog_display_aligns_every_grid_onto_the_finest_node(tmp_path, shifte
     reference = build_raster().gs.geobox
     fine_grid = GeoBox((4, 4), reference.transform * Affine.scale(0.5), reference.crs)
     fine = xr.Dataset({"red": (("y", "x"), np.ones((4, 4), dtype="uint16"))})
-    fine = fine.pipe(place, fine_grid).gs.write_nodata(0)
+    fine = fine.pipe(place, fine_grid)
+    fine["red"].gs.nodata = 0
     grid = fine_grid.zoom_out(2)
     if shifted:
         grid = GeoBox(grid.shape, Affine.translation(5, 0) * grid.transform, grid.crs)
     coarse = xr.Dataset(
         {"height": (("y", "x"), np.full(grid.shape, 7, dtype="uint16"))}
     )
-    coarse = coarse.pipe(place, grid).gs.write_nodata(0)
-    from geosave.geodata.raster.io.geotiff import write_cog
-    from geosave.geodata.stac.catalog.table import create_catalog
+    coarse = coarse.pipe(place, grid)
+    coarse["height"].gs.nodata = 0
+    from geosave.geodata.io.raster.rasterio import write_cog
+    from geosave.geodata.vector.catalog import create_catalog
     from tests.geodata.conftest import create_file_items
 
     paths = {

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 
@@ -15,9 +16,9 @@ import xarray as xr
 from odc.geo.geobox import GeoBox
 from odc.geo.xr import rasterize
 
-from .layer import Layer
+from .layer import Layer, format_crs
 from .observations import Observation, calendar_buckets, mosaic_observations
-from .raster import RasterLayer
+from .raster import RasterLayer, Selection
 
 
 @dataclass(frozen=True, eq=False)
@@ -55,7 +56,7 @@ class RasterGroup(RasterLayer):
         },
     )
     draw_params = (*RasterLayer.draw_params, "clip", "excluded", "freq", "method")
-    summary_params = (*Layer.summary_params, "excluded", "band")
+    summary_params = (*Layer.summary_params, "excluded", "band", "loading")
 
     def __init__(
         self,
@@ -65,22 +66,36 @@ class RasterGroup(RasterLayer):
         by: str | None,
         observations: list[Observation],
         sources: pd.DataFrame,
-        tiles: dict[int, xr.Dataset],
+        open_tiles: Callable[[int], dict[int, xr.Dataset]],
         excluded: list[int],
     ):
+        """Mosaic the Items of one collection.
+
+        Args:
+            name: Name in the layer list.
+            catalog: Name of the table holding the Items.
+            by: Column identifying a satellite pass, or None.
+            observations: Passes or periods, each with its source rows.
+            sources: Item rows by catalog position.
+            open_tiles: Opens every Item by row on one shared grid, with
+                pixels the given number of times larger than the native ones.
+            excluded: Rows left out of the mosaics.
+        """
         self.catalog = catalog
         self.by = by
         self.observations = observations
         self.sources = sources
-        self._tiles = tiles
+        self._open_tiles = open_tiles
         self._limits = {}
-        cube = mosaic_observations(observations, tiles, excluded)
-        super().__init__(cube, name=name, alpha=1.0)
+        cube = mosaic_observations(observations, open_tiles(1), excluded)
+        super().__init__(
+            cube, name=name, alpha=1.0, open_coarser=self._open_coarser_frames
+        )
         self.excluded = excluded
-        if any(cube[name].gs.flags for name in self.bands):
+        if any("flag_meanings" in cube[name].attrs for name in self.bands):
             self.param.method.objects = {"First valid": "first", "Last valid": "last"}
         self.param.watch(self._refresh_frames, ["freq", "method", "excluded"])
-        self.param.watch(lambda _: self.clear_cache(), "clip")
+        self.param.watch(lambda _: self._discard_pixels(), "clip")
 
     def _create_copy(self):
         copied = RasterGroup(
@@ -89,7 +104,7 @@ class RasterGroup(RasterLayer):
             by=self.by,
             observations=self.observations,
             sources=self.sources,
-            tiles=self._tiles,
+            open_tiles=self._open_tiles,
             excluded=list(self.excluded),
         )
         # The time selector must offer the copied interval before copying its date.
@@ -97,13 +112,18 @@ class RasterGroup(RasterLayer):
         copied._limits = self._limits.copy()
         return copied
 
-    def _fit_band_limits(self, values, percentiles):
+    def _fit_band_limits(self, values, percentiles, *, is_complete):
         """Keep one scale across dates, starting with the first nonempty view."""
         key = self.band, percentiles
         if key not in self._limits:
             if not np.isfinite(values).any():
                 return 0.0, 1.0
-            self._limits[key] = super()._fit_band_limits(values, percentiles)
+            limits = super()._fit_band_limits(
+                values, percentiles, is_complete=is_complete
+            )
+            if not is_complete:
+                return limits
+            self._limits[key] = limits
         return self._limits[key]
 
     @property
@@ -111,25 +131,36 @@ class RasterGroup(RasterLayer):
         """Return the active lazy composite. The original mosaics stay in data."""
         return self._frames
 
+    def _composite(self, mosaics: xr.Dataset) -> xr.Dataset:
+        """Reduce the mosaics to the chosen interval, lazily."""
+        if self.freq is None:
+            return mosaics
+        # Include the starting boundary, even for weeks starting on Monday.
+        return mosaics.gs.composite(self.freq, self.method, closed="left", label="left")
+
+    def _open_coarser_frames(self, shrink: int) -> xr.Dataset:
+        """Composite the same observations from coarser tiles, for display only."""
+        tiles = self._open_tiles(shrink)
+        return self._composite(
+            mosaic_observations(self.observations, tiles, self.excluded)
+        )
+
     def _refresh_frames(self, *events):
-        self.clear_cache()
+        self._discard_pixels()
+        self._coarser_frames = {}
         if any(event.name == "excluded" for event in events):
             self.data = mosaic_observations(
-                self.observations, self._tiles, self.excluded
+                self.observations, self._open_tiles(1), self.excluded
             )
         self._offer_dates()
 
     def _offer_dates(self) -> None:
         """Index the same UTC intervals as GeoSave's lazy pixel composite."""
+        self._frames = self._composite(self.data)
         if self.freq is None:
-            self._frames = self.data
             self.buckets = self.observations
             self.date_labels = [obs.label for obs in self.observations]
         else:
-            # Include the starting boundary, even for weeks starting on Monday.
-            self._frames = self.data.gs.composite(
-                self.freq, self.method, closed="left", label="left"
-            )
             self.buckets = calendar_buckets(self.observations, self._frames)
             fmt = {
                 "D": "%d %b %Y",
@@ -204,15 +235,19 @@ class RasterGroup(RasterLayer):
         """Restore the whole mosaic, keeping the date, style and viewport."""
         self.clip = None
 
-    def _read_pixels(self, geobox: GeoBox) -> xr.Dataset:
-        sampled = super()._read_pixels(geobox)
-        if self.clip is None:
-            return sampled
-        footprint = self.clip.polygon.gs.footprint.to_crs(geobox.crs)
-        return sampled.where(rasterize(footprint, geobox).values)
+    def _read_raster(
+        self, geobox: GeoBox, selection: Selection | None = None
+    ) -> xr.Dataset:
+        # The clip can change while a thread reads.
+        clip = self.clip
+        view_raster = super()._read_raster(geobox, selection)
+        if clip is None:
+            return view_raster
+        footprint = clip.polygon.gs.footprint.to_crs(geobox.crs)
+        return view_raster.where(rasterize(footprint, geobox).values)
 
-    def draw(self, view: GeoBox | None) -> hv.Overlay:
-        plot = super().draw(view)
+    def draw_loaded(self, view: GeoBox | None) -> hv.Overlay:
+        plot = super().draw_loaded(view)
         if self.clip is None:
             return plot
         outline = gv.Polygons(
@@ -231,7 +266,7 @@ class RasterGroup(RasterLayer):
         grid = self.data.gs.geobox
         return {
             "Catalog": self.catalog,
-            "CRS": self.data.gs.crs_name,
+            "CRS": format_crs(self.data.gs.crs),
             "Size": f"{grid.width} × {grid.height}",
             "Bands": self.bands,
             "Group by": self.by or "Exact acquisition or period",
@@ -242,9 +277,9 @@ class RasterGroup(RasterLayer):
     @property
     def density_unit(self) -> str | None:
         """Return the unit of the selected continuous mass density, if declared."""
-        if self.is_rgb or self.legend is not None:
+        if self.is_rgb or self.class_map is not None:
             return None
-        unit = self.data[self.band].attrs.get("units")
+        unit = self.data[self.band].gs.units
         if unit in ("Mg/ha", "Mg ha-1", "Mg ha⁻¹", "t/ha", "t ha-1", "kg/m²", "kg/m2"):
             return unit
         return None
@@ -252,8 +287,7 @@ class RasterGroup(RasterLayer):
     @property
     def analysis_kind(self) -> Literal["biomass", "classes"] | None:
         """Choose an analysis from the displayed band's declared meaning."""
-        legend = self.legend
-        if legend and legend.class_map:
+        if self.class_map is not None:
             return "classes"
         if self.density_unit:
             return "biomass"
@@ -273,10 +307,9 @@ class RasterGroup(RasterLayer):
         from ..analysis.area import polygon_hectares
         from ..analysis.classes import class_areas
 
-        legend = self.legend
-        if not legend or not legend.class_map:
+        class_map = self.class_map
+        if class_map is None:
             raise ValueError("Choose a band with one class per pixel.")
-        class_map = legend.class_map
         class_ids = self.frames[self.band]
         grid = class_ids.gs.geobox
         clip = self.clip

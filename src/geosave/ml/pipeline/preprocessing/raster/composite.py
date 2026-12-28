@@ -6,18 +6,13 @@ from typing import Literal, cast
 import numpy as np
 import pandas as pd
 import xarray as xr
+from pandas.tseries.frequencies import to_offset
 
-from geosave.geodata.raster.transform.temporal import (
-    Interpolation,
-    Reducer,
-    complete_observations,
-)
-from geosave.geodata.raster.utils.rasters import time_coordinates
-from geosave.geodata.utils.datetime import Freq, freq_offset
-from geosave.typing import NamedRasters, Raster
+from geosave.geodata.conventions import BAND_DIMENSION
+from geosave.geodata.raster.xarray.utils.grid import common_geobox
+from geosave.typing import Freq, Interpolation, NamedRasters, Raster, Reducer
 
-from .base import RasterStep
-from .masks import check_layer
+from .base import RasterStep, same_times
 
 
 class Composite(RasterStep):
@@ -54,14 +49,14 @@ class Composite(RasterStep):
             With exclusions, even sums require a contributing measurement.
 
     Examples:
-        >>> monthly = Composite("MS", "first", targets=["s2"])(decoded)
+        >>> monthly = Composite(freq="MS", method="first", targets=["s2"])(decoded)
     """
 
     def __init__(
         self,
+        *,
         freq: Freq,
         method: Reducer,
-        *,
         dim: str = "time",
         interpolation: Interpolation | None = None,
         closed: Literal["left", "right"] | None = None,
@@ -89,8 +84,6 @@ class Composite(RasterStep):
         self.label: Literal["left", "right"] | None = label
         self.origin = origin
         self.offset = offset
-        self.in_keys = [*targets, *self.mask_sources]
-        self.out_keys = self.in_keys.copy()
 
     def __call__(self, rasters: NamedRasters) -> NamedRasters:
         """Reduce the targets and their associated flags over shared calendar bins."""
@@ -131,11 +124,7 @@ class Composite(RasterStep):
             )
             composites[name] = composite
             if masks:
-                composites.update(
-                    self._reduce_masks(
-                        raster, masks, bins, freq, label, time_coordinates(composite)
-                    )
-                )
+                composites.update(self._reduce_masks(raster, masks, bins, freq, label))
 
             # Interpolation fills every bin between the first and last acquisition.
             available_bins = bins.unique()
@@ -155,20 +144,38 @@ class Composite(RasterStep):
 
     def _dated_targets(self, rasters: NamedRasters) -> list[str]:
         """Validate mask sources and select measurements that have dates."""
+        measurements: dict[str, Raster] = {}
+        for name in self.targets:
+            raster = rasters[name]
+            if isinstance(raster, xr.Dataset):
+                raster = raster[list(raster.gs.spatial_vars)]
+            measurements[name] = raster
+
         mask_sources = self.mask_sources
         for name, source in mask_sources.items():
-            if source not in self.targets:
+            if source not in measurements:
                 raise ValueError(f"mask {name!r} requires target {source!r}")
             layer = rasters[name]
             if not isinstance(layer, xr.DataArray) or layer.dtype != bool:
                 raise ValueError(f"mask {name!r} must be a boolean DataArray")
-            check_layer(rasters[source], layer, name)
-        targets = self.targets
-        if set(targets).intersection(mask_sources):
+            scene = measurements[source]
+            common_geobox({source: scene, name: layer})
+            spatial_dims = scene.gs.spatial_dims
+            if not same_times(layer, scene):
+                raise ValueError(f"mask {name!r} dates differ from the measurements")
+            expected = (
+                (self.dim, *spatial_dims) if self.dim in scene.dims else spatial_dims
+            )
+            if layer.dims != expected:
+                raise ValueError(f"mask {name!r} must have dimensions {expected}")
+
+        if measurements.keys() & mask_sources.keys():
             raise ValueError(
                 "Composite takes measurement names. Masks follow their source."
             )
-        dated_names = [name for name in targets if self.dim in rasters[name].dims]
+        dated_names = [
+            name for name, raster in measurements.items() if self.dim in raster.dims
+        ]
         for mask in self.exclude:
             if mask_sources.get(mask) not in dated_names:
                 raise ValueError(
@@ -218,7 +225,7 @@ class Composite(RasterStep):
             flagged = excluded[0]
             for layer in excluded[1:]:
                 flagged = flagged | layer
-            raster = _exclude_pixels(raster, flagged, self.dim)
+            raster = _mask_flagged_values(raster, flagged, self.dim)
 
         return raster, masks, bool(excluded)
 
@@ -229,15 +236,14 @@ class Composite(RasterStep):
         bins: pd.DatetimeIndex,
         freq: str,
         label: Literal["left", "right"],
-        timeline: xr.Dataset,
     ) -> dict[str, xr.DataArray]:
         """Use the original observations so interpolation cannot clear a flag."""
         select = self.method in ("first", "last")
         result = {}
         missing = (
-            ~complete_observations(raster, dim=self.dim)
+            ~complete_observations(raster, self.dim)
             if select
-            else _missing_pixels(raster, self.dim)
+            else _missing_mask(raster, self.dim)
         )
         for mask, flags in masks.items():
             observations = flags.where(~missing) if select else flags | missing
@@ -245,35 +251,62 @@ class Composite(RasterStep):
                 {self.dim: freq}, closed=label, label=label, origin="start"
             )
             reduced = getattr(grouped, self.method)() if select else grouped.all()
-            result[mask] = (
-                reduced.fillna(True)
-                .astype(bool)
-                .rename(mask)
-                .assign_coords(timeline.coords)
-            )
+            result[mask] = reduced.fillna(True).astype(bool).rename(mask)
 
         return result
 
 
-def _exclude_pixels(raster: Raster, flagged: xr.DataArray, dim: str) -> Raster:
+def _mask_flagged_values(raster: Raster, flagged: xr.DataArray, dim: str) -> Raster:
     """Replace flagged measurements with NaN only on the dated bands."""
     if isinstance(raster, xr.DataArray):
         return raster.where(~flagged)
 
     result = raster.copy(deep=False)
-    for name, band in raster.data_vars.items():
+    for name in raster.gs.spatial_vars:
+        band = raster[name]
         if dim in band.dims:
             result[name] = band.where(~flagged)
     return result
 
 
-def _missing_pixels(raster: Raster, dim: str) -> xr.DataArray:
+def _missing_mask(raster: Raster, dim: str) -> xr.DataArray:
     """Mark pixels where no dated band contributed a measurement."""
     if isinstance(raster, xr.DataArray):
         return raster.isnull()
 
-    bands = [band for band in raster.data_vars.values() if dim in band.dims]
+    bands = [
+        raster[name] for name in raster.gs.spatial_vars if dim in raster[name].dims
+    ]
     missing = bands[0].isnull()
     for band in bands[1:]:
         missing = missing & band.isnull()
     return missing
+
+
+def freq_offset(freq: Freq) -> str:
+    """Return the pandas alias used to group and label calendar intervals."""
+    try:
+        return to_offset(freq).freqstr  # type: ignore[union-attr]
+    except ValueError as e:
+        raise ValueError(
+            f"Unknown freq {freq!r}. Use a pandas offset alias such as 'D', '5D' or 'ME'."
+        ) from e
+
+
+def complete_observations(raster: Raster, dim: str) -> xr.DataArray:
+    """Mark pixels where every dated band has a decoded value on the same date."""
+    if isinstance(raster, xr.DataArray):
+        bands = [raster]
+    else:
+        bands = [band for band in raster.data_vars.values() if dim in band.dims]
+
+    complete = None
+    for band in bands:
+        present = band.notnull()
+        if BAND_DIMENSION in present.dims:
+            present = present.all(BAND_DIMENSION)
+        complete = present if complete is None else complete & present
+
+    if complete is None:
+        raise ValueError("no measurement bands for observation selection")
+    return complete

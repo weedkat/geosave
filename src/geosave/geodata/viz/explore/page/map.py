@@ -2,21 +2,27 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
+import time
+from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 
 import geoviews as gv
 import geoviews.plotting.bokeh  # noqa: F401 -- register the geographic Bokeh plots
 import holoviews as hv
+import numpy as np
 import panel as pn
 import shapely
 from bokeh.events import MouseMove
 from bokeh.models import CustomJS, HoverTool, Image, Label
 from holoviews.core.spaces import Callable
 from holoviews.streams import Counter, PlotSize, PolyDraw, RangeXY
+from odc.geo.geobox import GeoBox
 from odc.geo.geom import BoundingBox
 from panel.viewable import Viewer
 
+from ..layers.raster import Part, PixelRead, RasterLayer
 from ..layers.vector import VectorLayer
 from ..mercator import (
     DEFAULT_VIEW_SHAPE,
@@ -38,6 +44,12 @@ BASEMAPS = {
     "OpenStreetMap": (gv.tile_sources.OSM, 19),
     "None": None,
 }
+
+# Background reads per raster. One at a time wastes a slow connection's latency.
+MAX_READS = 3
+
+# Seconds between redraws of a view that is still filling in.
+REDRAW_INTERVAL = 1.0
 
 # Colour of the region drawn on the map.
 REGION_COLOR = "#e8590c"
@@ -123,6 +135,18 @@ def add_cursor_coordinates(figure) -> None:
     )
 
 
+def has_event_loop() -> bool:
+    """Whether a server or notebook can run a callback after this one."""
+    document = pn.state.curdoc
+    if document is not None and document.session_context is not None:
+        return True
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
+
+
 def create_map(explorer: Explorer, bounds: BoundingBox) -> Map:
     """Build the interactive map without changing the caller's plotting backend."""
     backend = hv.Store.current_backend
@@ -151,6 +175,8 @@ class Map(Viewer):
         super().__init__()
         self._explorer = explorer
         self._layer_watchers = {}
+        self._reading: dict[RasterLayer, list[PixelRead]] = {}
+        self._drawn_at = 0.0
 
         # Distinct events also invalidate HoloViews nested plot caches.
         self._refresh = Counter()
@@ -235,6 +261,7 @@ class Map(Viewer):
         for layer in list(self._layer_watchers):
             if layer not in self._explorer.layers:
                 layer.param.unwatch(self._layer_watchers.pop(layer))
+                self._reading.pop(layer, None)
 
         for layer in self._explorer.layers:
             if layer not in self._layer_watchers:
@@ -254,6 +281,65 @@ class Map(Viewer):
     def _redraw(self) -> None:
         if not self._explorer.is_closed:
             self._refresh.event()
+
+    def _start_reads(self, view: GeoBox | None) -> None:
+        """Read the pixels the visible rasters lack, without blocking the page.
+
+        A raster reads a few blocks at a time. Each read is planned for the
+        newest view, so the map drops the rest of a view it has left.
+        """
+        for raster in self._explorer.visible_rasters():
+            reading = self._reading.setdefault(raster, [])
+            while len(reading) < MAX_READS:
+                read = raster.plan_read(view, reading)
+                if read is None:
+                    break
+                reading.append(read)
+                pn.state.execute(partial(self._read, raster, read))
+            raster.loading = bool(reading)
+
+    async def _read(self, raster: RasterLayer, read: PixelRead) -> None:
+        try:
+            parts = await asyncio.to_thread(raster.read_pixels, read)
+        except Exception:
+            pn.state.execute(partial(self._finish_read, raster, read), schedule=True)
+            if raster.is_current(read):
+                raise
+            # The data changed halfway through, and the redraw reads it again.
+            return
+        pn.state.execute(partial(self._finish_read, raster, read, parts), schedule=True)
+
+    def _finish_read(
+        self,
+        raster: RasterLayer,
+        read: PixelRead,
+        parts: dict[Part, np.ndarray] | None = None,
+    ) -> None:
+        """Draw the pixels and read on. After an error, wait for the next change."""
+        if self._explorer.is_closed:
+            return
+
+        reading = self._reading.get(raster, [])
+        if read in reading:
+            reading.remove(read)
+        raster.loading = bool(reading)
+        if parts is not None:
+            raster.store_pixels(read, parts)
+        elif raster.is_current(read):
+            raster.drop_started()
+            return
+
+        # Each redraw sends the whole image to the page. Skip one that would only
+        # add margin nobody sees yet, or that follows another within the interval.
+        view = self._view()
+        if view is not None and raster in self._explorer.visible_rasters():
+            self._start_reads(view)
+            is_recent = time.monotonic() - self._drawn_at < REDRAW_INTERVAL
+            if reading and (
+                raster.covers_view(view) or (is_recent and raster.lacks_pixels(view))
+            ):
+                return
+        self._redraw()
 
     def __panel__(self):
         return self.pane
@@ -281,7 +367,7 @@ class Map(Viewer):
         left, right = self.ranges.x_range
         bottom, top = self.ranges.y_range
 
-        plot = self._draw()
+        plot = self._draw(read_pixels=True)
 
         # The invisible anchor carries the live viewport streams. Detach every
         # element so rendering the snapshot cannot subscribe to this map.
@@ -339,14 +425,20 @@ class Map(Viewer):
         ):
             self.redraw()
 
-    def _draw(self, **_: Any) -> hv.Overlay:
+    def _draw(self, *, read_pixels: bool = False, **_: Any) -> hv.Overlay:
         # Keep the navigation streams on the first element of the dynamic map.
         explorer = self._explorer
         plot: Any = hv.Overlay([self._anchor])
         view = self._view()
 
+        # A script has no event loop to finish a background read.
+        read_pixels = read_pixels or not has_event_loop()
+        if not read_pixels:
+            self._start_reads(view)
+            self._drawn_at = time.monotonic()
         for raster in explorer.visible_rasters():
-            plot = plot * raster.draw(view)
+            drawn = raster.draw(view) if read_pixels else raster.draw_loaded(view)
+            plot = plot * drawn
 
         # Every vector the map can show is drawn from the first render, its
         # unselected rows empty and a hidden layer invisible, so the glyphs stay
@@ -433,6 +525,7 @@ class Map(Viewer):
         for layer, watcher in self._layer_watchers.items():
             layer.param.unwatch(watcher)
         self._layer_watchers.clear()
+        self._reading.clear()
 
         self._refresh.clear()
         self.ranges.clear()

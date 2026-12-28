@@ -7,7 +7,7 @@ The [offline guide](../docs/get-started/quickstart.md) uses the bundled crop.
 To extend GeoSave, start with [your own model](03_model.ipynb) to see how
 named inputs and outputs connect modules. Then follow [the pipeline
 example](04_pipeline.ipynb) to turn tree probabilities into a forest mask
-and reload the custom pipeline with `AutoPipeline`.
+and reload it with `ForestPipeline.from_pretrained`.
 In [custom training](05_training.ipynb), build a Dataset, DataModule and
 LightningModule from scratch and publish your pipeline. See the
 [Lightning training guide](../docs/guides/train.md) for configuration options.
@@ -40,8 +40,7 @@ print(Path("khdtk.geojson").is_file())
 
 Quickstart resumes from `lightning_logs/00_quickstart/0/checkpoints/last.ckpt`.
 After two epochs, Lightning skips training. The notebook tests the final
-weights. Optionally calibrate class thresholds on validation tiles before
-saving the pipeline. Older runs with only epoch-named checkpoints start fresh.
+weights and saves the pipeline. Older runs with only epoch-named checkpoints start fresh.
 If you only have the saved pipeline, jump to **Reload and predict on a held-out tile**.
 
 The optional TensorBoard cell shows live training loss every ten steps.
@@ -55,7 +54,7 @@ file paths and split assignments from `processed/tiles.parquet`. Notebooks 0,
 Nominatim for place search, as do the map captions in notebooks 0 and 1. Pass
 `show_location=False` to `.gs.plot()` to skip the lookup and hide the centroid.
 See the
-[dataset card](https://huggingface.co/datasets/fatmur/dynamicworld-300/blob/11a1ea2526ee7ec2bcb1e0abd394d231fd7a71b5/README.md)
+[dataset card](https://huggingface.co/datasets/fatmur/dynamicworld-300/blob/89f04aa33b8fd6ae67b5d69cabc37b61c27f5de3/README.md)
 and [original annotations by Tait et al. (CC BY 4.0)](https://doi.org/10.1594/PANGAEA.933475).
 
 ## Training statistics
@@ -68,7 +67,7 @@ the same band order as `SelectBands` when updating `Normalize` in the config.
 
 Before notebook 4, run notebook 0 through **Save the pipeline**.
 Keep `data/dynamic_world/processed/` and `data/landcover_pipeline/` in place.
-Notebook 4’s final cell uses the saved ingestor to fetch Sentinel-2 imagery for
+Notebook 4’s final cell uses the configured product to fetch Sentinel-2 imagery for
 KHDTK Wanadipa for 21–27 August 2023.
 
 ## Files written by the notebooks
@@ -78,11 +77,11 @@ if you need to keep a particular result.
 
 | Notebook | Output |
 | --- | --- |
-| 0 | `lightning_logs/00_quickstart/`, `data/landcover_pipeline/` and optionally `data/khdtk_maps/2023/catalog.parquet` |
+| 0 | `lightning_logs/00_quickstart/`, `data/landcover_pipeline/` and optionally `data/khdtk_landcover.tif` |
 | 1 | `output/ndvi.tif` |
 | 2 | `data/jakarta/monthly.zarr` |
 | 3 | `model/custom_segmentation/` |
-| 4 | `data/tile_maps/` (class IDs, confidence and catalog) and `model/forest_pipeline/` |
+| 4 | `data/classes.tif`, `data/confidence.tif` and `model/forest_pipeline/` |
 | 5 | `model/color_segmentation/` |
 
 Notebooks 3 and 4 define custom classes in the kernel. To reload after a
@@ -90,6 +89,4 @@ restart, run the imports and class definitions first. For a shared release,
 import the classes from a Python module before creating and saving the workflow.
 
 Saving a pipeline again updates its configuration and weights. Repeating a
-GeoTIFF or Zarr write replaces the file or store. Publishing the maps in notebook 0
-writes fresh GeoTIFFs under `assets/` beside the catalog, then replaces
-`catalog.parquet`. Older map files remain on disk.
+GeoTIFF or Zarr write with `overwrite=True` replaces the file or store.

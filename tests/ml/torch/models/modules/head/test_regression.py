@@ -1,10 +1,8 @@
 from __future__ import annotations
 
 import torch
-from tensordict.nn import dispatch
 
 from geosave.ml.torch import Module
-from geosave.ml.torch.models.composition.model import Model
 from geosave.ml.torch.models.modules.head.dense import DenseHead
 
 
@@ -25,14 +23,12 @@ class Readout(Module):
     in_keys = ["logits"]
     out_keys = ["biomass"]
 
-    @dispatch(auto_batch_size=False)
-    def forward(self, tensordict):
-        tensordict["biomass"] = tensordict["logits"]
-        return tensordict
+    def forward(self, logits):
+        return logits
 
 
 def test_a_downstream_module_reads_the_regression_estimates() -> None:
-    model = Model.from_config(
+    model = Module.from_config(
         {
             "modules": {
                 "head": {

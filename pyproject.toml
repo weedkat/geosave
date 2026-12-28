@@ -47,7 +47,7 @@ dependencies = [
     "mgrs>=1.5",
     "netcdf4>=1.6.0",
     "numpy>=1.24.4",
-    "odc-geo>=0.5.1",
+    "odc-geo>=0.5.3",
     "odc-stac>=0.5.3",
     "orjson>=3.12.0",
     "pandas>=2.0.3",
@@ -110,7 +110,7 @@ Source = "https://github.com/weedkat/geosave"
 geosave = "geosave.cli.main:app"
 
 [project.entry-points."xarray.backends"]
-geosave = "geosave.geodata.raster.io.backend:GeoSaveBackendEntrypoint"
+geosave = "geosave.geodata.io.raster.backend:GeoSaveBackendEntrypoint"
 
 [tool.hatch.version]
 path = "src/geosave/__about__.py"

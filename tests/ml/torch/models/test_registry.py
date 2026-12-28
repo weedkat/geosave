@@ -3,7 +3,7 @@
 import pytest
 
 from geosave.ml.torch import Module, models
-from geosave.ml.torch.models.composition.published import Published
+from geosave.ml.torch.models.published import Published
 from geosave.ml.torch.models.registry import Registry
 
 

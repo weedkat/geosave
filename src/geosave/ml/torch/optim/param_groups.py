@@ -13,12 +13,12 @@ def group_parameters(
 
     ```text
     param_groups                                  optimizer groups
-      {params: "module.encoder.model.patch_embed.*",     frozen, left out
+      {params: "operation.module.encoder.module.model.patch_embed.*",     frozen, left out
        requires_grad: false}
-      {params: "module.encoder.model.blocks.2[0-3].*",   [1] lr 1e-4    module.encoder.model.blocks.20.attn.qkv.weight, ...
+      {params: "operation.module.encoder.module.model.blocks.2[0-3].*",   [1] lr 1e-4    operation.module.encoder.module.model.blocks.20.attn.qkv.weight, ...
        lr: 0.0001}
-      {params: "module.encoder.*", lr: 0.00001}          [2] lr 1e-5    module.encoder.model.blocks.0.norm1.weight, ...
-      (unmatched)                                 [0] optimizer  module.decoder.*, module.head.*
+      {params: "operation.module.encoder.*", lr: 0.00001}          [2] lr 1e-5    operation.module.encoder.module.model.blocks.0.norm1.weight, ...
+      (unmatched)                                 [0] optimizer  operation.module.decoder.*, operation.module.head.*
     ```
 
     A parameter joins the first pattern matching its name; `*` crosses dots.
@@ -35,8 +35,8 @@ def group_parameters(
 
     Examples:
         >>> [name for name, _ in model.named_parameters()][:2]
-        ['module.encoder.model.cls_token', 'module.encoder.model.patch_embed.proj.weight']
-        >>> groups = group_parameters(model, [{"params": "module.encoder.*", "lr": 1e-5}])
+        ['operation.module.encoder.module.model.cls_token', 'operation.module.encoder.module.model.patch_embed.proj.weight']
+        >>> groups = group_parameters(model, [{"params": "operation.module.encoder.*", "lr": 1e-5}])
         >>> torch.optim.AdamW(groups, lr=1e-3)
     """
     unmatched_params = dict(model.named_parameters())

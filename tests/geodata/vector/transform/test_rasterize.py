@@ -43,7 +43,7 @@ def test_rasterize_keeps_observation_times_for_pixel_statistics():
     cube = shots.gs.rasterize(grid, columns=["agbd"], time="datetime")
 
     assert cube.gs.geobox == grid
-    assert cube.gs.times.equals(pd.to_datetime(["2025-01-01", "2025-01-02"]))
+    assert cube.indexes["time"].equals(pd.to_datetime(["2025-01-01", "2025-01-02"]))
     assert np.isnan(cube.agbd.gs.nodata)
     # The two January 1 shots in the upper left pixel share one instant.
     assert cube.agbd.sel(time="2025-01-01").values[0, 0] == 10

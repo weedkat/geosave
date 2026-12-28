@@ -8,16 +8,17 @@ from typing import TYPE_CHECKING, cast
 import holoviews as hv
 import numpy as np
 import xarray as xr
+from geopy.exc import GeopyError
 from matplotlib.colors import to_hex, to_rgba
 
 from geosave.geodata.conventions import (
     BAND_DIMENSION,
     TIME_COORDINATE,
 )
+from geosave.geodata.viz.colors import colorize, display_colors
 from geosave.geodata.viz.contrast import DEFAULT_CMAP, stretch_channels
 
 if TYPE_CHECKING:
-    import geosave.geodata.raster.attrs as attrs
     from collections.abc import Callable, Hashable, Sequence
 
     from matplotlib.collections import PathCollection
@@ -53,7 +54,7 @@ def draw_raster(
 
     A band draws through `cmap`, or its legend's class colours named beside the
     map; a composite draws red, green, blue stretched by `clim`. Values draw as
-    stored, nodata included. Naming neither draws the sole variable, else the
+    stored, nodata included. Naming neither draws the sole spatial band, else the
     composite `rgb` records.
 
     Args:
@@ -78,7 +79,7 @@ def draw_raster(
         of one panel per `time` value, `cols` wide.
 
     Raises:
-        KeyError: A named variable is absent.
+        KeyError: A named variable is absent or nonspatial.
         ValueError: Both `band` and `rgb` are named, neither is while the
             raster carries several variables and records no composite, `cmap`
             accompanies classes or a composite, `clim` accompanies classes, or
@@ -91,8 +92,7 @@ def draw_raster(
     band_name, rgb = _choose_variables(raster, band, rgb)
 
     y, x = cast("tuple[str, str]", raster.gs.spatial_dims)
-    flags = None if band_name is None else raster[band_name].gs.flags
-    has_classes = flags is not None and bool(flags.class_map)
+    has_classes = band_name is not None and raster[band_name].gs.class_map is not None
 
     # A band without classes draws through its colormap
     if band_name is not None and not has_classes:
@@ -126,13 +126,13 @@ def draw_raster(
     if has_classes and clim is not None:
         raise ValueError(
             "the band lists classes, so clim cannot apply; its palette is "
-            "its CFFlags.color_hints"
+            "defined by its flags"
         )
 
     # Classes take their legend's colours; a composite stretches once for every date
     if band_name is not None:
         values = raster[band_name]
-        channels = values.gs.colorize()
+        channels = colorize(values)
         nodata = values.gs.nodata
         if nodata is not None:
             nodata_color = to_hex(nodata_color)
@@ -163,37 +163,35 @@ def draw_raster(
 def _choose_variables(
     raster: xr.Dataset, band: Hashable | None, rgb: tuple[str, str, str] | None
 ) -> tuple[Hashable | None, tuple[str, str, str] | None]:
-    """Return the band or composite to draw: the one named, the sole variable, or the recorded composite.
+    """Choose the requested spatial bands, the sole band or the recorded composite.
 
     Raises:
-        KeyError: A named variable is absent.
+        KeyError: A named variable is absent or nonspatial.
         ValueError: Both are named, or neither while the raster carries several
             variables and records no composite.
     """
     if band is not None and rgb is not None:
         raise ValueError("name a band or a composite, not both")
 
+    bands = raster.gs.spatial_vars
     if band is None and rgb is None:
-        variable_names = list(raster.data_vars)
-        if len(variable_names) == 1:
-            band = variable_names[0]
+        if len(bands) == 1:
+            band = bands[0]
         else:
             rgb = raster.gs.rgb
 
         if band is None and rgb is None:
             raise ValueError(
-                f"this raster holds {variable_names} and records no composite; name "
-                f"one band, ds.gs.plot('ndvi'), or a composite, "
-                f"ds.gs.plot(rgb=('B04', 'B03', 'B02')), or record one with "
-                f"ds.gs.write_rgb('B04', 'B03', 'B02')"
+                f"This raster holds {list(bands)} and records no composite. "
+                "Choose a band or RGB channels in ds.gs.plot(), or set a "
+                "default with ds.gs.rgb = ('B04', 'B03', 'B02')."
             )
 
     drawn = [band] if band is not None else list(cast("tuple", rgb))
-    missing = [name for name in drawn if name not in raster.data_vars]
+    missing = [name for name in drawn if name not in bands]
     if missing:
         raise KeyError(
-            f"{missing} are not data variables of this raster; it carries "
-            f"{list(raster.data_vars)}"
+            f"Missing spatial bands {missing}. Available bands are {list(bands)}"
         )
 
     return band, rgb
@@ -216,13 +214,12 @@ def _draw_dates(
 
 def _draw_swatches(band: xr.DataArray, nodata_color: str) -> hv.Overlay:
     """Return a legend entry per class: its name beside a square of its colour."""
-    flags = cast("attrs.CFFlags", band.gs.flags)
-    color_map = cast("dict[int, str]", band.gs.color_map)
+    color_map = display_colors(band)
     # A point off the axes carries each entry. Outline pale squares.
     nodata = band.gs.nodata
     swatches = [
         (name, nodata_color if class_id == nodata else color_map[class_id])
-        for class_id, name in (flags.class_map or {}).items()
+        for class_id, name in (band.gs.class_map or {}).items()
     ]
     if nodata is not None and nodata not in color_map:
         swatches.append(("nodata", nodata_color))
@@ -306,12 +303,14 @@ def _add_captions(
             f"{abs(latitude):.4f}°{'S' if latitude < 0 else 'N'}  "
             f"{abs(longitude):.4f}°{'W' if longitude < 0 else 'E'}"
         )
-        place = region.locate()
+        # A plot still draws without a connection.
+        try:
+            address = region.reverse_geocode()
+        except GeopyError:
+            address = None
         place_name = "Place unavailable"
-        if place is not None:
-            fields = place.to_dict()
-            locality = (fields["address"] or "").partition(",")[0]
-            parts = (locality, fields["state/province"], place.country)
+        if address is not None:
+            parts = (address.city or address.county, address.state, address.country)
             name = ", ".join(dict.fromkeys(part for part in parts if part))
             if name:
                 place_name = fill(name, width=42, break_long_words=False)

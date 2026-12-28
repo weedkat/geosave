@@ -16,8 +16,8 @@ def test_granite_takes_precedence_over_components() -> None:
     )
 
     assert list(model.in_keys) == ["image"]
-    assert list(model.config["modules"]) == ["model"]
-    assert model["model"].out_keys == ["logits"]
+    assert "modules" not in model.to_config()
+    assert model.out_keys == ["logits"]
     assert model.eval()(image=torch.rand(1, 6, 224, 224)).shape == (1, 1, 224, 224)
 
 

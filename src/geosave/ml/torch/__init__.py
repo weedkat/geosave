@@ -7,7 +7,7 @@ from `geosave.ml.torch.models.modules`.
 A workspace's `main.py` runs LightningCLI.
 
 Examples:
-    >>> from geosave.ml.torch import Model, SegmentationPipeline, list_modules
+    >>> from geosave.ml.torch import Module, SegmentationPipeline, list_modules
     >>> from geosave.ml.torch import ImageAugmenter, SegmentationMetrics
 """
 
@@ -27,26 +27,29 @@ if TYPE_CHECKING:
         list_models,
         list_modules,
     )
-    from .models.composition.builder import ModelBuilder
-    from .models.composition.model import Model
-    from .models.composition.module import Module
-    from .models.composition.published import Published
+    from .models.builder import ModelBuilder
+    from .models.module import Module
+    from .models.published import Published
     from .models.factory.classification import create_classification_model
     from .models.factory.detection import create_detection_model
     from .models.factory.regression import create_regression_model
     from .models.factory.segmentation import create_segmentation_model
     from .models.registry import Registry
     from .optim.param_groups import group_parameters
+    from .pipelines.base import TorchPipeline
     from .pipelines.classification import (
         ClassificationInput,
+        ClassificationOutput,
         ClassificationPipeline,
     )
     from .pipelines.regression import (
         RegressionInput,
+        RegressionOutput,
         RegressionPipeline,
     )
     from .pipelines.segmentation import (
         SegmentationInput,
+        SegmentationOutput,
         SegmentationPipeline,
     )
     from .transforms.augmenter import (
@@ -59,10 +62,9 @@ if TYPE_CHECKING:
 
 _LAZY = {
     # The model
-    "Model": ".models.composition.model",
-    "Module": ".models.composition.module",
-    "ModelBuilder": ".models.composition.builder",
-    "Published": ".models.composition.published",
+    "Module": ".models.module",
+    "ModelBuilder": ".models.builder",
+    "Published": ".models.published",
     "Registry": ".models.registry",
     "ModuleInfo": ".models.catalog",
     "describe_module": ".models.catalog",
@@ -74,10 +76,14 @@ _LAZY = {
     "create_classification_model": ".models.factory.classification",
     "create_detection_model": ".models.factory.detection",
     "ClassificationInput": ".pipelines.classification",
+    "ClassificationOutput": ".pipelines.classification",
+    "TorchPipeline": ".pipelines.base",
     "ClassificationPipeline": ".pipelines.classification",
     "RegressionInput": ".pipelines.regression",
+    "RegressionOutput": ".pipelines.regression",
     "RegressionPipeline": ".pipelines.regression",
     "SegmentationInput": ".pipelines.segmentation",
+    "SegmentationOutput": ".pipelines.segmentation",
     "SegmentationPipeline": ".pipelines.segmentation",
     # Training
     "ClassificationMetrics": ".metrics.classification",
@@ -98,11 +104,11 @@ _LAZY = {
 __all__ = [
     "ClassificationMetrics",
     "ClassificationInput",
+    "ClassificationOutput",
     "ClassificationPipeline",
     "CutMix",
     "DataKey",
     "ImageAugmenter",
-    "Model",
     "ModelBuilder",
     "Module",
     "ModuleInfo",
@@ -111,11 +117,14 @@ __all__ = [
     "Registry",
     "RegressionMetrics",
     "RegressionInput",
+    "RegressionOutput",
     "RegressionPipeline",
     "SegmentationMetrics",
     "SegmentationInput",
+    "SegmentationOutput",
     "SegmentationPipeline",
     "TaskMetrics",
+    "TorchPipeline",
     "Views",
     "augment_views",
     "describe_module",

@@ -7,7 +7,7 @@ the shortest path that fits your model.
 | Goal | Entry point |
 | --- | --- |
 | Train a built-in network | [`gs.create_torch_model` in Python](train.md#train-on-the-sample-pair) or the [workspace YAML](train.md#the-config) |
-| Connect registered modules | [`Model.from_config`](#compose-a-model) |
+| Connect registered modules | [`ModelBuilder`](#compose-a-model) |
 | Add a computation to the network | [Write a module](#design-your-own-model) |
 | Train a network from another package | [Configure the network](#use-a-third-party-model) |
 | Run a detector and get boxes | [Run a detector](#run-a-detector) |
@@ -15,7 +15,7 @@ the shortest path that fits your model.
 ## What is available
 
 Choose a [task factory](../reference/ml-torch.md) to compose modules, or
-pass `architecture` and `architecture_args` to select a complete network.
+pass `architecture` and `architecture_args` to return a complete network directly.
 
 You can call the task factory directly to see the settings for one task.
 This uses the same recipe as `gs.create_torch_model("segmentation", ...)`.
@@ -55,11 +55,14 @@ loads Granite's weights. Prepare its six HLS S30 bands in the order in the
 [module reference](../reference/modules.md).
 
 `list_modules()` shows the TensorDict keys each module reads and writes.
+The `inputs` column lists required keys. The `opt_inputs` column lists optional
+keys such as PrithviTL's coordinates. Only required keys constrain connections.
 Filter by family to browse decoders, then inspect a registered name to
 see its constructor, documentation and possible neighbors.
 
 ```python
 print(models.list_modules(family="decoder"))
+print(models.describe_module("prithvi_tl").opt_inputs)
 
 info = models.describe_module("unet")
 print(info)
@@ -112,11 +115,10 @@ such as `small_cnn`, return an empty table.
 
 ## Compose a model
 
-`gs.create_torch_model` returns a `Model`, a named
-`TensorDictSequential` with GeoSave raster readers and release support.
-All modules work on the same TensorDict. For example, an encoder writes
-`pyramid`, a decoder reads it and writes `feature_map`, and the head
-writes `logits`. Any later module can read a key that is already present.
+`gs.create_torch_model` returns a GeoSave `Module`. A composed module uses
+TensorDict to connect the values returned by each child's `forward` to
+the arguments of later children. An encoder returns `pyramid`, a decoder
+consumes it and returns `feature_map`, and a head returns `logits`.
 
 Use keyword arguments to get the final prediction. Pass a TensorDict
 to keep the input and selected output together.
@@ -141,53 +143,58 @@ print(model.in_keys, model.out_keys)
 ['image'] ['logits']
 ```
 
-Use `model["encoder"]` to access a module or select a subsequence to
-inspect intermediate values. Built-in encoders store an ordered sequence of
-feature maps in `pyramid`. Transformer encoders also store `prefix_tokens`
-in the same order. TensorDict calls a nested structure of Python containers
-and tensors a *PyTree*.
+Call the encoder directly to inspect its features. Built-in encoders
+return a pyramid of feature maps in `pyramid_channels` order. Transformer
+encoders also return `prefix_tokens`.
 
 ```python
-features = model.select_subsequence(out_keys=["pyramid"])
-features(batch)
-
-# Slice the batch first, then recover the sequence of feature maps.
-pyramid = batch[:1]["pyramid"].to_pytree()
-assert len(pyramid) == 4
-assert pyramid[0].shape == (1, 16, 16, 16)
+pyramid = model["encoder"](image)
+maps = pyramid[:1].to_pytree()
+assert len(maps) == 4
+assert maps[0].shape == (1, 16, 16, 16)
 ```
 
-For a custom encoder, store a list or tuple of maps in `pyramid_channels`
-order with `batch["pyramid"] = TensorDict.from_pytree(maps, batch_size=image.shape[:1])`.
-This keeps each tensor available for batch slicing and device transfers.
-In a decoder, use `batch["pyramid"].to_pytree()[0]` to read the first map.
-Indexing the TensorDict itself selects a sample.
+A custom encoder can return `TensorDict.from_pytree(maps, batch_size=image.shape[:1])`.
+Batch slicing and device transfers then apply to every level.
 
 ### Compose live modules
 
-Pass instantiated modules to `Model` in execution order. TensorDict
+Add initialized modules to `ModelBuilder` in execution order. TensorDict
 tracks the keys each module reads and writes. A keyword call returns the last
 module’s outputs by default.
 
 ```python
-from geosave.ml.torch import Model
+from geosave.ml.torch import ModelBuilder, Module
 from geosave.ml.torch.models.modules import ClassificationHead, SmallCNN
 
 encoder = SmallCNN(in_channels=4, input_size=128)
 head = ClassificationHead(num_classes=10, pyramid_channels=encoder.pyramid_channels)
 
-classifier = Model(
-    modules={"encoder": encoder, "head": head},
-)
+builder = ModelBuilder()
+builder.add("encoder", encoder)
+builder.add("head", head)
+classifier = builder.build()
+
 assert classifier["encoder"] is encoder
-assert classifier.config["modules"]["head"] == head.to_config()
+recipe = classifier.to_config()
+assert recipe["modules"]["head"] == head.to_config()
+
+# Rebuild a single module from its resolved constructor arguments.
+new_head = Module.from_config(head.to_config())
+assert new_head.to_config() == head.to_config()
 ```
 
-Each `Module` records the arguments passed to its constructor. Its
+A standalone `Module` records the arguments passed to its constructor. Its
 `to_config()` returns the class path and constructor arguments.
-`classifier.config` reads those entries from the live sequence.
-Use `selected_out_keys=["pyramid", "logits"]` to return intermediate
-features alongside the logits. The release preserves that selection.
+`classifier.to_config()` collects the ordered recipes and selected outputs.
+The same recipe is available through `classifier.config`.
+Call `builder.build(selected_out_keys=["pyramid", "logits"])` to return
+intermediate features alongside the logits. The release preserves that selection.
+
+A built model can itself be a step. A nested model passes the latest
+value of each published name to the next constructor, just as its individual
+steps would. Use `model.named_parameters()` to inspect optimizer names.
+For example, `operation.module.encoder.*` selects a native encoder.
 
 ### Share constructor arguments
 
@@ -198,75 +205,68 @@ Only values published by a module carry over to later constructors.
 Explicit arguments take precedence, including `None`.
 
 ```python
-from geosave.ml.torch import ModelBuilder
-
 builder = ModelBuilder()
 builder.add("encoder", SmallCNN, in_channels=4, input_size=128)
 builder.add("head", ClassificationHead, num_classes=10)
 classifier = builder.build()
 
 head_args = classifier.config["modules"]["head"]["init_args"]
-assert head_args["pyramid_channels"] == classifier.module["encoder"].pyramid_channels
+assert head_args["pyramid_channels"] == classifier["encoder"].pyramid_channels
 
-rebuilt = Model.from_config(classifier.config)
-assert rebuilt.config == classifier.config
+rebuilt = Module.from_config(classifier.to_config())
+assert rebuilt.to_config() == classifier.to_config()
 ```
 
-`build()` passes the named modules and selected outputs to `Model`.
+`build()` returns a `Module`. When all children are already initialized,
+you can compose them directly with `Module({"encoder": encoder, "head": head})`.
+Use a composed module as a child to nest a group of steps.
+
 Omit `selected_out_keys` to return the last module’s outputs.
 `from_config` rebuilds the architecture. Use `save_pretrained` and
 `from_pretrained` to [restore learned weights as well](release.md).
 Use named, JSON-serializable constructor parameters for custom modules.
 
-### Connect modules from a configuration
+### Rebuild from a configuration
 
-This example uses the [sample pair's](train.md#train-on-the-sample-pair)
-four bands, ten classes and 128 × 128 chips. Pass a batch of two chips
-and expect ten logit bands per chip.
+The builder resolves constructor arguments once. Each child recipe stores
+its own `class_path` and `init_args`. A composition stores `modules` in
+execution order and `selected_out_keys`. Load only trusted recipes.
 
 ```python
-import torch
+from geosave.ml.torch.models.modules import DINOv3, DenseHead, Unet
 
-from geosave.ml.torch import Model
+builder = ModelBuilder()
+builder.add("encoder", DINOv3, weights="vit_small_patch16_dinov3.lvd1689m",
+            in_channels=4, input_size=128)
+builder.add("decoder", Unet)
+builder.add("head", DenseHead, out_channels=10)
+recipe = builder.build().to_config()
 
-model = Model.from_config({
-    "modules": {
-        "encoder": {
-            "class_path": "geosave.ml.torch.models.modules.DINOv3",
-            "init_args": {
-                "weights": "vit_small_patch16_dinov3.lvd1689m",
-                "in_channels": 4,
-                "input_size": 128,
-            },
-        },
-        "decoder": {"class_path": "geosave.ml.torch.models.modules.Unet"},
-        "head": {
-            "class_path": "geosave.ml.torch.models.modules.DenseHead",
-            "init_args": {"out_channels": 10},
-        },
-    },
-})
-
+model = Module.from_config(recipe)
 logits = model(image=torch.rand(2, 4, 128, 128))
 assert logits.shape == (2, 10, 128, 128)
-print(logits.shape)
 ```
 
-```text
-torch.Size([2, 10, 128, 128])
-```
-
-The configuration mirrors the constructor. `modules` holds the ordered
-module recipes and `selected_out_keys` belongs to the whole model.
 TensorDict runs modules in order. The encoder writes `pyramid`, which the
 decoder reads. The decoder writes `feature_map`, which the head reads.
 The encoder supplies its channel counts to the decoder automatically.
 A decoder can also read the original image. TensorDict includes any key
-that no earlier module writes in `model.in_keys`. Check these keys to see
-what the caller must supply.
+that no earlier module writes in `model.in_keys`. Check `model.required_in_keys`
+for the inputs a caller must supply.
 
-Here `weights` selects the DINOv3 architecture. Add `"pretrained": True`
-to its `init_args` to load the selected weights. With this RGB checkpoint,
+For example, PrithviTL accepts these inputs.
+
+| Input | Shape | Source |
+| --- | --- | --- |
+| `image` | `(B, C, H, W)` or `(B, T, C, H, W)` | Required raster |
+| `temporal_coords` | `(B, T, 2)` | Year and zero-based day of year |
+| `location_coords` | `(B, 2)` | Latitude and longitude in degrees |
+
+A GeoTensor supplies both coordinates from its grid and dates. With plain
+pixels, pass either coordinate tensor by name or include it in the TensorDict.
+
+Here `weights` selects the DINOv3 architecture. Pass `pretrained=True`
+to the builder to load the selected weights. With this RGB checkpoint,
 put red, green and blue first to match the original channels. Set the band
 order with [`SelectBands`](preprocessing.md) before training and keep it in the release.
 
@@ -288,17 +288,14 @@ model = gs.create_torch_model("segmentation", encoder="tiny")
 print(model.config["modules"]["encoder"])
 ```
 
-For a custom head or wiring, use `Registry.config` to build each entry
-of a model directly. The task builders select their own default heads.
+Use the registry to look up a class when building a custom model.
 
 ```python
-custom = models.Model.from_config({
-    "modules": {
-        "encoder": models.ENCODER.config("tiny", in_channels=4),
-        "decoder": models.DECODER.config("unet"),
-        "head": models.HEAD.config("dense", out_channels=3),
-    },
-})
+builder = ModelBuilder()
+builder.add("encoder", models.ENCODER["tiny"], in_channels=4)
+builder.add("decoder", models.DECODER["unet"])
+builder.add("head", models.HEAD["dense"], out_channels=3)
+custom = builder.build()
 ```
 
 For releases,
@@ -318,9 +315,8 @@ Compute the index before normalization. The encoder now takes five channels.
 
 ```python
 import torch
-from tensordict.nn import dispatch
 
-from geosave.ml.torch import Model, Module
+from geosave.ml.torch import ModelBuilder, Module
 
 
 class AddNdvi(Module):
@@ -332,34 +328,20 @@ class AddNdvi(Module):
         self.red = red
         self.nir = nir
 
-    @dispatch(auto_batch_size=False)
-    def forward(self, tensordict):
-        image = tensordict["image"]
+    def forward(self, image):
         red = image[:, [self.red]]
         nir = image[:, [self.nir]]
         ndvi = (nir - red) / (nir + red + 1e-6)
-        tensordict["image"] = torch.cat([image, ndvi], dim=1)
-        return tensordict
+
+        return torch.cat([image, ndvi], dim=1)
 
 
-model = Model.from_config({
-    "modules": {
-        "add_ndvi": {"class_path": f"{__name__}.AddNdvi", "init_args": {"red": 0, "nir": 3}},
-        "encoder": {
-            "class_path": "geosave.ml.torch.models.modules.DINOv3",
-            "init_args": {
-                "weights": "vit_small_patch16_dinov3.lvd1689m",
-                "in_channels": 5,
-                "input_size": 128,
-            },
-        },
-        "decoder": {"class_path": "geosave.ml.torch.models.modules.Unet"},
-        "head": {
-            "class_path": "geosave.ml.torch.models.modules.DenseHead",
-            "init_args": {"out_channels": 10},
-        },
-    },
-})
+builder = ModelBuilder()
+builder.add("add_ndvi", AddNdvi, red=0, nir=3)
+builder.add("encoder", SmallCNN, in_channels=5, input_size=128)
+builder.add("decoder", Unet)
+builder.add("head", DenseHead, out_channels=10)
+model = builder.build()
 
 logits = model(image=torch.rand(2, 4, 128, 128))
 assert logits.shape == (2, 10, 128, 128)
@@ -370,41 +352,28 @@ print(logits.shape)
 torch.Size([2, 10, 128, 128])
 ```
 
-Use `@dispatch(auto_batch_size=False)` on `forward` to support direct keyword
-calls such as `add_ndvi(image=image)`. This keeps TensorDict from treating
-the channel and spatial dimensions as batch dimensions. A `Model` passes
-the shared TensorDict directly to each module.
-
-A `Module` inherits from `TensorDictModuleBase`. Its `init_args` record the
-constructor arguments supplied by the caller and builder. Its class-level `in_keys`
-and `out_keys` also appear in the catalog. Here `AddNdvi` updates `image`
-so the encoder receives five bands under its usual key.
+Implement an ordinary PyTorch `forward`. List required arguments in
+`in_keys`, followed by optional arguments with default `None` in
+`opt_in_keys`. Return one value or a tuple in `out_keys` order.
+Here `AddNdvi(0, 3)(image)` returns the five-band tensor directly.
+During composition, the encoder receives it under the original `image` key.
 
 ## Use a third-party model
 
-Pass an initialized PyTorch network to `Module.wrap`. Supply
+Use `Module(network, in_keys=..., out_keys=...)` for an initialized PyTorch network. Supply
 the inputs in positional argument order and the outputs in return order.
-The step uses the network's existing parameters.
+The step uses the network's existing parameters. For each `GeoTensor` input,
+GeoSave passes its pixel tensor to the network. Other steps can still
+read the original grid and dates. Plain tensors pass through unchanged.
 
 ```python
 import segmentation_models_pytorch as smp
 import torch
 
-from geosave.ml.torch import Model, Module
+from geosave.ml.torch import Module
 
-network = smp.Unet(
-    encoder_name="resnet18",
-    encoder_weights=None,
-    in_channels=4,
-    classes=10,
-)
-
-segmenter = Module.wrap(
-    network,
-    in_keys=["image"],
-    out_keys=["logits"],
-)
-model = Model({"net": segmenter})
+args = dict(encoder_name="resnet18", encoder_weights=None, in_channels=4, classes=10)
+model = Module(smp.Unet(**args), in_keys=["image"], out_keys=["logits"], init_args=args)
 
 logits = model(image=torch.rand(2, 4, 128, 128))
 assert logits.shape == (2, 10, 128, 128)
@@ -417,15 +386,24 @@ torch.Size([2, 10, 128, 128])
 
 Pass this model to `SemSegModule(model, num_classes=10, nodata=255)`.
 The [release](release.md#release-a-custom-model) records the class path,
-constructor arguments and input mapping. A wrapped network must expose its
-constructor arguments through a public `config` mapping or `to_config()`
-method to support reconstruction. SMP supplies `config`. Use
-`encoder_weights=None` to reconstruct it offline.
+constructor arguments and key names. To save a third-party network,
+pass its JSON-compatible constructor arguments as `init_args`. Use `{}`
+for a parameterless constructor. Weights are saved separately.
 
-For a wrapped encoder, pass `published={"feature_channels": 32}` when its
-output has 32 channels. Add that initialized step with
-`builder.add("encoder", encoder)` before adding a head that takes
-`feature_channels`. The release keeps those published values.
+```python
+args = {"in_features": 4, "out_features": 2, "bias": False}
+projection = torch.nn.Linear(**args)
+model = Module(projection, in_keys=["features"], out_keys=["logits"], init_args=args)
+model.save_pretrained("projection")
+
+restored = Module.from_pretrained("projection", local_files_only=True)
+features = torch.randn(3, 4)
+torch.testing.assert_close(restored(features=features), projection(features))
+```
+
+The builder reads `Published` attributes from the network inside the wrapper.
+For example, an encoder that declares `feature_channels: Published[int]`
+can supply that argument to the next head. The release records those values.
 
 For a custom model that will be shared, put its class in an importable
 package. The [development guide](develop.md) shows how to train a
@@ -438,15 +416,15 @@ example loads the [sample segmentation pipeline](train.md#train-on-the-sample-pa
 Keep the input bands and class IDs in their trained order.
 
 ```python title="With the local sample-pipeline release"
-from geosave.ml import AutoPipeline
+from geosave.ml.torch import SegmentationPipeline
 from geosave.ml.torch.tasks.segmentation.supervised import SemSegModule
 
-pipeline = AutoPipeline.from_pretrained("sample-pipeline")
+pipeline = SegmentationPipeline.from_pretrained("sample-pipeline")
 module = SemSegModule(pipeline.model, num_classes=len(pipeline.class_map), nodata=pipeline.nodata)
 ```
 
 For a Hugging Face repository containing a standalone model, pass the repository ID to
-`Model.from_pretrained`. For a complete GeoSave pipeline, use
+`Module.from_pretrained`. For a complete GeoSave pipeline, use
 `AutoPipeline.from_pretrained(repo_id).model`. To resume the optimizer and
 training step as well, [resume from the Lightning checkpoint](train.md#resume-training).
 
@@ -467,7 +445,7 @@ detections has tensors of shape `(0, 4)`, `(0,)` and `(0,)`.
 
 The built-in Faster R-CNN consumes RGB images scaled to [0, 1]. It
 converts the zero-based class IDs to Torchvision's foreground labels for
-training and converts predictions back. Call `model["detector"].losses(image, targets)`
+training and converts predictions back. Call `detector.losses(image, targets)`
 in training mode with one dictionary of boxes and labels per chip.
 
 ```python

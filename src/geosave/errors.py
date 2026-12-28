@@ -4,7 +4,7 @@ Examples:
     >>> from geosave.errors import RasterValidationError
 
     >>> try:
-    ...     scene.gs.validate()
+    ...     scene.gs.geobox
     ... except RasterValidationError as error:
     ...     print(error)
 """

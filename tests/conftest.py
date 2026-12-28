@@ -37,7 +37,10 @@ def build_dataset(variables, reference=None, *, nodata=None, **coords):
         raster = xr.Dataset(variables, coords=coords)
     if reference is not None:
         raster = place(raster, reference)
-    return raster if nodata is None else raster.gs.write_nodata(nodata)
+    if nodata is not None:
+        for name in raster.data_vars:
+            raster[name].gs.nodata = nodata
+    return raster
 
 
 def build_dataarray(pixels, reference=None, *, dims, nodata=None, **coords):
@@ -56,16 +59,14 @@ def write_cogs(raster, root, format_paths, **options):
     """
     import pandas as pd
 
-    from geosave.geodata.raster.io.geotiff import write_files
-    from geosave.geodata.utils import storage
+    from geosave.geodata.io import storage
 
     folder = storage.create_upath(root, options.pop("storage_options", None))
     observations = [raster]
     if "time" in raster.dims:
-        observations = []
-        for position in range(raster.sizes["time"]):
-            observations.append(raster.isel(time=position))
-    files = {}
+        observations = [raster.isel(time=i) for i in range(raster.sizes["time"])]
+
+    paths = []
     for observation in observations:
         # Scalar coordinates fill the template, dates as Timestamps for strftime.
         labels = {}
@@ -77,12 +78,13 @@ def write_cogs(raster, root, format_paths, **options):
             else:
                 labels[str(name)] = coord.item()
         if "{variable}" not in format_paths:
-            files[folder / format_paths.format_map(labels)] = observation
+            path = folder / format_paths.format_map(labels)
+            paths.append(observation.gs.to_cog(path, **options))
             continue
         for name in observation.data_vars:
             path = format_paths.format_map({**labels, "variable": name})
-            files[folder / path] = observation[[name]]
-    return write_files(files, **options)
+            paths.append(observation[[name]].gs.to_cog(folder / path, **options))
+    return paths
 
 
 def build_tree(rasters):

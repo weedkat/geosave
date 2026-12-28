@@ -7,6 +7,7 @@ from typing import Any, Self
 
 import holoviews as hv
 import param
+from odc.geo import CRS
 from odc.geo.geobox import GeoBox
 from odc.geo.geom import BoundingBox
 
@@ -71,7 +72,7 @@ class Layer(param.Parameterized):
         copied = self._create_copy()
         settings = {}
         for name, value in self.param.values().items():
-            if name in copied.param and name != "name":
+            if name in copied.param and name not in ("name", "loading"):
                 settings[name] = copy.copy(value)
         copied.param.update(**settings)
         return copied
@@ -79,3 +80,10 @@ class Layer(param.Parameterized):
     def _create_copy(self) -> Self:
         """Return a layer on the same data, with default display settings."""
         raise NotImplementedError
+
+
+def format_crs(crs: CRS | None) -> str | None:
+    """Name a CRS briefly: a CRS read from a file prints its whole WKT."""
+    if crs is None:
+        return None
+    return f"EPSG:{crs.epsg}" if crs.epsg else crs.proj.name

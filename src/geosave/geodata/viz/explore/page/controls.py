@@ -70,8 +70,7 @@ def create_raster_controls(layer: RasterLayer) -> list[Viewable]:
 
     # RGB uses a stretch alone. Classes use their own colours.
     def has_stretch(_band):
-        legend = layer.legend
-        return not (legend and legend.class_map)
+        return layer.class_map is None
 
     stretch = pn.bind(has_stretch, layer.param.band)
     colormap = pn.bind(lambda enabled: enabled and not layer.is_rgb, stretch)

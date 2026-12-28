@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from geosave.ml.torch.tasks.regression.supervised import RegressionDataModule
+from tests.ml.torch.tasks.conftest import image_batch
 
 
 def build_data(augmentations=None):
@@ -37,23 +38,22 @@ def test_augmentation_moves_measurements_and_missing_pixels_with_inputs():
     image = torch.arange(16.0).reshape(1, 1, 4, 4)
     target = torch.cat((image - 1, image + 2), dim=1)
     target[0, 0, 2, 1] = torch.nan
-    context = {"centroid": torch.tensor([[2.0, 100.0]])}
-    batch = ({"image": image}, context, target)
+    batch = (image_batch(image=image), target)
 
-    pixels, moved_context, measurements = data.on_after_batch_transfer(batch, 0)
+    images, measurements = data.on_after_batch_transfer(batch, 0)
 
-    torch.testing.assert_close(pixels["image"], image.flip(-1))
+    torch.testing.assert_close(images["image"].tensor, image.flip(-1))
     torch.testing.assert_close(measurements, target.flip(-1), equal_nan=True)
-    assert moved_context is context
+    torch.testing.assert_close(images["image"].transform, batch[0]["image"].transform)
 
 
 def test_rotation_preserves_measured_zeros_and_leaves_new_corners_missing():
     data = build_data([K.RandomRotation(degrees=(45, 45), p=1.0)])
     image = torch.ones(1, 1, 4, 4)
     target = torch.zeros(1, 2, 4, 4)
-    batch = ({"image": image}, {}, target)
+    batch = (image_batch(image=image), target)
 
-    _, _, measurements = data.on_after_batch_transfer(batch, 0)
+    _, measurements = data.on_after_batch_transfer(batch, 0)
 
     assert measurements[:, :, 0, 0].isnan().all()
     assert (measurements[:, :, 1:3, 1:3] == 0).all()
@@ -62,8 +62,7 @@ def test_rotation_preserves_measured_zeros_and_leaves_new_corners_missing():
 def test_a_training_batch_without_any_measurement_is_a_data_error():
     data = build_data()
     batch = (
-        {"image": torch.zeros(1, 1, 4, 4)},
-        {},
+        image_batch(image=torch.zeros(1, 1, 4, 4)),
         torch.full((1, 2, 4, 4), torch.nan),
     )
 

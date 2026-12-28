@@ -11,10 +11,13 @@ import rustac
 from pystac.utils import datetime_to_str
 
 from geosave.errors import CollectionNotFoundError
-from geosave.geodata.stac.catalog.collections import collections_from_footer
-from geosave.geodata.stac.catalog.items import item_from_record, resolve_item_hrefs
-from geosave.geodata.stac.catalog.table import create_catalog
-from geosave.geodata.utils.storage import create_upath
+from geosave.geodata.io.storage import create_upath
+from geosave.geodata.vector.catalog import create_catalog
+from geosave.geodata.vector.item import (
+    item_from_record,
+    resolve_item_hrefs,
+)
+from geosave.geodata.vector.utils.collections import FOOTER_KEY, collections_from_footer
 
 from .query import SearchParams, StacQuery
 
@@ -169,8 +172,8 @@ class StacTable:
         one configuration reaches a remote table.
         """
         metadata = self._duckdb.query_to_table(
-            "SELECT value FROM parquet_kv_metadata(?) WHERE key = 'stac-geoparquet'",
-            [str(self._path)],
+            "SELECT value FROM parquet_kv_metadata(?) WHERE key = ?",
+            [str(self._path), FOOTER_KEY],
         )
         stored = {}
         for row in pa.table(metadata).to_pylist():

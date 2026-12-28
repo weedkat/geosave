@@ -4,7 +4,7 @@ import holoviews as hv
 import matplotlib
 import pytest
 
-from geosave.geodata.region.geocode import Place
+from geosave.geodata.region.geocode import Address
 from geosave.geodata.region.region import GeoRegion
 
 matplotlib.use("agg")
@@ -19,4 +19,6 @@ def matplotlib_backend():
 
 @pytest.fixture(autouse=True)
 def resolved_location(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(GeoRegion, "locate", lambda _: Place(city="Test City"))
+    monkeypatch.setattr(
+        GeoRegion, "reverse_geocode", lambda _: Address("Test City", city="Test City")
+    )

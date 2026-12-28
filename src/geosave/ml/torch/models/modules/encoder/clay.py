@@ -6,12 +6,10 @@ import torch
 import torch.nn as nn
 from huggingface_hub import hf_hub_download
 from tensordict import TensorDict
-from tensordict.nn import dispatch
 
-from geosave.geodata.raster.context.spatial import read_centroid
-from geosave.geodata.raster.context.temporal import read_hour, read_week
-from geosave.ml.torch.models.composition.module import Module
-from geosave.ml.torch.models.composition.published import Published
+from geosave.geodata.raster.torch.geotensor import GeoTensor
+from geosave.ml.torch.models.module import Module
+from geosave.ml.torch.models.published import Published
 from geosave.ml.torch.models.registry import ENCODER
 
 if TYPE_CHECKING:
@@ -428,40 +426,49 @@ class Clay(BaseClay):
     in_keys = ["image"]
     out_keys = ["pyramid", "prefix_tokens"]
 
-    @dispatch(auto_batch_size=False)
-    def forward(self, tensordict):
+    def forward(self, image: torch.Tensor | GeoTensor) -> tuple[TensorDict, TensorDict]:
         """Extract multi-scale intermediate features from the ViT."""
-        image = tensordict["image"]
-        pyramid, prefix_tokens = self._extract_pyramid(image, time=None, latlon=None)
-        tensordict["pyramid"] = pyramid
-        tensordict["prefix_tokens"] = prefix_tokens
-        return tensordict
+        if isinstance(image, GeoTensor):
+            image = image.tensor
+
+        return self._extract_pyramid(image, time=None, latlon=None)
 
 
 @ENCODER.register("clay_tl")
 class ClayTL(BaseClay):
     """Clay v1.5 encoder conditioned on band wavelengths, location and time.
 
-    The pipeline reads `centroid`, `week` and `hour` from each chip.
-    Construction matches `Clay`.
+    A GeoTensor supplies both coordinates. Tensor calls accept either
+    coordinate tensor independently.
     """
 
-    in_keys = ["image", "centroid", "week", "hour"]
-    context = {"centroid": read_centroid, "week": read_week, "hour": read_hour}
+    in_keys = ["image"]
+    opt_in_keys = ("time", "latlon")
     out_keys = ["pyramid", "prefix_tokens"]
 
-    @dispatch(auto_batch_size=False)
-    def forward(self, tensordict):
-        """Extract multi-scale intermediate features, conditioned on time/location."""
-        image, centroid, week, hour = (tensordict[key] for key in self.in_keys)
-        if week.shape[1] != 1:
-            raise ValueError(
-                "Clay requires one time label; select a single frame first"
-            )
-        time = torch.stack([week[:, 0], hour[:, 0]], dim=-1).float()
-        pyramid, prefix_tokens = self._extract_pyramid(
-            image, time=time, latlon=centroid.float()
-        )
-        tensordict["pyramid"] = pyramid
-        tensordict["prefix_tokens"] = prefix_tokens
-        return tensordict
+    def forward(
+        self,
+        image: torch.Tensor | GeoTensor,
+        time: torch.Tensor | None = None,
+        latlon: torch.Tensor | None = None,
+    ) -> tuple[TensorDict, TensorDict]:
+        """Extract features using each image's location and acquisition time."""
+        if image is None:
+            raise ValueError("ClayTL requires an image.")
+
+        if isinstance(image, GeoTensor):
+            week = image.week
+            if week.shape[1] != 1:
+                raise ValueError("Clay requires a single frame with one time label.")
+
+            # Pair each image's ISO week and hour: (B,) + (B,) → (B, 2).
+            time = torch.stack([week[:, 0], image.hour[:, 0]], dim=-1).float()
+            latlon = image.centroid
+            image = image.tensor
+
+        if image.ndim == 5:
+            if image.shape[1] != 1:
+                raise ValueError("Clay requires a single frame.")
+            image = image.squeeze(1)
+
+        return self._extract_pyramid(image, time=time, latlon=latlon)

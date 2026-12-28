@@ -1,32 +1,29 @@
 """A reloaded pipeline sees the supervised Dataset's unaugmented inputs."""
 
+from types import SimpleNamespace
+
 import numpy as np
 import torch
 import xarray as xr
-from tensordict import TensorDictBase
-from tensordict.nn import dispatch
 from torch import nn
 from torch.utils.data import DataLoader
 
 import geosave as gs
-from geosave.geodata.raster.context.spatial import read_centroid
-from geosave.geodata.raster.context.temporal import read_day_of_year
 from geosave.ml import (
     AutoPipeline,
     MaskAndScale,
-    RasterPreprocessor,
+    Rename,
     SelectBands,
-    Stack,
 )
-from geosave.ml.torch import Model, Module, SegmentationPipeline
-from geosave.ml.torch.tasks.segmentation.supervised import SemSegDataset
-from tests.geodata.raster.sampling.conftest import build_scene
+from geosave.ml.torch import Module, SegmentationPipeline
+from geosave.ml.torch.tasks.segmentation.supervised import SemSegDataset, SemSegModule
+from tests.geodata.raster.scene import build_scene
 
 
 class PixelClassifier(Module):
     """Record the inputs and classify the first band with a fixed threshold."""
 
-    in_keys = ["image", "centroid", "day_of_year"]
+    in_keys = ["image"]
     out_keys = [
         "logits",
     ]
@@ -35,20 +32,10 @@ class PixelClassifier(Module):
         super().__init__()
         self.threshold = nn.Parameter(torch.tensor([49.25]))
 
-    context = {
-        "centroid": read_centroid,
-        "day_of_year": read_day_of_year,
-    }
-
-    @dispatch(auto_batch_size=False)
-    def forward(self, tensordict: TensorDictBase) -> TensorDictBase:
-        image = tensordict[self.in_keys[0]]
-        centroid = tensordict[self.in_keys[1]]
-        day_of_year = tensordict[self.in_keys[2]]
-        self.received = image, centroid, day_of_year
-        score = image[:, 0] - self.threshold
-        tensordict[self.out_keys[0]] = torch.stack((-score, score), dim=1)
-        return tensordict
+    def forward(self, image):
+        self.received = image.tensor, image.centroid, image.day_of_year
+        score = image.tensor[:, 0] - self.threshold
+        return torch.stack((-score, score), dim=1)
 
 
 def test_reloaded_pipeline_receives_the_same_pixels_and_context_at_each_chip(tmp_path):
@@ -57,23 +44,21 @@ def test_reloaded_pipeline_receives_the_same_pixels_and_context_at_each_chip(tmp
     scene.gs.to_cog(tmp_path / "scene.tif")
     target.rename("class_id").gs.to_cog(tmp_path / "target.tif")
 
-    model = Model.from_config(
+    model = Module.from_config(
         {
             "modules": {"classifier": {"class_path": f"{__name__}.PixelClassifier"}},
         }
     )
-    preprocessor = RasterPreprocessor(
-        [
-            SelectBands(["nir", "red"], targets=["s2"]),
-            MaskAndScale(targets=["s2"]),
-            Stack(output="image", inputs=["s2"]),
-        ],
-        outputs=["image"],
-    )
+    preprocessing = [
+        SelectBands(bands=["nir", "red"], targets=["s2"]),
+        MaskAndScale(targets=["s2"]),
+        Rename(mapping={"s2": "image"}),
+    ]
     class_map = {0: "low", 1: "high"}
     pipeline = SegmentationPipeline(
         model,
-        preprocessor=preprocessor,
+        source_keys=["s2"],
+        preprocessing=preprocessing,
         class_map=class_map,
         chip_size=6,
         chip_overlap=2,
@@ -83,72 +68,65 @@ def test_reloaded_pipeline_receives_the_same_pixels_and_context_at_each_chip(tmp
     chips = SemSegDataset(
         [{"s2": str(tmp_path / "scene.tif")}],
         [str(tmp_path / "target.tif")],
-        preprocessor=preprocessor,
+        preprocessing=preprocessing,
         remap=None,
+        raster_keys=["image"],
+    )
+    images, _ = next(iter(DataLoader(chips, batch_size=1)))
+    module = SemSegModule(model, num_classes=2, nodata=255)
+    data = SimpleNamespace(
         chip_size=pipeline.chip_size,
         chip_overlap=pipeline.chip_overlap,
-        context_readers=model.context,
+        chip_padding=pipeline.chip_padding,
+        merge_window=pipeline.merge_window,
+        batch_size=3,
     )
-    assert len(chips) == 4
-    pixels, context, indexes = next(iter(DataLoader(chips, batch_size=4)))
-    assert indexes.tolist() == [0, 1, 2, 3]
-    assert pixels["image"][:, 0, 0, 0].tolist() == [0.5, 4.5, 40.5, 44.5]
+    module.trainer = SimpleNamespace(datamodule=data)  # type: ignore[assignment]
+    batches = []
+    model.register_forward_hook(lambda _, args, output: batches.append(output.shape[0]))
+    logits = module.predict_chipped(images)
+    assert batches == [3, 1]
+    chipper = gs.TensorChipper(images["image"], size=6, overlap=2)
+    pixels = torch.cat([chip.tensor for chip in chipper])
+    assert pixels[:, 0, 0, 0].tolist() == [0.5, 4.5, 40.5, 44.5]
 
     pipeline.save_pretrained(tmp_path / "release")
     released = AutoPipeline.from_pretrained(tmp_path / "release", local_files_only=True)
     assert isinstance(released, SegmentationPipeline)
-    data = {"s2": gs.open_raster(tmp_path / "scene.tif")}
-    class_ids = released(rasters=data, device="cpu", batch_size=4).class_ids
+    assert released.source_keys == ["s2"]
+    observation = gs.open_raster(tmp_path / "scene.tif")
+    output = released(rasters=observation, device="cpu", batch_size=4)
+    class_ids = output.class_ids
+    np.testing.assert_allclose(output.logits, logits.detach().numpy(), atol=1e-5)
 
-    assert isinstance(released.model, Model)
+    assert isinstance(released.model, Module)
     classifier = released.model["classifier"]
     assert isinstance(classifier, PixelClassifier)
     image, centroid, day_of_year = classifier.received
-    torch.testing.assert_close(image, pixels["image"])
-    torch.testing.assert_close(centroid, context["centroid"])
-    torch.testing.assert_close(day_of_year, context["day_of_year"])
+    torch.testing.assert_close(image, pixels)
+    torch.testing.assert_close(centroid, torch.cat([chip.centroid for chip in chipper]))
+    torch.testing.assert_close(
+        day_of_year, torch.cat([chip.day_of_year for chip in chipper])
+    )
 
     assert isinstance(class_ids, xr.DataArray)
     np.testing.assert_array_equal(class_ids.values, target.values[None])
     np.testing.assert_array_equal(class_ids.time.values, [scene.time.values[()]])
     assert class_ids.gs.geobox == scene.gs.geobox
     assert class_ids.gs.nodata == 255
-    assert class_ids.gs.flags.class_map == class_map
-
-
-def optical_day(sample):
-    return read_day_of_year(sample["optical"])
-
-
-def radar_day(sample):
-    return read_day_of_year(sample["radar"])
+    assert class_ids.gs.class_map == class_map
 
 
 class SensorDates(Module):
     """Expose the two acquisition days as logit bands for a paired sample."""
 
-    in_keys = ["optical", "radar", "optical_day", "radar_day", "centroid"]
-    context = {
-        "optical_day": optical_day,
-        "radar_day": radar_day,
-        "centroid": read_centroid,
-    }
-    out_keys = [
-        "logits",
-    ]
+    in_keys = ["optical", "radar"]
+    out_keys = ["logits"]
 
-    @dispatch(auto_batch_size=False)
-    def forward(self, tensordict: TensorDictBase) -> TensorDictBase:
-        optical = tensordict[self.in_keys[0]]
-        optical_day = tensordict[self.in_keys[2]]
-        radar_day = tensordict[self.in_keys[3]]
-        centroid = tensordict[self.in_keys[4]]
-        self.centre = centroid
-        days = torch.cat([optical_day, radar_day], dim=1)
-        tensordict[self.out_keys[0]] = (
-            days[:, :, None, None].float().expand(-1, -1, *optical.shape[-2:])
-        )
-        return tensordict
+    def forward(self, optical, radar):
+        self.centre = optical.centroid
+        days = torch.cat([optical.day_of_year, radar.day_of_year], dim=1)
+        return days[:, :, None, None].float().expand(-1, -1, *optical.tensor.shape[-2:])
 
 
 def test_sensor_dates_survive_training_and_pipeline_release(tmp_path):
@@ -162,7 +140,7 @@ def test_sensor_dates_survive_training_and_pipeline_release(tmp_path):
     target = (scene.red.isel(time=0) > 50).astype("uint8")
     target.gs.to_cog(tmp_path / "target.tif")
 
-    model = Model.from_config(
+    model = Module.from_config(
         {
             "modules": {
                 "classifier": {
@@ -171,10 +149,10 @@ def test_sensor_dates_survive_training_and_pipeline_release(tmp_path):
             },
         }
     )
-    preprocessor = RasterPreprocessor(outputs={"s2": "optical", "s1": "radar"})
+    preprocessing = [Rename(mapping={"s2": "optical", "s1": "radar"})]
     pipeline = SegmentationPipeline(
         model,
-        preprocessor=preprocessor,
+        preprocessing=preprocessing,
         class_map={0: "land", 1: "water"},
         chip_size=10,
         temporal_freq="MS",
@@ -183,25 +161,23 @@ def test_sensor_dates_survive_training_and_pipeline_release(tmp_path):
     dataset = SemSegDataset(
         [paths],
         [str(tmp_path / "target.tif")],
-        preprocessor=preprocessor,
+        preprocessing=preprocessing,
         remap=None,
-        chip_size=pipeline.chip_size,
-        chip_overlap=pipeline.chip_overlap,
-        context_readers=model.context,
+        raster_keys=["optical", "radar"],
     )
-    _, context, _ = dataset[0]
-    assert context["optical_day"].tolist() == [154]
-    assert context["radar_day"].tolist() == [164]
+    images, _ = next(iter(DataLoader(dataset, batch_size=1)))
+    module = SemSegModule(model, num_classes=2, nodata=255)
+    logits = module(**images)
+    assert logits[0, :, 0, 0].tolist() == [154, 164]
 
     pipeline.save_pretrained(tmp_path / "release")
     released = AutoPipeline.from_pretrained(tmp_path / "release", local_files_only=True)
     assert isinstance(released, SegmentationPipeline)
-    assert list(released.raster_sources) == ["s2", "s1"]
     rasters = {name: gs.open_raster(path) for name, path in paths.items()}
     output = released(rasters=rasters, device="cpu")
 
     np.testing.assert_array_equal(output.logits[0, :, 0, 0], [154, 164])
-    assert isinstance(released.model, Model)
+    assert isinstance(released.model, Module)
     classifier = released.model["classifier"]
     assert isinstance(classifier, SensorDates)
-    torch.testing.assert_close(classifier.centre[0], context["centroid"])
+    torch.testing.assert_close(classifier.centre, images["optical"].centroid)

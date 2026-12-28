@@ -1,1 +1,1 @@
-"""Prediction pipelines and reusable ingestion, preprocessing and prediction components."""
+"""Pipeline contracts, releases, raster staging and preprocessing."""

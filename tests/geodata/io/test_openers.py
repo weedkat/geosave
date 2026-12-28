@@ -9,9 +9,9 @@ import zarr
 from upath import UPath
 
 from geosave import io, open_raster, open_raster_tree, open_vector
-from geosave.geodata.raster import attrs
-from geosave.geodata.raster.io import geotiff, netcdf
-from geosave.geodata.raster.io import zarr as zarr_io
+from geosave.geodata.io.raster import netcdf
+from geosave.geodata.io.raster import zarr as zarr_io
+from geosave.geodata.io.raster.rasterio import write_cog
 from tests.geodata.conftest import build_raster
 
 
@@ -73,7 +73,7 @@ def test_dataset_and_tree_openers_preserve_the_requested_shape_without_computing
 def test_format_openers_read_one_group_or_the_whole_tree(
     tmp_path, bucket, suffix, open_dataset, open_tree, remote
 ):
-    from tests.geodata.raster.io.test_round_trip import (
+    from tests.geodata.io.raster.test_round_trip import (
         assert_same_raster,
         build_described_raster,
     )
@@ -101,7 +101,7 @@ def test_group_selection_is_not_supported_for_banded_files():
 
 
 def test_tree_opening_requires_a_hierarchical_format():
-    with pytest.raises(ValueError, match="which this opener does not read"):
+    with pytest.raises(ValueError, match="requires Zarr or NetCDF"):
         open_raster_tree("scene.tif")
 
 
@@ -150,7 +150,7 @@ def test_remote_raster_opens_lazily_with_query_parameters(tmp_path, bucket):
 
     source = _flat()
     local = tmp_path / "scene.tif"
-    geotiff.write_cog(source, local)
+    write_cog(source, local)
     url = f"{bucket}/scene.tif?st=2026-10-11&sig=CXPh%3D"
     UPath(url).write_bytes(local.read_bytes())
 
@@ -175,14 +175,12 @@ def test_remote_raster_opens_lazily_with_query_parameters(tmp_path, bucket):
 def test_both_representations_round_trip_per_variable_packing(
     tmp_path, suffix, writer, decoded
 ):
-    source = build_raster().gs.write_nodata(65535)
-    source = source.gs.write_packing(
-        attrs.CFPacking(fill_value=65535, scale_factor=0.0001, add_offset=-0.1),
-        target=["red"],
+    source = build_raster()
+    source.red.attrs.update(
+        _FillValue=np.uint16(65535), scale_factor=0.0001, add_offset=-0.1
     )
-    source = source.gs.write_packing(
-        attrs.CFPacking(fill_value=65535, scale_factor=0.0002, add_offset=-0.2),
-        target=["nir"],
+    source.nir.attrs.update(
+        _FillValue=np.uint16(65535), scale_factor=0.0002, add_offset=-0.2
     )
     for name in source.data_vars:
         source[name].data = np.array([[0, 2000], [3000, 65535]], "uint16")
@@ -238,6 +236,8 @@ def test_a_csv_and_a_parquet_table_open_as_the_same_dataframe(tmp_path):
     rows.to_csv(tmp_path / "tiles.csv", index=False)
     rows.to_parquet(tmp_path / "tiles.parquet")
 
+    pd.testing.assert_frame_equal(io.open_csv(tmp_path / "tiles.csv"), rows)
+    pd.testing.assert_frame_equal(io.open_parquet(tmp_path / "tiles.parquet"), rows)
     pd.testing.assert_frame_equal(gs.open_table(tmp_path / "tiles.csv"), rows)
     pd.testing.assert_frame_equal(gs.open_table(tmp_path / "tiles.parquet"), rows)
 

@@ -6,10 +6,8 @@ import numpy as np
 import pytest
 from lightning import Trainer
 from odc.geo.geobox import GeoBox
-from tensordict import TensorDictBase
-from tensordict.nn import dispatch
 
-from geosave.ml.torch import Model, Module
+from geosave.ml.torch import ModelBuilder, Module
 from geosave.ml.torch.tasks.regression.supervised import (
     RegressionDataModule,
     RegressionModule,
@@ -23,11 +21,9 @@ class ChipHeight(Module):
     in_keys = ["image"]
     out_keys = ["estimates"]
 
-    @dispatch(auto_batch_size=False)
-    def forward(self, tensordict: TensorDictBase) -> TensorDictBase:
-        image = tensordict[self.in_keys[0]]
-        tensordict[self.out_keys[0]] = image[:, :, :1, :1].expand_as(image)
-        return tensordict
+    def forward(self, image):
+        pixels = image.tensor
+        return pixels[:, :, :1, :1].expand_as(pixels)
 
 
 def test_validation_and_test_score_each_finite_target_once_after_merging(tmp_path):
@@ -50,7 +46,7 @@ def test_validation_and_test_score_each_finite_target_once_after_merging(tmp_pat
         chip_overlap=1,
         batch_size=1,
     )
-    model = Model({"model": ChipHeight()})
+    model = ModelBuilder().add("model", ChipHeight()).build()
     module = RegressionModule(model, variables=["height"])
     trainer = Trainer(
         accelerator="cpu",

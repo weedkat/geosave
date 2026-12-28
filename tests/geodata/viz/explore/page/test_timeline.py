@@ -22,7 +22,7 @@ def test_switching_rasters_pauses_and_restores_each_acquisition(monthly):
         player.get_root()
         assert player.visible
         assert player.labels == ["2024-03-05", "2024-04-05", "2024-05-05"]
-        player.value = first.times[2]
+        player.value = first.times[1]
         player.play()
 
         explorer.active_layer = second
@@ -34,13 +34,33 @@ def test_switching_rasters_pauses_and_restores_each_acquisition(monthly):
         player.value = dates[1]
 
         explorer.active_layer = first
-        assert player.value == first.time == first.times[2]
-        first.time = first.times[1]
-        assert player.value == first.times[1]
+        assert player.value == first.time == first.times[1]
+        first.time = first.times[2]
+        assert player.value == first.times[2]
         assert second.time == dates[1]
     finally:
         timeline.release()
         explorer.close()
+
+
+def test_play_from_the_last_date_restarts_the_active_raster(monthly):
+    viewer = monthly.gs.explore("B04")
+    try:
+        layer = viewer.active_raster
+        player = viewer.page.timeline.player
+        layer.time = layer.times[-1]
+        assert player.visible_buttons == ["previous", "play", "next"]
+
+        player.play()
+
+        assert player.value == layer.time == layer.times[0]
+        assert player.direction == 1
+        assert player.visible_buttons == ["previous", "pause", "next"]
+
+        player.pause()
+        assert player.visible_buttons == ["previous", "play", "next"]
+    finally:
+        viewer.close()
 
 
 def test_player_is_hidden_without_multiple_acquisitions(monthly, scene, fields):

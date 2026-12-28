@@ -1,9 +1,9 @@
 """Object detection on prepared RGB chips."""
 
 import torch
-from tensordict.nn import dispatch
 
-from geosave.ml.torch.models.composition.module import Module
+from geosave.geodata.raster.torch.geotensor import GeoTensor
+from geosave.ml.torch.models.module import Module
 from geosave.ml.torch.models.registry import DETECTION
 
 
@@ -41,15 +41,16 @@ class FasterRCNN(Module):
             max_size=input_size,
         )
 
-    @dispatch(auto_batch_size=False)
-    def forward(self, tensordict):
+    def forward(self, image: torch.Tensor | GeoTensor) -> list[dict[str, torch.Tensor]]:
         """Predict boxes, zero-based labels and scores for each RGB chip in evaluation mode."""
-        image = tensordict["image"]
-        predictions = self.network(list(image))
+        if isinstance(image, GeoTensor):
+            image = image.tensor
+
+        chips = list(image)
+        predictions = self.network(chips)
         for item in predictions:
             item["labels"] = item["labels"] - 1
-        tensordict.set_non_tensor(self.out_keys[0], predictions)
-        return tensordict
+        return predictions
 
     def losses(
         self, image: torch.Tensor, targets: list[dict[str, torch.Tensor]]

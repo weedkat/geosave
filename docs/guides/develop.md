@@ -7,8 +7,8 @@ place importable packages beside `main.py`. Point the experiment's
 | Change | Interface | Worked example |
 | --- | --- | --- |
 | Acquire a new source | Product with `load(region, *, geobox=None)` | [02 · Satellite imagery](../examples/02_sources.md#connect-your-own-data-source) |
-| Transform rasters | `RasterStep` or `SingleRasterStep` | [Custom preprocessing](preprocessing.md#write-a-custom-step) |
-| Replace the encoder or decoder | `Module` and `Model` | [03 · Model](../examples/03_model.md) |
+| Transform rasters | `RasterStep` | [Custom preprocessing](preprocessing.md#write-a-custom-step) |
+| Replace the encoder or decoder | `Module` and `ModelBuilder` | [03 · Model](../examples/03_model.md) |
 | Add a prediction rule | `BasePipeline` | [04 · Forest pipeline](../examples/04_pipeline.md) |
 | Customize batches, loss or optimizer | Dataset, DataModule and LightningModule | [05 · Training](../examples/05_training.md) |
 
@@ -21,15 +21,16 @@ and the output legend when [sharing the pipeline](release.md).
 
 ## Supply application inputs
 
-A custom `BasePipeline` can implement an ordinary Python `__call__`.
-For discoverable, validated keyword inputs, declare a `PipelineInput`
-subclass and decorate `__call__` with [`geosave.ml.dispatch`](../reference/ml.md).
-Annotate the positional input with that class and return a `PipelineOutput`
-subclass. Keep execution settings keyword-only and distinct from input fields.
+Declare the `PipelineInput` and `PipelineOutput` subclasses as `input_type`
+and `output_type` on your `BasePipeline` subclass. List the input fields and
+execution settings as keyword-only parameters of `__call__` so editors can
+show their names, types and defaults.
 
-Dispatch builds the Pydantic input from keywords. Code that already holds
-a validated object can pass it positionally. [Notebook 04](../examples/04_pipeline.md#build-a-forest-pipeline)
-reuses the segmentation input and thresholds the tree probability.
+Construct the Pydantic input from the fields before acquiring data. Pass
+execution settings such as `device` directly to the stage that needs them.
+When composing pipelines, you can forward the fields to a pipeline that
+already validates them. [Notebook 04](../examples/04_pipeline.md#build-a-forest-pipeline)
+does this before applying a threshold to the tree probability.
 
 ## Develop a training method
 

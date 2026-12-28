@@ -11,10 +11,9 @@ from .catalog import (
     list_models,
     list_modules,
 )
-from .composition.builder import ModelBuilder
-from .composition.model import Model
-from .composition.module import Module
-from .composition.published import Published
+from .builder import ModelBuilder
+from .module import Module
+from .published import Published
 from .registry import (
     CLASSIFICATION,
     DECODER,
@@ -34,7 +33,6 @@ __all__ = [
     "DETECTION",
     "ENCODER",
     "HEAD",
-    "Model",
     "ModelBuilder",
     "Module",
     "ModuleInfo",

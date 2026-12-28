@@ -1,6 +1,5 @@
 import pytest
 import torch
-from tensordict import TensorDict
 
 from geosave.ml.torch.models.modules.decoder.unet import Unet
 
@@ -13,14 +12,8 @@ def test_patch_features_produce_half_resolution_with_gradients(stride):
         decoder_channels=(8, 8, 8, 8),
     )
     pyramid = [torch.randn(1, 8, 16, 16, requires_grad=True) for _ in range(4)]
-    batch = TensorDict.from_pytree(
-        {
-            "pyramid": pyramid,
-        },
-        batch_size=torch.Size([1]),
-    )
 
-    output = decoder(batch)["feature_map"]
+    output = decoder(pyramid)
 
     assert output.shape == (1, 8, 16 * stride // 2, 16 * stride // 2)
     output.square().mean().backward()

@@ -2,25 +2,18 @@ from __future__ import annotations
 
 import torch
 
-from geosave.ml.torch import Model
+from geosave.ml.torch import ModelBuilder
 
 
 def test_a_small_cnn_feeds_the_unet_decoder_and_a_segmentation_head() -> None:
-    model = Model.from_config(
-        {
-            "modules": {
-                "encoder": {
-                    "class_path": "geosave.ml.torch.models.modules.SmallCNN",
-                    "init_args": {"in_channels": 4, "input_size": 64},
-                },
-                "decoder": {"class_path": "geosave.ml.torch.models.modules.Unet"},
-                "head": {
-                    "class_path": "geosave.ml.torch.models.modules.DenseHead",
-                    "init_args": {"out_channels": 3},
-                },
-            },
-            "selected_out_keys": ["logits"],
-        }
+    from geosave.ml.torch.models.modules import SmallCNN, Unet, DenseHead
+
+    model = (
+        ModelBuilder()
+        .add("encoder", SmallCNN, in_channels=4, input_size=64)
+        .add("decoder", Unet)
+        .add("head", DenseHead, out_channels=3)
+        .build()
     )
 
     assert model(image=torch.rand(2, 4, 64, 64)).shape == (2, 3, 64, 64)

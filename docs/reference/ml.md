@@ -5,10 +5,10 @@
 | Load trained weights and settings | [`AutoPipeline.from_pretrained`](#geosave.ml.AutoPipeline.from_pretrained) |
 | Pair a trained network with a DataModule | [`AutoPipeline.from_training`](#geosave.ml.AutoPipeline.from_training) |
 | Rebuild a recipe without trained weights | [`AutoPipeline.from_config`](#geosave.ml.AutoPipeline.from_config) |
-| Define a workflow | [`BasePipeline`](#geosave.ml.BasePipeline) · [`dispatch`](#geosave.ml.dispatch) · [custom inputs](../guides/develop.md#supply-application-inputs) |
-| Acquire missing observations | [`RasterIngestor`](#geosave.ml.RasterIngestor) · [`RasterIngestorOutput`](#geosave.ml.RasterIngestorOutput) |
-| Transform named rasters | [`RasterPreprocessor`](#geosave.ml.RasterPreprocessor) · [step order](../guides/preprocessing.md#choose-and-order-the-steps) |
-| Select class thresholds | [`ThresholdCalibrator`](#geosave.ml.ThresholdCalibrator) · [validation example](#calibrate-class-thresholds) |
+| Define a workflow | [`BasePipeline`](#geosave.ml.BasePipeline) · [custom inputs](../guides/develop.md#supply-application-inputs) |
+| Obtain named observations | [`pipeline.ingest(data=data)`](../guides/pipeline.md#ingestion-options) |
+| Transform named rasters | [`preprocess_rasters`](#geosave.ml.preprocess_rasters) · [`Rename`](#geosave.ml.Rename) · [step order](../guides/preprocessing.md#choose-and-order-the-steps) |
+| Select class thresholds | [`ThresholdCalibrator`](tasks.md#geosave.ml.torch.tasks.segmentation.ThresholdCalibrator) · [validation example](#calibrate-class-thresholds) |
 
 ## Raster inputs
 
@@ -16,57 +16,62 @@
 output = pipeline(rasters=scene, device="cpu")
 
 data = pipeline.input_type(rasters=scene)
-prepared = pipeline.prepare(data)
-output = pipeline.predict(prepared, device="cpu")
+rasters = pipeline.ingest(data=data)
+prepared = pipeline.preprocess(rasters=rasters)
+output = pipeline.predict(rasters=prepared, device="cpu")
 ```
 
 Use the first call for [prediction](../guides/pipeline.md). The second exposes
-the intermediate rasters. `@dispatch` builds the Pydantic input from named
-fields or accepts a single validated object positionally. `prepare` takes
-that object directly. Execution settings are keyword-only.
+the intermediate rasters. The pipeline constructs its Pydantic input from
+keyword arguments. To inspect ingestion separately, pass the validated input
+to `ingest` through its `data` keyword.
 
 | Input | Preparation |
 | --- | --- |
-| `region=region` | Requires an ingestor. Fetch products, materialize the pending observations and preprocess. |
-| `rasters=scene` | A bare Dataset or DataArray supplies the sole key `image`. |
-| `rasters={"s2": scene}` | Supply named inputs directly. The pipeline skips ingestion. |
+| `region=region` | Use the region's extent and dates unchanged. |
+| `bbox=bounds, timespan="2025-06"` | Interpret a WGS84 tuple or preserve the CRS of an ODC bounding box. |
+| `place=name, timespan="2025-06"` | Search for a single area boundary by name. |
+| `rasters=scene` | Bind the Dataset or DataArray to the single known source. |
+| `rasters={"s2": scene}` | Supply named inputs directly. The pipeline skips product acquisition. |
 
-Pass exactly one input form. For [mixed sources](../guides/pipeline.md#ingestion-options),
-`ingestor(region, rasters=...)` preserves supplied keys and fetches the rest.
-`materialize()` returns a mapping with only new observations loaded or staged.
+Choose one of `region`, `bbox`, `place` or `rasters`. Only `bbox` and `place`
+accept an optional `timespan`. For the first three forms, `data.to_region()`
+[resolves the area and dates](../guides/pipeline.md#predict-over-a-region).
+For these regional inputs the pipeline loads all configured products.
+For supplied observations, `ingest` preserves a named mapping or binds a
+single raster to its [source key](../guides/pipeline.md#inspect-the-inputs-and-reuse-the-model)
+without reading raster values. For [mixed sources](../guides/pipeline.md#ingestion-options),
+load individual products with `pipeline.products[name].load(region)` and
+pass the complete mapping through `rasters=`.
 
-`pipeline.raster_sources` inspects the recipe without opening pixels.
-Each source maps band names to fallback source keys or `None`. An empty
-band mapping leaves the bands unspecified.
+Each step reads its configured source directly. A missing source or band
+raises `KeyError`, even when another Dataset contains the same band.
 
 ### Context sources
 
-The model's `context` readers derive tensors from the same sample as the pixels.
-A temporal reader over all inputs needs shared frame labels. For sensors with
-different dates, select a named raster, for example
-`gs.context.read_day_of_year(sample["optical"])`. Timeless inputs contribute no dates.
+Each model input carries its own grid and dates. Read `optical.day_of_year`
+and `radar.day_of_year` separately when sensors observe different dates.
+
+Use `image.centroid` for latitude and longitude in degrees. For dated
+images, `image.time` holds nanoseconds since the Unix epoch. Timeless inputs
+have `image.time is None`.
 
 ### Execution settings
 
 | Setting | Effect |
 | --- | --- |
 | `device` | Where the model runs |
-| `dtype` | Autocast precision. To convert pixel values set `dtype` on [`Stack`](#geosave.ml.Stack). |
+| `dtype` | Autocast precision. Pixels always reach the model as float32. |
 | `batch_size` | Chips per call for dense models, whole temporal groups for classification |
 | `staging_folder` | Newly acquired observations in `rasters.zarr`, dense merge buffers under `logits/` or `estimates/` |
 
 ## Task outputs
 
-[Temporal grouping](../guides/training-data.md#group-observations-by-time)
-matches prepared inputs across dates. Segmentation and regression merge
-overlapping chips on the prepared grid before stacking dated results.
-Classification uses each complete group.
-
 | Task | Input type | Pipeline | Result |
 | --- | --- | --- | --- |
-| Per-pixel classes | [SegmentationInput](ml-torch.md#geosave.ml.torch.SegmentationInput) | [SegmentationPipeline](ml-torch.md#geosave.ml.torch.SegmentationPipeline) | [SegmentationOutput](#geosave.ml.SegmentationOutput) |
-| Measurements | [RegressionInput](ml-torch.md#geosave.ml.torch.RegressionInput) | [RegressionPipeline](ml-torch.md#geosave.ml.torch.RegressionPipeline) | [RegressionOutput](#geosave.ml.RegressionOutput) |
-| Whole groups | [ClassificationInput](ml-torch.md#geosave.ml.torch.ClassificationInput) | [ClassificationPipeline](ml-torch.md#geosave.ml.torch.ClassificationPipeline) | [ClassificationOutput](#geosave.ml.ClassificationOutput) |
+| Per-pixel classes | [SegmentationInput](ml-torch.md#geosave.ml.torch.SegmentationInput) | [SegmentationPipeline](ml-torch.md#geosave.ml.torch.SegmentationPipeline) | [SegmentationOutput](ml-torch.md#geosave.ml.torch.SegmentationOutput) |
+| Measurements | [RegressionInput](ml-torch.md#geosave.ml.torch.RegressionInput) | [RegressionPipeline](ml-torch.md#geosave.ml.torch.RegressionPipeline) | [RegressionOutput](ml-torch.md#geosave.ml.torch.RegressionOutput) |
+| Whole groups | [ClassificationInput](ml-torch.md#geosave.ml.torch.ClassificationInput) | [ClassificationPipeline](ml-torch.md#geosave.ml.torch.ClassificationPipeline) | [ClassificationOutput](ml-torch.md#geosave.ml.torch.ClassificationOutput) |
 
 ### Segmentation
 
@@ -74,25 +79,28 @@ Classification uses each complete group.
 pipeline.thresholds = {1: 0.7}
 output = pipeline(rasters=scene)
 
-catalog = output.publish("maps", confidence=True, probabilities=True)
+output.class_ids.gs.to_cog("landcover.tif")
 ```
 
-| Field | Meaning | Published asset |
-| --- | --- | --- |
-| `logits` | Float32 scores by class, shaped `(band, y, x)` with a leading time axis for dated results | In memory or staged |
-| `class_ids` | Winning IDs with the legend and nodata | `class_id` |
-| `confidence` | Winning softmax probability | Optional `confidence` |
-| `probabilities` | Softmax bands in class ID order | Optional `probabilities` |
+| Field | Meaning |
+| --- | --- |
+| `logits` | Float32 scores by class, shaped `(band, y, x)` with a leading time axis for dated results |
+| `class_ids` | Winning IDs with the legend and nodata |
+| `confidence` | Winning softmax probability |
+| `probabilities` | Softmax bands in class ID order |
+
+Each field is a DataArray. Select one observation before writing a series
+to a [Cloud Optimized GeoTIFF](../guides/read-write.md).
 
 #### Mask predictions
 
-```python title="With a segmentation pipeline whose preprocessor returns image and cloud_mask"
+```python title="With a segmentation pipeline that prepares image and cloud_mask"
 pipeline.mask = "cloud_mask"
 output = pipeline(rasters=scene)
 ```
 
 [Notebook 00](../examples/00_quickstart.md#create-the-pipeline) adds
-`SCLCloudMask` before band selection and keeps `cloud_mask` alongside
+`SelectBand` and `SCLCloudMask` before selecting reflectance bands and keeps `cloud_mask` alongside
 `image` in the preprocessing outputs. Only the image enters the model.
 The pipeline applies the mask after merging chips for each temporal group.
 
@@ -134,29 +142,28 @@ uses a separate rule on the tree probability.
 
 ### Calibrate class thresholds
 
-```python title="With validation images and aligned integer targets"
-from geosave.ml import ThresholdCalibrator
+```python title="With merged NumPy logits and aligned integer targets"
+from geosave.ml.torch.tasks.segmentation import ThresholdCalibrator, iou
 
-calibrator = ThresholdCalibrator()
-for image, target in validation_pairs:
-    output = pipeline(rasters=image)
-    calibrator.update(output, target)
+calibrator = ThresholdCalibrator(num_classes=9, ignore_index=255)
+for logits, target in validation_scenes:
+    calibrator.update(logits, target)
 
-pipeline.thresholds = calibrator.compute()
+pipeline.thresholds = calibrator.compute(metric=iou)
 pipeline.save_pretrained("calibrated")
 ```
 
-Use the same class IDs, grid and nodata as the predictions. Each update
-counts unfiltered winners, ignoring nodata targets and masked predictions.
-The calibrator maximizes each class's pooled validation IoU. Withheld correct predictions count as
-false negatives. The weights and probabilities stay unchanged.
+Pass one scene or non-overlapping block at a time with logits shaped
+`(C, H, W)` and targets shaped `(H, W)`. Merge overlapping chips first.
+Each update counts true positives, false positives and false negatives for
+each class and cutoff. Ignored targets and non-finite confidence are excluded.
 
-The default grid has 101 cutoffs from 0 to 1. Ties select the lowest
-cutoff. Classes absent from the reference labels receive 0.5.
-Inspect [`scores`](#geosave.ml.ThresholdCalibrator.scores) by class and cutoff.
+Use `compute(metric=f1)` with `f1` from the same module to score the same
+counts with F1. IoU and F1 rank cutoffs identically. The default grid has
+101 cutoffs from 0 to 1. Ties select the lowest cutoff. Classes absent
+from the reference labels receive 0.5.
 The [saved pipeline](../guides/release.md) retains the selected values.
 Rebuilding from the DataModule starts with its own settings.
-[Notebook 00](../examples/00_quickstart.md#calibrate-class-thresholds) shows label remapping and scene iteration.
 
 ### Regression
 
@@ -164,14 +171,14 @@ Rebuilding from the DataModule starts with its own settings.
 output = pipeline(rasters=scene)
 height = output.estimates["height"]
 
-catalog = output.publish("height-maps")
+catalog = output.to_stac_catalog("height-maps")
 ```
 
 Each channel becomes a float32 Dataset variable in `variables` order, with
 dimensions `(y, x)` or `(time, y, x)`. Units describe values without converting
-them. Publication writes one COG per variable and observation. Both dense
-tasks return a [STAC catalog](../guides/catalogs.md#publish-a-pipeline-prediction).
-Choose an `id_template` that distinguishes multiple groups on the same day.
+them. For a dated prediction, `output.to_stac_catalog` writes one COG per
+variable and observation, then saves and returns a
+[STAC catalog](../guides/catalogs.md#publish-a-pipeline-prediction).
 
 ### Classification
 
@@ -179,7 +186,7 @@ Choose an `id_template` that distinguishes multiple groups on the same day.
 output = pipeline(rasters=scene)
 print(output.classifications[["class_name", "confidence"]])
 
-path = output.publish("areas.parquet")
+path = output.to_geoparquet("areas.parquet")
 ```
 
 One GeoDataFrame row per group contains the full grid footprint in its CRS,

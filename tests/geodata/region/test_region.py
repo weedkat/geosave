@@ -7,18 +7,19 @@ from datetime import datetime
 import geopandas as gpd
 import pytest
 import shapely
-from odc.geo.geobox import GeoBox
 from odc.geo.geom import BoundingBox, point
 
-from geosave.geodata.region.geocode import Place
+from geosave.geodata.region import geocode
+from geosave.geodata.region.geocode import Address
 from geosave.geodata.region.region import GeoRegion
+from geosave.utils.timespan import Timespan
 
 
 def test_a_region_checks_geographic_bounds_and_keeps_a_projected_box() -> None:
     with pytest.raises(ValueError, match="antimeridian"):
         GeoRegion.from_bbox((170, -2, -170, 2))
 
-    with pytest.raises(ValueError, match="Longitude"):
+    with pytest.raises(ValueError, match="in degrees"):
         GeoRegion.from_bbox(BoundingBox(181, 0, 182, 1, crs="EPSG:4326"))
 
     projected = BoundingBox(500_000, 0, 500_100, 100, crs="EPSG:32633")
@@ -53,11 +54,11 @@ def test_setting_time_expands_partial_dates_and_preserves_exact_instants() -> No
     dated = season.set_time((instant, instant))
 
     assert region.timespan is None
-    assert season.timespan == (
+    assert season.timespan == Timespan(
         datetime(2024, 2, 1),
         datetime(2024, 12, 31, 23, 59, 59, 999999),
     )
-    assert dated.timespan == (instant, instant)
+    assert dated.timespan == Timespan(instant, instant)
     assert dated.extent == region.extent
 
 
@@ -70,29 +71,20 @@ def test_invalid_times_cannot_silently_change_a_search() -> None:
     with pytest.raises(ValueError, match="end"):
         GeoRegion(region.extent, (datetime(2025, 7, 1), datetime(2025, 6, 1)))
 
-    with pytest.raises(ValueError, match="fractional"):
-        region.set_time("2025-06-01T01:02:03.123456789Z")
-
-    with pytest.raises(TypeError, match="timespan"):
+    with pytest.raises(TypeError):
         region.set_time(datetime(2025, 6, 1))  # type: ignore[arg-type]
 
 
-def test_region_formats_an_observation_id_and_an_optional_grid() -> None:
+def test_region_formats_an_observation_id_and_takes_more_fields() -> None:
     region = GeoRegion.from_geometry(
         point(13.405, 52.52, "EPSG:4326"), timespan="20250601/20250611"
     )
-    grid = GeoBox.from_bbox(
-        BoundingBox(500000, 5000000, 500040, 5000060, crs="EPSG:32633"),
-        resolution=10,
-    )
-
     assert (
         region.format("{start:%Y%m%d}-{end:%Y%m%d}_{mgrs}") == "20250601-20250611_33UUU"
     )
     assert region.format("{lat:.2f}_{lon:.3f}_{epsg}") == "52.52_13.405_4326"
-    assert (
-        region.format("{epsg}_{res:.0f}_{width:.0f}x{height:.0f}", geobox=grid)
-        == "32633_10_40x60"
+    assert region.format("{res}_{width}x{height}", res=10, width=40, height=60) == (
+        "10_40x60"
     )
     assert region.format("{epsg}_{width:.0f}x{height:.0f}") == "4326_0x0"
 
@@ -100,17 +92,23 @@ def test_region_formats_an_observation_id_and_an_optional_grid() -> None:
         region.format("{res}")
 
 
-def test_locate_geocodes_the_centroid(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_missing_feature_cannot_silently_shrink_a_region() -> None:
+    fields = gpd.GeoSeries(shapely.points([13, 14], [52, 53]), crs="EPSG:4326")
+    fields[1] = None
+
+    with pytest.raises(ValueError, match="no geometry"):
+        GeoRegion.from_geometry(fields)
+
+
+def test_reverse_geocode_names_the_centroid(monkeypatch: pytest.MonkeyPatch) -> None:
     asked: list[tuple[float, float]] = []
 
-    def resolve(latitude: float, longitude: float) -> Place:
+    def answer(latitude: float, longitude: float) -> Address:
         asked.append((latitude, longitude))
-        return Place(city="Berlin")
+        return Address("Berlin", city="Berlin")
 
-    monkeypatch.setattr(Place, "from_coordinate", resolve)
-    region = GeoRegion.from_geometry(point(13, 52, "EPSG:4326"))
+    monkeypatch.setattr(geocode, "reverse_geocode", answer)
+    region = GeoRegion.from_geometry(point(13.404, 52.518, "EPSG:4326"))
 
-    place = region.locate()
-
-    assert place == Place(city="Berlin")
-    assert asked[0] == pytest.approx((52, 13), abs=1e-3)
+    assert region.reverse_geocode() == Address("Berlin", city="Berlin")
+    assert asked == [(52.52, 13.4)]

@@ -8,25 +8,21 @@ import pandas as pd
 import pytest
 import torch
 import xarray as xr
-from tensordict import TensorDictBase
-from tensordict.nn import dispatch
 from torch import nn
 
-from geosave.geodata.raster.context.spatial import read_centroid
 from geosave.ml import (
     Composite,
-    RasterPreprocessor,
-    Stack,
+    Rename,
 )
-from geosave.ml.torch import Model, Module, RegressionPipeline
-from tests.geodata.raster.sampling.conftest import build_scene
+from geosave.ml.torch import ModelBuilder, Module, RegressionPipeline
+from tests.geodata.raster.scene import build_scene
 from tests.ml.torch.pipelines.conftest import RUN, open_prepared
 
 
 def test_regression_names_each_band_with_its_unit():
     estimates = xr.DataArray(np.ones((2, 1, 1), "float32"), dims=("band", "y", "x"))
     pipeline = RegressionPipeline(
-        Model({"model": Located()}),
+        ModelBuilder().add("model", Located()).build(),
         variables=["biomass", "height"],
         chip_size=64,
         units=["t/ha", "m"],
@@ -42,7 +38,7 @@ def test_regression_names_each_band_with_its_unit():
 def test_regression_rejects_a_unit_string_that_would_split_across_variables():
     with pytest.raises(TypeError, match="units must be a list"):
         RegressionPipeline(
-            Model({"model": Located()}),
+            ModelBuilder().add("model", Located()).build(),
             variables=["root_mass", "shoot_mass"],
             chip_size=64,
             units="kg",  # type: ignore[arg-type]
@@ -52,12 +48,14 @@ def test_regression_rejects_a_unit_string_that_would_split_across_variables():
 def test_regression_requires_distinct_output_names_and_a_unit_for_each_if_given():
     with pytest.raises(ValueError, match="distinct name"):
         RegressionPipeline(
-            Model({"model": Located()}), variables=["height", "height"], chip_size=64
+            ModelBuilder().add("model", Located()).build(),
+            variables=["height", "height"],
+            chip_size=64,
         )
 
     with pytest.raises(ValueError, match="one entry per variable"):
         RegressionPipeline(
-            Model({"model": Located()}),
+            ModelBuilder().add("model", Located()).build(),
             variables=["height", "biomass"],
             chip_size=64,
             units=["m"],
@@ -67,30 +65,38 @@ def test_regression_requires_distinct_output_names_and_a_unit_for_each_if_given(
 class Located(Module):
     """Use the chip's latitude as the estimate for each variable."""
 
-    in_keys = ["image", "centroid"]
+    in_keys = ["image"]
     out_keys = ["estimates"]
-    context = {
-        "centroid": read_centroid,
-    }
 
     def __init__(self) -> None:
         super().__init__()
         self.scale = nn.Parameter(torch.ones(1))
 
-    @dispatch(auto_batch_size=False)
-    def forward(self, tensordict: TensorDictBase) -> TensorDictBase:
-        image = tensordict[self.in_keys[0]]
-        centroid = tensordict[self.in_keys[1]]
-        latitude = centroid[:, 0].reshape(-1, 1, 1, 1)
-        tensordict[self.out_keys[0]] = (
-            (latitude * self.scale).expand(-1, 2, *image.shape[-2:]).clone()
-        )
-        return tensordict
+    def forward(self, image):
+        latitude = image.centroid[:, 0].reshape(-1, 1, 1, 1)
+        return (latitude * self.scale).expand(-1, 2, *image.tensor.shape[-2:]).clone()
+
+
+def test_incomplete_window_is_rejected_before_preparing_the_model():
+    scene = build_scene(times=pd.to_datetime(["2025-01-01", "2025-01-02"]))
+    pipeline = RegressionPipeline(
+        ModelBuilder().add("model", Located()).build(),
+        variables=["biomass", "height"],
+        chip_size=10,
+        temporal_size=3,
+    )
+
+    pipeline.model.train()
+    with pytest.raises(ValueError, match="no complete temporal group"):
+        pipeline(rasters=scene, device="cpu")
+    assert pipeline.model.training
 
 
 def test_regression_uses_the_chip_centroid():
     pipeline = RegressionPipeline(
-        Model({"model": Located()}), variables=["a", "b"], chip_size=128
+        ModelBuilder().add("model", Located()).build(),
+        variables=["a", "b"],
+        chip_size=128,
     )
 
     quantities = pipeline.predict(
@@ -115,31 +121,24 @@ class Elevated(Module):
         super().__init__()
         self.scale = nn.Parameter(torch.ones(1))
 
-    @dispatch(auto_batch_size=False)
-    def forward(self, tensordict: TensorDictBase) -> TensorDictBase:
-        image = tensordict[self.in_keys[0]]
-        elevation = tensordict[self.in_keys[1]]
-        height = elevation.reshape(-1, 1, 1, 1)
-        tensordict[self.out_keys[0]] = (
-            (height * self.scale).expand(-1, 2, *image.shape[-2:]).clone()
-        )
-        return tensordict
+    def forward(self, image, elevation):
+        height = elevation.tensor.reshape(-1, 1, 1, 1)
+        return (height * self.scale).expand(-1, 2, *image.tensor.shape[-2:]).clone()
 
 
 def test_missing_declared_pixel_input_fails_before_prediction():
-    model = Model({"model": Elevated()})
+    model = ModelBuilder().add("model", Elevated()).build()
     pipeline = RegressionPipeline(model, variables=["a", "b"], chip_size=128)
 
-    recipe = RasterPreprocessor([], outputs=["image", "elevation"])
     with pytest.raises(KeyError, match="'elevation'"):
         pipeline.predict(
-            recipe(open_prepared()),
+            open_prepared(),
             **RUN,
         )
 
 
 def test_staged_regression_preserves_estimates_and_units(tmp_path):
-    model = Model({"model": Located()})
+    model = ModelBuilder().add("model", Located()).build()
     pipeline = RegressionPipeline(
         model,
         variables=["latitude", "copy"],
@@ -163,12 +162,12 @@ def test_auxiliary_rasters_do_not_choose_the_model_grid_or_date():
         .isel(x=slice(0, 2), y=slice(0, 2))
         .assign_coords(time=np.datetime64("2011-06-13"))
     )
-    model = Model({"model": Located()})
+    model = ModelBuilder().add("model", Located()).build()
     pipeline = RegressionPipeline(model, variables=["a", "b"], chip_size=128)
 
     expected = pipeline.predict(prepared, **RUN)
     result = pipeline.predict(
-        RasterPreprocessor([], outputs=["image"])({**prepared, "quality": aux}),
+        {**prepared, "quality": aux},
         **RUN,
     )
 
@@ -183,26 +182,20 @@ class SensorDifference(Module):
         super().__init__()
         self.gain = nn.Parameter(torch.ones(1))
 
-    @dispatch(auto_batch_size=False)
-    def forward(self, tensordict: TensorDictBase) -> TensorDictBase:
-        optical = tensordict[self.in_keys[0]]
-        radar = tensordict[self.in_keys[1]]
-        tensordict[self.out_keys[0]] = self.gain * (optical[:, :1] - radar[:, :1])
-        return tensordict
+    def forward(self, optical, radar):
+        return self.gain * (optical.tensor[:, :1] - radar.tensor[:, :1])
 
 
 def test_auxiliary_clouds_do_not_change_two_sensor_estimates():
     optical = build_scene(times=pd.to_datetime(["2025-02-04"]))
     radar = build_scene(times=pd.to_datetime(["2025-02-08"]))
-    data = RasterPreprocessor([], outputs=["optical", "radar"])(
-        {
-            "radar": radar.gs.to_array(),
-            "optical": optical.gs.to_array(),
-            "clouds": radar.red == 0,
-        }
-    )
+    data = {
+        "radar": radar,
+        "optical": optical,
+        "clouds": radar.red == 0,
+    }
     pipeline = RegressionPipeline(
-        Model({"model": SensorDifference()}),
+        ModelBuilder().add("model", SensorDifference()).build(),
         variables=["difference"],
         chip_size=10,
         temporal_freq="MS",
@@ -219,26 +212,26 @@ def test_auxiliary_clouds_do_not_change_two_sensor_estimates():
     np.testing.assert_allclose(prediction.difference, 0)
 
 
-def test_two_encoder_inputs_are_grouped_together_after_separate_stacks():
+def test_two_encoder_inputs_are_grouped_together_after_renaming():
     s2 = build_scene(times=pd.to_datetime(["2025-01-02", "2025-02-04"]))
     s1 = build_scene(times=pd.to_datetime(["2025-02-08", "2025-03-09"]))
-    recipe = RasterPreprocessor(
-        [
-            Composite("MS", "mean", targets=["s2", "s1"]),
-            Stack(output="optical", inputs=["s2"]),
-            Stack(output="radar", inputs=["s1"]),
-        ],
-        outputs=["optical", "radar"],
-    )
+    recipe = [
+        Composite(freq="MS", method="mean", targets=["s2", "s1"]),
+        Rename(mapping={"s2": "optical", "s1": "radar"}),
+    ]
     pipeline = RegressionPipeline(
-        Model({"model": SensorDifference()}),
+        ModelBuilder().add("model", SensorDifference()).build(),
         variables=["difference"],
         chip_size=8,
         temporal_freq="MS",
+        preprocessing=recipe,
     )
 
-    result = pipeline.predict(
-        recipe({"s2": s2, "s1": s1}),
+    with pytest.raises(KeyError, match="Missing model raster inputs.*radar"):
+        pipeline.predict(rasters={"optical": s2}, **RUN)
+
+    result = pipeline(
+        rasters={"s2": s2, "s1": s1},
         **RUN,
     ).estimates
 
@@ -253,10 +246,8 @@ class Height(Module):
     in_keys = ["image"]
     out_keys = ["estimates"]
 
-    @dispatch(auto_batch_size=False)
-    def forward(self, tensordict: TensorDictBase) -> TensorDictBase:
-        tensordict["estimates"] = tensordict["image"]
-        return tensordict
+    def forward(self, image):
+        return image.tensor
 
 
 def test_several_model_batches_share_each_aligned_chunk():
@@ -270,8 +261,8 @@ def test_several_model_batches_share_each_aligned_chunk():
     blocks = image.chunk(y=4, x=4).data
     pixels = blocks.map_blocks(record, meta=np.empty((0, 0), dtype=image.dtype))
     # Two-pixel chips: four of them share each 4 x 4 chunk.
-    rasters = {"image": image.copy(data=pixels).expand_dims(band=["red"])}
-    model = Model({"model": Height()})
+    rasters = {"image": image.copy(data=pixels).to_dataset(name="red")}
+    model = ModelBuilder().add("model", Height()).build()
     pipeline = RegressionPipeline(
         model, variables=["height"], chip_size=2, chip_padding="constant"
     )

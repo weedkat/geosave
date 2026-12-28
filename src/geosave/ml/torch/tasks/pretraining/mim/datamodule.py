@@ -7,13 +7,11 @@ from lightning import LightningDataModule
 from torch.utils.data import DataLoader
 
 import geosave as gs
-from geosave.geodata.raster.transform.extent import Padding
-from geosave.geodata.utils.datetime import Freq
-from geosave.geodata.utils.storage import create_upath
-from geosave.ml.pipeline.preprocessing.raster.base import RasterPreprocessor, RasterStep
-from geosave.ml.torch.models.composition.model import Model
+from geosave.geodata.io.storage import create_upath
+from geosave.ml.pipeline.preprocessing.raster.base import RasterStep
 from geosave.ml.torch.transforms.augmenter import Augmentation, ImageAugmenter
 from geosave.ml.torch.transforms.masking import patch_mask
+from geosave.typing import Freq, Padding
 
 from .dataset import MIMDataset
 
@@ -24,17 +22,15 @@ if TYPE_CHECKING:
 class MIMDataModule(LightningDataModule):
     """Make reconstruction targets from unlabelled images or time series.
 
-    Each row contributes all its temporal groups. Training draws new masks
-    after augmentation. Validation and test repeat each chip's mask.
-    Transfer the trained encoder to a downstream task for fine-tuning.
+    Training draws new masks after augmentation. Validation and test repeat
+    each chip's mask. Built-in loading is unavailable because `MIMDataset`
+    raises `NotImplementedError` during setup.
 
     Args:
         table: CSV or Parquet file with input paths relative to the table.
         raster_columns: Columns naming raster inputs.
         split_column: Column containing train, val or test.
         preprocessing: Steps to prepare the inputs before masking patches.
-        preprocessing_outputs: Raster names to keep or a mapping from prepared
-            keys to model keys. Omit to use all prepared rasters.
         temporal_freq: Calendar bucket frequency, daily ("D") by default.
             Use "MS" for calendar months.
         temporal_size: Consecutive buckets per group (default 1). Set to 3 with
@@ -42,8 +38,8 @@ class MIMDataModule(LightningDataModule):
         temporal_stride: Buckets between window starts. Defaults to 1.
         temporal_keep: Which observation to keep per raster in each bucket,
             "first" or "last" (default).
-        temporal_missing: Skip windows missing any dated input in any
-            bucket ("skip", default) or raise an error ("raise").
+        temporal_missing: If any time series lacks an observation in a bucket,
+            skip the window ("skip", default) or raise an error ("raise").
         chip_size: Side length of each square chip in pixels.
         chip_overlap: Shared pixels per axis (integer) or fraction of the
             side in [0, 1) (float), rounded down to whole pixels. Defaults
@@ -71,7 +67,6 @@ class MIMDataModule(LightningDataModule):
         split_column: str = "split",
         # Input preparation
         preprocessing: Sequence[RasterStep] | None = None,
-        preprocessing_outputs: list[str] | dict[str, str] | None = None,
         # Temporal grouping and chipping
         temporal_freq: Freq = "D",
         temporal_size: int = 1,
@@ -105,11 +100,7 @@ class MIMDataModule(LightningDataModule):
         self.mask_ratio = mask_ratio
         self.augmenter = ImageAugmenter(augmentations) if augmentations else None
 
-        if not preprocessing and preprocessing_outputs is None:
-            preprocessing_outputs = raster_columns
-        self.preprocessor = RasterPreprocessor(
-            preprocessing or [], outputs=preprocessing_outputs
-        )
+        self.preprocessing = list(preprocessing or [])
 
         if not variables or len(set(variables)) != len(variables):
             raise ValueError("Name each reconstruction channel once in variables.")
@@ -124,14 +115,11 @@ class MIMDataModule(LightningDataModule):
         self.chip_padding: Padding = chip_padding
         self.chip_constant_value = chip_constant_value
 
-    def open_dataset(
-        self, raster_paths: list[dict[str, str]], model: Model
-    ) -> MIMDataset:
-        """Open one split and cut all its temporal groups into unlabelled chips."""
+    def open_dataset(self, raster_paths: list[dict[str, str]]) -> MIMDataset:
+        """Construct the split dataset. The built-in MIMDataset raises NotImplementedError."""
         return MIMDataset(
             raster_paths,
-            self.preprocessor,
-            model.context,
+            self.preprocessing,
             temporal_freq=self.temporal_freq,
             temporal_size=self.temporal_size,
             temporal_stride=self.temporal_stride,
@@ -147,14 +135,7 @@ class MIMDataModule(LightningDataModule):
         """Open the training and validation splits for fit, or one evaluation split."""
         module = cast("MIMModule", getattr(self.trainer, "lightning_module"))
         model = module.model
-        if (
-            self.reconstruct not in model.in_keys
-            or self.reconstruct in model.context
-            or (
-                self.preprocessor.outputs is not None
-                and self.reconstruct not in self.preprocessor.outputs.values()
-            )
-        ):
+        if self.reconstruct not in model.required_in_keys:
             raise ValueError(
                 f"reconstruct must name a pixel input of the model, "
                 f"got {self.reconstruct!r}"
@@ -179,19 +160,19 @@ class MIMDataModule(LightningDataModule):
             train = rows.loc[splits == "train", self.raster_columns]
             if train.empty:
                 raise ValueError(f"no rows for split 'train' in {self.table!r}")
-            self.train_dataset = self.open_dataset(train.to_dict("records"), model)
+            self.train_dataset = self.open_dataset(train.to_dict("records"))
 
         if stage in ("fit", "validate"):
             val = rows.loc[splits == "val", self.raster_columns]
             if stage == "validate" and val.empty:
                 raise ValueError(f"no rows for split 'val' in {self.table!r}")
-            self.val_dataset = self.open_dataset(val.to_dict("records"), model)
+            self.val_dataset = self.open_dataset(val.to_dict("records"))
 
         if stage == "test":
             test = rows.loc[splits == "test", self.raster_columns]
             if test.empty:
                 raise ValueError(f"no rows for split 'test' in {self.table!r}")
-            self.test_dataset = self.open_dataset(test.to_dict("records"), model)
+            self.test_dataset = self.open_dataset(test.to_dict("records"))
 
     def train_dataloader(self) -> DataLoader:
         return DataLoader(
@@ -221,15 +202,22 @@ class MIMDataModule(LightningDataModule):
 
     def on_after_batch_transfer(self, batch, dataloader_idx):
         """Keep the augmented image as the target and hide patches in the model input."""
-        pixels, context, indices = batch
+        images, indices = batch
         training = self.trainer is not None and self.trainer.training
         if training and self.augmenter is not None:
-            images = self.augmenter(
-                *pixels.values(), data_keys=["input" for _ in pixels]
+            augmented_tensors = self.augmenter(
+                *(image.tensor for image in images.values()),
+                data_keys=["input" for _ in images.keys()],
             )
-            pixels = dict(zip(pixels, images, strict=True))
+            augmented = {
+                name: image.replace(tensor=values)
+                for (name, image), values in zip(
+                    images.items(), augmented_tensors, strict=True
+                )
+            }
+            images = images.replace(augmented)
 
-        image = pixels[self.reconstruct]
+        image = images[self.reconstruct].tensor
         target = image.flatten(1, -3)
         if target.shape[1] != len(self.variables):
             raise ValueError(
@@ -249,4 +237,5 @@ class MIMDataModule(LightningDataModule):
             indices=None if training else indices,
         )
         masked = target.masked_fill(hidden, 0).reshape_as(image)
-        return {**pixels, self.reconstruct: masked}, context, target, hidden
+        masked_image = images[self.reconstruct].replace(tensor=masked)
+        return images.replace({self.reconstruct: masked_image}), target, hidden

@@ -12,15 +12,15 @@ from shapely.geometry.base import BaseGeometry
 from geosave.geodata.conventions import GEOMETRY
 
 from .rules import Rule
-from .rules.vector import dated, valid_geometry, wgs84_geometry
-from .utils.time import parse_timespans
+from .rules import features as feature_rules
 
 if TYPE_CHECKING:
     from geosave.geodata.region.region import GeoRegion
-    from geosave.geodata.utils.datetime import DateRange
     from geosave.geodata.viz.explore.explorer import Explorer
+    from geosave.utils.timespan import Timespan
 
 
+@pd.api.extensions.register_series_accessor("gs")
 class GeoRecord:
     """Date and place one row of a GeoDataFrame.
 
@@ -34,10 +34,10 @@ class GeoRecord:
 
     Examples:
         >>> row = catalog.iloc[0]
-        >>> row.gs.timespan
-        (Timestamp('2024-03-08 00:00:00'), Timestamp('2024-03-08 00:00:00'))
-        >>> row.gs.region.locate()
-        Place(...)
+        >>> row.gs.timespan.start
+        datetime.datetime(2024, 3, 8, 0, 0)
+        >>> row.gs.region.reverse_geocode()
+        Address(...)
     """
 
     def __init__(self, row: pd.Series) -> None:
@@ -59,19 +59,19 @@ class GeoRecord:
         self._row = row
 
     def validate(self, *rules: Rule) -> None:
-        """Require every rule of this row, as a one-row table.
+        """Check this row as a one-row table. With no rules, check geometry.
 
         Args:
-            *rules: Table rules, such as `valid_geometry` or `dated`.
+            *rules: Table rules, such as `valid_geometry` or `valid_timespan`.
 
         Raises:
             VectorValidationError: A rule is broken; the error names this row.
 
         Examples:
-            >>> catalog.iloc[0].gs.validate(valid_geometry, dated)
+            >>> catalog.iloc[0].gs.validate(feature_rules.valid_geometry, feature_rules.valid_timespan)
         """
         table = self._to_table()
-        for rule in rules:
+        for rule in rules or (feature_rules.valid_geometry,):
             rule(table)
 
     def _to_table(self) -> gpd.GeoDataFrame:
@@ -85,17 +85,13 @@ class GeoRecord:
         return table
 
     @property
-    def timespan(self) -> DateRange | None:
-        """Return the row's first and last instant, naive UTC, or None when undated.
+    def timespan(self) -> Timespan | None:
+        """Read the time the row covers, or None when undated.
 
         Raises:
             VectorValidationError: The row's time is incomplete or out of order.
         """
-        self.validate(dated)
-        starts, ends = parse_timespans(self._to_table())
-        if pd.isna(starts.iloc[0]):
-            return None
-        return starts.iloc[0], ends.iloc[0]
+        return self._to_table().gs.timespan
 
     def explore(self, *, basemap: str | None = None, height: float = 1.0) -> Explorer:
         """Display the row on a map, its columns shown on hover.
@@ -119,7 +115,7 @@ class GeoRecord:
         from geosave.geodata.viz.explore.explorer import Explorer
         from geosave.geodata.viz.explore.layers.vector import VectorLayer
 
-        self.validate(valid_geometry, wgs84_geometry)
+        self.validate(feature_rules.valid_geometry, feature_rules.wgs84_compatible)
 
         row = self._to_table().set_crs("EPSG:4326")
 
@@ -147,7 +143,7 @@ class GeoRecord:
         """
         from geosave.geodata.region.region import GeoRegion
 
-        self.validate(valid_geometry, wgs84_geometry)
+        self.validate(feature_rules.valid_geometry, feature_rules.wgs84_compatible)
 
         geometry = Geometry(cast("BaseGeometry", self._row[GEOMETRY]), "EPSG:4326")
         return GeoRegion.from_geometry(geometry, timespan=self.timespan)

@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import torch
 import torch.nn as nn
 from tensordict import TensorDict
-from tensordict.nn import dispatch
 
-from geosave.ml.torch.models.composition.module import Module
-from geosave.ml.torch.models.composition.published import Published
+from geosave.geodata.raster.torch.geotensor import GeoTensor
+from geosave.ml.torch.models.module import Module
+from geosave.ml.torch.models.published import Published
 from geosave.ml.torch.models.registry import ENCODER
 
 
@@ -57,10 +58,10 @@ class SmallCNN(Module):
             _block(widths[level], widths[level + 1]) for level in range(4)
         )
 
-    @dispatch(auto_batch_size=False)
-    def forward(self, tensordict):
+    def forward(self, image: torch.Tensor | GeoTensor) -> TensorDict:
         """Encode an image into four ever coarser feature maps."""
-        image = tensordict["image"]
+        if isinstance(image, GeoTensor):
+            image = image.tensor
 
         # 224 × 224 input with default channels, finest to coarsest
         # stride       4             8             16            32
@@ -71,7 +72,4 @@ class SmallCNN(Module):
             x = level(x)
             pyramid.append(x)
 
-        tensordict["pyramid"] = TensorDict.from_pytree(
-            pyramid, batch_size=image.shape[:1]
-        )
-        return tensordict
+        return TensorDict.from_pytree(pyramid, batch_size=image.shape[:1])

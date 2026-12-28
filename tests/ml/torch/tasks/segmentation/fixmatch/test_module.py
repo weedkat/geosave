@@ -4,51 +4,48 @@ import math
 
 import pytest
 import torch
-from tensordict import TensorDictBase
-from tensordict.nn import dispatch
+from odc.geo import CRS
 
-from geosave.geodata.raster.context.spatial import read_centroid
-from geosave.ml.torch import Model, Module
+from geosave.geodata.raster.torch.geotensor import GeoTensor
+from geosave.ml.torch import ModelBuilder, Module
 from geosave.ml.torch.tasks.segmentation.fixmatch import SemSegModule
 
 
 class PixelClassifier(Module):
-    in_keys = ["image", "centroid"]
+    in_keys = ["image"]
     out_keys = ["logits"]
-    context = {
-        "centroid": read_centroid,
-    }
 
-    @dispatch(auto_batch_size=False)
-    def forward(self, tensordict: TensorDictBase) -> TensorDictBase:
-        image = tensordict[self.in_keys[0]]
-        centroid = tensordict[self.in_keys[1]]
-        score = image[:, 0] - centroid[:, 0, None, None]
-        tensordict[self.out_keys[0]] = torch.stack(
-            (torch.zeros_like(score), score), dim=1
-        )
-        return tensordict
+    def forward(self, image: GeoTensor):
+        score = image.tensor[:, 0] - image.centroid[:, 0, None, None]
+        return torch.stack((torch.zeros_like(score), score), dim=1)
 
 
 @pytest.fixture
 def module():
-    model = Model({"model": PixelClassifier()})
+    model = ModelBuilder().add("model", PixelClassifier()).build()
     return SemSegModule(
         model, num_classes=2, nodata=255, confidence=0.95, unlabeled_weight=2.0
     )
 
 
 def build_batch(weak, strong):
-    pixels = {"image": torch.ones(1, 1, 1, 2)}
-    context = {"centroid": torch.tensor([[1.0, 0.0]])}
+    image = GeoTensor(
+        tensor=torch.ones(1, 1, 1, 2),
+        transform=torch.tensor(
+            [[[1, 0, -1], [0, -1, 1.5], [0, 0, 1]]], dtype=torch.float64
+        ),
+        crs=CRS("EPSG:4326"),
+        batch_size=[1],
+    )
     target = torch.tensor([[[0, 255]]])
-    centroid = torch.zeros(1, 2)
-
+    # Labelled centre is at 1 degree north, unlabelled centre on the equator.
+    transform = image.transform.clone()
+    transform[:, 1, 2] = 0.5
     return {
-        "labeled": (pixels, context, target),
+        "labeled": ({"image": image}, target),
         "unlabeled": {
-            "weak": {"image": weak, "centroid": centroid},
-            "strong": {"image": strong, "centroid": centroid},
+            "weak": {"image": image.replace(tensor=weak, transform=transform)},
+            "strong": {"image": image.replace(tensor=strong, transform=transform)},
         },
     }
 

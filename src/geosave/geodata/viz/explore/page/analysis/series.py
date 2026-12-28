@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING
 
 import panel as pn
 
+from geosave.geodata.viz.colors import display_colors
+
 from ...layers.group import RasterGroup
 from ...subscriptions import unwatch_all
 from ..theme import MATERIAL_STYLESHEET
@@ -94,11 +96,10 @@ class TimeSeries:
             row["start"], row["end"] = str(row["start"]), str(row["end"])
 
         if classes:
-            legend = group.legend
-            assert legend and legend.class_map
+            assert group.class_map is not None
             options = {
                 name.replace("_", " ").capitalize(): code
-                for code, name in legend.class_map.items()
+                for code, name in group.class_map.items()
             }
             # Default to a class present in this region. Keep absent classes
             # available so a measured zero can still be inspected.
@@ -124,7 +125,7 @@ class TimeSeries:
         class_id = self.class_picker.value if self.class_picker.visible else None
         class_color = None
         if class_id is not None:
-            class_color = group.data[group.band].gs.color_map[class_id]
+            class_color = display_colors(group.data[group.band])[class_id]
 
         rows = []
         for measurement in measurements:

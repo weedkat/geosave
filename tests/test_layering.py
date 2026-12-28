@@ -34,23 +34,29 @@ def test_an_sdk_product_can_run_ingestion_without_importing_stac():
     code = dedent("""
         import sys
         import geosave as gs
-        from geosave.ml import RasterIngestor
-        from tests.geodata.raster.sampling.conftest import build_scene
+        from geosave.ml.torch import SegmentationPipeline, ModelBuilder
+        from geosave.ml.torch.models.modules import DenseHead
+        from tests.geodata.raster.scene import build_scene
 
-        class Product(gs.products.RasterProduct):
-            def load(self, region, *, geobox=None):
-                return build_scene()[self.bands]
+        class Product:
+            def load(self, region):
+                return build_scene()[["red"]]
 
-        ingestor = RasterIngestor({"image": Product(bands=["red"])})
-        result = ingestor(build_scene().gs.region)
-        assert list(result.rasters["image"].data_vars) == ["red"]
+        pipeline = SegmentationPipeline(
+            ModelBuilder().add("head", DenseHead(out_channels=2, feature_channels=1)).build(),
+            products={"image": Product()},
+            class_map={0: "water", 1: "land"}, nodata=255, chip_size=4,
+        )
+        data = pipeline.input_type(region=build_scene().gs.region)
+        result = pipeline.ingest(data=data)
+        assert list(result["image"].data_vars) == ["red"]
         loaded = {"pystac", "odc.stac", "planetary_computer"}.intersection(sys.modules)
         assert not loaded, loaded
     """)
     subprocess.run([sys.executable, "-c", code], check=True, timeout=60)
 
 
-def test_shared_pipeline_code_is_framework_independent():
+def test_pipeline_is_framework_independent():
     frameworks = {
         "torch",
         "lightning",

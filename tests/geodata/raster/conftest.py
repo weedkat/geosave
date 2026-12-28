@@ -26,4 +26,4 @@ def optical(shape: tuple[int, int] = (8, 8), *, times: int = 2) -> xr.Dataset:
         },
         box,
         time=labels,
-    ).gs.write_nodata(0)
+    )

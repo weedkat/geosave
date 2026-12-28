@@ -33,7 +33,7 @@ file. Color stretches are for display only.
 training split. Both use the first 256 rows and columns of the same tile.
 The grid is EPSG:32614 at 10 metres.
 
-- Imagery: B04/B03/B02/B08 renamed and ordered as `red`, `green`, `blue`, `nir`.
+- The image bands are `red`, `green`, `blue` and `nir`.
   Stored uint16 values retain scale `0.0001`, offset `0` and nodata `0`.
 - Labels: expert reference classes from `classes.yaml`, stored as uint8,
   with class IDs 0–9 and nodata `255`. Class names and colors are embedded.

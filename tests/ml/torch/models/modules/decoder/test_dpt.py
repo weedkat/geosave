@@ -1,6 +1,5 @@
 import pytest
 import torch
-from tensordict import TensorDict
 
 from geosave.ml.torch.models.modules.decoder.dpt import DPT
 
@@ -17,19 +16,9 @@ def test_add_readout_uses_the_mean_of_cls_and_register_tokens():
     prefix = torch.arange(5.0).reshape(1, 5, 1).expand(1, 5, 8)
 
     with torch.inference_mode():
-        actual = decoder(
-            pyramid=TensorDict.from_pytree(pyramid, batch_size=torch.Size([1])),
-            prefix_tokens=TensorDict.from_pytree(
-                [prefix] * 4, batch_size=torch.Size([1])
-            ),
-        )
+        actual = decoder(pyramid, [prefix] * 4)
         expected = decoder(
-            pyramid=TensorDict.from_pytree(
-                [features + 2 for features in pyramid], batch_size=torch.Size([1])
-            ),
-            prefix_tokens=TensorDict.from_pytree(
-                [torch.zeros_like(prefix)] * 4, batch_size=torch.Size([1])
-            ),
+            [features + 2 for features in pyramid], [torch.zeros_like(prefix)] * 4
         )
 
     torch.testing.assert_close(actual, expected)
@@ -45,15 +34,8 @@ def test_patch_features_produce_half_resolution_with_gradients(stride):
         fusion_channels=8,
     )
     pyramid = [torch.randn(1, 8, 16, 16, requires_grad=True) for _ in range(4)]
-    batch = TensorDict.from_pytree(
-        {
-            "pyramid": pyramid,
-            "prefix_tokens": [torch.randn(1, 1, 8) for _ in range(4)],
-        },
-        batch_size=torch.Size([1]),
-    )
 
-    output = decoder(batch)["feature_map"]
+    output = decoder(pyramid, [torch.randn(1, 1, 8) for _ in range(4)])
 
     assert output.shape == (1, 8, 16 * stride // 2, 16 * stride // 2)
     output.square().mean().backward()

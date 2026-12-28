@@ -6,36 +6,38 @@ on a Dataset and a DataArray.
 
 | Expression | Object | Methods |
 | --- | --- | --- |
-| `scene.gs` | xarray Dataset | [Composite, reproject or publish bands](#dataset-gs) |
-| `scene["red"].gs` | xarray DataArray | [Inspect nodata, flags and packing](#dataarray-gs) |
-| `tree.gs` | xarray DataTree | [Work with groups of rasters](#datatree-gs) |
+| `scene.gs` | xarray Dataset | [Inspect or save bands](#dataset-gs) |
+| `scene["red"].gs` | xarray DataArray | [Inspect nodata and class names, or save one band](#dataarray-gs) |
+| `tree.gs` | xarray DataTree | [Save groups of rasters](#datatree-gs) |
 | `fields.gs` | GeoDataFrame | [Rasterize, summarize or write features](#geodataframe-gs) |
 | `fields.iloc[0].gs` | Series | [Get a feature’s region and dates](#row-gs) |
 | `catalog.stac` | GeoDataFrame with STAC Item columns | [Load assets or write a catalog](#geodataframe-stac) |
 | `catalog.iloc[0].stac` | Series with STAC Item fields | [Convert one row to an Item](#row-stac) |
 
 A table keeps its CRS. [Convert to WGS84 before selecting a row](../concepts/data-model.md#selecting-a-vector-row).
-Use `.gs.to_geotiff()` or `.gs.to_cog()` on a Dataset or a named DataArray.
+Use `.gs.to_geotiff()` or `.gs.to_cog()` on a Dataset or DataArray.
+Dataset variable names and DataArray `band` labels identify the file's bands.
+An unnamed single band uses `"data"`.
 To preserve a DataTree hierarchy, use `.gs.to_zarr()` or `.gs.to_netcdf()`.
 Use [`gs.typed(obj)`](typing.md) for accessor completion on xarray and GeoPandas objects.
 
 ## DataArray `.gs`
 
-::: geosave.geodata.raster.dataarray.GeoDataArray
+::: geosave.geodata.raster.xarray.dataarray.GSDataArrayAccessor
     options:
       show_root_heading: false
-      inherited_members: true
+
+See [Metadata](../concepts/metadata.md) for nodata, packing and class names.
 
 ## Dataset `.gs`
 
-::: geosave.geodata.raster.dataset.GeoDataset
+::: geosave.geodata.raster.xarray.dataset.GSDatasetAccessor
     options:
       show_root_heading: false
-      inherited_members: true
 
 ## DataTree `.gs`
 
-::: geosave.geodata.raster.datatree.GeoDataTree
+::: geosave.geodata.raster.xarray.datatree.GSDataTreeAccessor
     options:
       show_root_heading: false
 

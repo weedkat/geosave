@@ -4,12 +4,15 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import PurePath
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlsplit
 
-from geosave.geodata.io import table
-from geosave.geodata.raster.io import geotiff, netcdf, zarr
-from geosave.geodata.vector.io import geoparquet, ogr
+from geosave.geodata.io.raster import GDAL_SUFFIXES, NETCDF_SUFFIXES, ZARR_SUFFIXES
+from geosave.geodata.io.vector import (
+    GEOJSON_SUFFIXES,
+    GEOPACKAGE_SUFFIXES,
+    GEOPARQUET_SUFFIXES,
+)
 from geosave.typing import StorageOptions, URLPath
 
 if TYPE_CHECKING:
@@ -17,31 +20,45 @@ if TYPE_CHECKING:
 
     from geosave.typing import Dataset, DataTree, GeoDataFrame
 
-# The reader of each suffix, built from the suffixes each format module states.
-RASTER_OPENERS: dict[str, Callable[..., Dataset]] = {}
-RASTER_TREE_OPENERS: dict[str, Callable[..., DataTree]] = {}
-for _suffix in zarr.SUFFIXES:
-    RASTER_OPENERS[_suffix] = zarr.open_zarr
-    RASTER_TREE_OPENERS[_suffix] = zarr.open_zarr_tree
-for _suffix in netcdf.SUFFIXES:
-    RASTER_OPENERS[_suffix] = netcdf.open_netcdf
-    RASTER_TREE_OPENERS[_suffix] = netcdf.open_netcdf_tree
-for _suffix in geotiff.READ_SUFFIXES:
-    RASTER_OPENERS[_suffix] = geotiff.open_geotiff
 
-VECTOR_OPENERS: dict[str, Callable[..., Any]] = {}
-for _suffix in ogr.GEOJSON_SUFFIXES:
-    VECTOR_OPENERS[_suffix] = ogr.open_geojson
-for _suffix in ogr.GEOPACKAGE_SUFFIXES:
-    VECTOR_OPENERS[_suffix] = ogr.open_geopackage
-for _suffix in geoparquet.SUFFIXES:
-    VECTOR_OPENERS[_suffix] = geoparquet.open_geoparquet
+def _suffix(source: URLPath, supported: tuple[str, ...]) -> str:
+    """Select a format without stripping a signed URL's query from the source."""
+    text = str(source)
+    path = urlsplit(text).path if "://" in text else text
+    suffix = PurePath(path).suffix.lower()
+    if suffix not in supported:
+        raise ValueError(
+            f"Unsupported suffix {suffix!r}. Expected one of {sorted(supported)}."
+        )
+    return suffix
 
-TABLE_OPENERS: dict[str, Callable[..., pd.DataFrame]] = {}
-for _suffix in table.CSV_SUFFIXES:
-    TABLE_OPENERS[_suffix] = table.open_csv
-for _suffix in table.PARQUET_SUFFIXES:
-    TABLE_OPENERS[_suffix] = table.open_parquet
+
+def raster_readers(
+    source: URLPath, *, group: str | None = None
+) -> tuple[Callable[..., Dataset], Callable[..., DataTree] | None]:
+    """Return the Dataset reader and, for grouped formats, the DataTree reader."""
+    if isinstance(source, (list, tuple)):
+        raise TypeError(
+            "Open one file or store at a time. Load a catalog of files with "
+            "gs.stac.load_dataset(rows.stac.to_items())."
+        )
+
+    suffix = _suffix(source, (*GDAL_SUFFIXES, *NETCDF_SUFFIXES, *ZARR_SUFFIXES))
+    if suffix in NETCDF_SUFFIXES:
+        from .raster.netcdf import open_netcdf, open_netcdf_tree
+
+        return open_netcdf, open_netcdf_tree
+    if suffix in ZARR_SUFFIXES:
+        from .raster.zarr import open_zarr, open_zarr_tree
+
+        return open_zarr, open_zarr_tree
+
+    if group is not None:
+        raise ValueError("group is only supported for Zarr and NetCDF")
+
+    from .raster.rasterio import open_geotiff
+
+    return open_geotiff, None
 
 
 def open_raster(
@@ -87,9 +104,10 @@ def open_raster(
             mask with Rasterio to exclude those pixels.
 
     GeoTIFF / COG, JPEG2000, PNG and JPEG options:
-        parse_coordinates (bool | None): Generate spatial coordinates from the file's
-            transform. None lets rioxarray decide for the stored grid.
-        cache (bool | None): Cache accessed pixels as NumPy arrays. None lets rioxarray
+        drop_variables (str | Iterable[str] | None): Variable names to omit after restoring band names.
+        parse_coordinates (bool | None): Ask rioxarray to generate spatial coordinates.
+            By default GeoSave uses ODC alone for axis-aligned grids with a CRS.
+        cache (bool | None): Cache raster values as NumPy arrays. None lets rioxarray
             choose based on chunking; this is separate from GDAL's block cache.
         lock (Any): Lock used for threaded lazy reads. False opens a separate file
             handle per request; a lock object serializes access to a handle.
@@ -98,7 +116,7 @@ def open_raster(
         decode_timedelta (bool | None): Decode CF duration variables as timedeltas; False
             retains numbers, and None delegates the decoding policy.
         overview_level (int): Zero-based rasterio overview index to open instead of
-            full-resolution pixels, when the file has that reduced-resolution
+            full-resolution data, when the file has that reduced-resolution
             image. Omit to read the base image; -1 also selects the base image.
 
     Zarr options:
@@ -121,7 +139,7 @@ def open_raster(
             operation, such as options for `dask.array.from_array`.
 
     NetCDF options:
-        cache (bool | None): Cache accessed pixels as NumPy arrays; None delegates the
+        cache (bool | None): Cache raster values as NumPy arrays; None delegates the
             choice to xarray based on whether chunking is enabled.
         decode_cf (bool | None): Decode CF conventions. False can leave time and grid
             metadata encoded rather than usable as geospatial coordinates.
@@ -260,16 +278,8 @@ def open_raster(
         additional SDK keys depend on the installed backend version. A filesystem
         may reject options unsupported by its implementation.
     """
-    if isinstance(source, (list, tuple)):
-        raise TypeError(
-            "open_raster reads one file or store; files laid out across dates or bands "
-            "read back through the catalog published with them "
-            "(gs.stac.load_dataset(rows.stac.to_items(), ...)), or open each file on its own"
-        )
-    opener = find_opener(source, RASTER_OPENERS)
+    opener, _ = raster_readers(source, group=group)
     if group is not None:
-        if opener is geotiff.open_geotiff:
-            raise ValueError("group is only supported for Zarr and NetCDF")
         options["group"] = group
     return opener(
         source,
@@ -314,9 +324,12 @@ def open_raster_tree(
         >>> tree = open_raster_tree("scene.zarr")
         >>> raster = tree["s2/r10m"].to_dataset()
     """
-    if isinstance(source, (list, tuple)):
-        raise TypeError("open_raster_tree reads one file or store")
-    opener = find_opener(source, RASTER_TREE_OPENERS)
+    _, opener = raster_readers(source)
+    if opener is None:
+        raise ValueError(
+            "open_raster_tree requires Zarr or NetCDF. "
+            "Use open_raster for a banded file."
+        )
     return opener(
         source,
         chunks=chunks,
@@ -383,11 +396,22 @@ def open_vector(
         parquet_options (dict[str, object]): Extra `pyarrow.parquet.read_table` keywords. Do not
             repeat direct options or the filesystem GeoSave supplies.
     """
-    opener = find_opener(source, VECTOR_OPENERS)
-    frame = opener(
+    suffix = _suffix(
+        source, (*GEOJSON_SUFFIXES, *GEOPACKAGE_SUFFIXES, *GEOPARQUET_SUFFIXES)
+    )
+    opener: Callable[..., GeoDataFrame]
+    if suffix in GEOPARQUET_SUFFIXES:
+        from .vector.geoparquet import open_geoparquet
+
+        opener = open_geoparquet
+    else:
+        from .vector.ogr import open_geojson, open_geopackage
+
+        opener = open_geojson if suffix in GEOJSON_SUFFIXES else open_geopackage
+
+    return opener(
         source, columns=columns, bbox=bbox, storage_options=storage_options, **options
     )
-    return cast("GeoDataFrame", frame)
 
 
 def open_table(
@@ -410,35 +434,8 @@ def open_table(
         >>> tiles.columns.tolist()
         ['image', 'label', 'split']
     """
-    opener = find_opener(source, TABLE_OPENERS)
+    from . import table
+
+    suffix = _suffix(source, (*table.CSV_SUFFIXES, *table.PARQUET_SUFFIXES))
+    opener = table.open_csv if suffix in table.CSV_SUFFIXES else table.open_parquet
     return opener(source, storage_options=storage_options)
-
-
-def find_opener[T](
-    source: URLPath, openers: Mapping[str, Callable[..., T]]
-) -> Callable[..., T]:
-    """Pick the reader of the format a path's suffix names.
-
-    Args:
-        source: Path or URL; a URL's query and fragment are not its suffix.
-        openers: Readers by lowercase suffix.
-
-    Returns:
-        The format's `open_*` function.
-
-    Raises:
-        ValueError: No reader takes the suffix.
-
-    Examples:
-        >>> find_opener("s3://bucket/scene.TIF?versionId=3", RASTER_OPENERS)
-        <function open_geotiff at ...>
-    """
-    text = str(source)
-    path = urlsplit(text).path if "://" in text else text
-    suffix = PurePath(path).suffix.lower()
-    if suffix not in openers:
-        raise ValueError(
-            f"{source} ends in {suffix!r}, which this opener does not read; "
-            f"it reads {sorted(openers)}"
-        )
-    return openers[suffix]

@@ -17,7 +17,8 @@ def test_unnamed_collection_uses_classification_metadata_instead_of_asset_key(
     labels = scene.cover.rename("class_id").assign_coords(
         time=np.datetime64("2025-08-21")
     )
-    catalog = gs.stac.create_catalog(labels.gs.publish_items(tmp_path))
+    item = gs.stac.StacItem.from_da(labels, save_to=tmp_path)
+    catalog = gs.stac.create_catalog([item])
     viewer = Explorer(catalogs={"Items": catalog, "Survey": catalog})
     try:
         for table in viewer.tables.values():
@@ -82,7 +83,9 @@ def biomass_items(tmp_path):
             pixels, grid, dims=("y", "x"), nodata=-9999, time=np.datetime64(time)
         ).rename("agbd")
         band.attrs.update(units="Mg/ha", scale_factor=0.5)
-        (item,) = band.gs.publish_items(tmp_path, id_template=f"tile-{index}")
+        item = gs.stac.StacItem.from_da(
+            band, format_id=f"tile-{index}", save_to=tmp_path
+        )
         item.properties["pass_id"] = pass_id
         items.append(item)
 

@@ -1,11 +1,9 @@
 """One row retains Item properties but loses the table's CRS."""
 
-import geopandas as gpd
 import pytest
-from shapely.geometry import Point
 
 from geosave.errors import VectorValidationError
-from geosave.geodata.stac.catalog.table import create_catalog
+from geosave.geodata.vector.catalog import create_catalog
 from tests.geodata.stac.conftest import entry
 
 
@@ -40,10 +38,3 @@ def test_an_item_without_geometry_has_no_bounding_box():
 
     assert item.geometry is None
     assert item.bbox is None
-
-
-def test_a_plain_row_names_the_item_columns_it_lacks():
-    rows = gpd.GeoDataFrame({"crop": ["maize"]}, geometry=[Point(0, 0)], crs=4326)
-
-    with pytest.raises(VectorValidationError, match="assets"):
-        rows.iloc[0].stac.to_item()

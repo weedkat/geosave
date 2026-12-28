@@ -3,7 +3,7 @@ import numpy as np
 import pytest
 from dask.callbacks import Callback
 
-from geosave.geodata.raster.io.geotiff import write_cog
+from geosave.geodata.io.raster.rasterio import write_cog
 from geosave.geodata.viz.explore.layers.raster import RasterLayer
 
 
@@ -51,17 +51,17 @@ def test_panning_and_returning_to_a_zoom_reuse_visible_pixels():
     nearby = create_view((12288, 22528), (10240, 17067), (100, 150))
     detail = create_view((12800, 17920), (12800, 16213), (100, 150))
 
-    first = layer.read_view_pixels(whole)
+    first = layer.read_view_raster(whole)
     with Callback(pretask=lambda *_: pytest.fail("pan read more pixels")):
         moved = layer.draw(nearby).values()[0]
     values = moved.dimension_values(2, flat=False)
     assert np.nanmax(values) > np.nanmin(values)
 
-    zoomed = layer.read_view_pixels(detail)
+    zoomed = layer.read_view_raster(detail)
     assert zoomed.gs.geobox.resolution.x < first.gs.geobox.resolution.x
 
     with Callback(pretask=lambda *_: pytest.fail("zoom back read more pixels")):
-        returned = layer.read_view_pixels(whole)
+        returned = layer.read_view_raster(whole)
     xr.testing.assert_identical(returned, first)
 
 
@@ -84,6 +84,27 @@ def test_changing_the_date_loads_only_the_selected_observation(monthly):
     second = _render_pixels(layer)
     assert dates_read == {1}
     np.testing.assert_allclose(second, 2 * first)
+
+
+def test_layer_offers_only_spatial_bands_and_keeps_observation_coords(monthly):
+    scene = monthly[["B04"]].assign(sensor=("time", ["A", "B", "A"]))
+    scene = scene.assign_coords(cloud=("time", [0.1, 0.2, 0.3]))
+    layer = RasterLayer(scene)
+
+    assert layer.param.band.objects == ["B04"]
+    layer.time = layer.times[1]
+    assert layer.select_shown_bands().cloud.item() == 0.2
+    with pytest.raises(KeyError, match="sensor"):
+        RasterLayer(scene, "sensor")
+
+
+def test_static_bands_do_not_offer_dates_from_observation_variables(monthly):
+    scene = monthly[["B04"]].isel(time=0, drop=True)
+    scene = scene.assign_coords(time=monthly.time).assign(
+        sensor=("time", ["A", "B", "A"])
+    )
+
+    assert RasterLayer(scene).times == []
 
 
 def test_rgb_playback_reuses_recent_dates_within_the_pixel_budget(monthly):
@@ -128,8 +149,8 @@ def _render_pixels(layer):
 def test_geographic_file_renders_through_its_windows(tmp_path):
     from odc.geo.geobox import GeoBox
 
-    from tests.conftest import build_dataset as build_raster
     from geosave.geodata.io.openers import open_raster
+    from tests.conftest import build_dataset as build_raster
 
     grid = GeoBox.from_bbox((100, 0, 101, 1), "EPSG:4326", shape=(64, 64))
     values = np.random.default_rng(0).random((64, 64)).astype("float32")
@@ -184,7 +205,8 @@ def test_a_dark_viewport_uses_the_contrast_of_the_whole_file(tmp_path):
     data = build_dataset({"red": (("y", "x"), red)}, grid)
     data = data.assign(green=data.red * 2, blue=data.red * 3)
     path = tmp_path / "rgb.tif"
-    write_cog(data.gs.write_rgb("red", "green", "blue"), path)
+    data.gs.rgb = ("red", "green", "blue")
+    write_cog(data, path)
 
     with open_raster(path) as loaded:
         layer = RasterLayer(loaded)
@@ -244,10 +266,9 @@ def test_rgb_band_change_updates_the_live_plot(scene):
 def test_multiband_item_viewport_uses_the_loaded_band_names(tmp_path):
     from datetime import UTC, datetime
 
-    from geosave.geodata.raster.io.geotiff import write_cog
-    from geosave.geodata.stac.catalog.table import create_catalog
-    from tests.geodata.conftest import create_file_items
-    from tests.geodata.conftest import build_raster
+    from geosave.geodata.io.raster.rasterio import write_cog
+    from geosave.geodata.vector.catalog import create_catalog
+    from tests.geodata.conftest import build_raster, create_file_items
 
     source = build_raster()
     source.red.data = np.full_like(source.red.data, 2)
@@ -268,7 +289,7 @@ def test_multiband_item_viewport_uses_the_loaded_band_names(tmp_path):
         (layer,) = viewer.visible_rasters()
         name = layer.bands[1]
         layer.band = name
-        pixels = layer.read_view_pixels(create_layer_view(layer))
+        pixels = layer.read_view_raster(create_layer_view(layer))
     finally:
         viewer.close()
 
@@ -281,7 +302,7 @@ def test_multiband_item_viewport_uses_the_loaded_band_names(tmp_path):
 
 def test_dataset_viewport_keeps_calculations_on_file_pixels(tmp_path):
     from geosave.geodata.io.openers import open_raster
-    from geosave.geodata.raster.io.geotiff import write_cog
+    from geosave.geodata.io.raster.rasterio import write_cog
     from tests.geodata.conftest import build_raster
 
     source = build_raster()[["red"]]
@@ -302,5 +323,5 @@ def test_looking_beyond_a_layer_extent_leaves_the_map_transparent():
     layer = RasterLayer(create_mercator_data())
     outside = create_view((60000, 61000), (60000, 61000), (128, 128))
     with Callback(pretask=lambda *_: pytest.fail("read an off-screen raster")):
-        pixels = layer.read_view_pixels(outside)
+        pixels = layer.read_view_raster(outside)
     assert np.isnan(pixels["value"]).all()

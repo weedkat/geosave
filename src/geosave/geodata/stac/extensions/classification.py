@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from typing import TypedDict, cast
 
 import pystac
 from pystac.extensions.classification import (
@@ -14,78 +13,30 @@ from pystac.extensions.classification import (
 )
 from pystac.extensions.raster import RasterBand
 
-import geosave.geodata.raster.attrs as attrs
-from geosave.geodata.stac.extensions.raster import read_band
-
 # What the schema lets a class be named.
 _CLASS_NAME = re.compile(r"[0-9A-Za-z_-]+")
 
 
-def build_classes(flags: attrs.CFFlags | None) -> list[Classification] | None:
-    """Build the classes a Raster band lists from its CF flags and colour hints.
+def build_classes(
+    class_map: Mapping[int, str], color_map: Mapping[int, str]
+) -> list[Classification]:
+    """Build the classes a Raster band lists.
 
     Args:
-        flags: CF flags of the band's variable or file band.
+        class_map: Class name by ID, as `band.gs.class_map` returns it.
+        color_map: Class colour as `#RRGGBB` by ID. Classes can lack one.
 
     Returns:
-        Its classes, or None where there are no flags or they list bit masks,
-        whose offset, length and names CF does not state.
+        One STAC class per ID, in the order of `class_map`.
 
     Raises:
         ValueError: A class name carries a character the schema refuses.
 
     Examples:
-        >>> [c.name for c in build_classes(label.label.gs.flags)]
+        >>> classes = build_classes({0: "background", 1: "forest"}, {1: "#00A000"})
+        >>> [c.name for c in classes]
         ['background', 'forest']
     """
-    if flags is None:
-        return None
-
-    class_map = flags.class_map
-    if class_map is None:
-        return None
-
-    hints = {}
-    if flags.color_hints is not None:
-        hints = dict(zip(class_map, flags.color_hints, strict=True))
-
-    return _classes(class_map, hints)
-
-
-class ClassificationAttrs(TypedDict, total=False):
-    """CF enumeration and colour hints translated from class metadata."""
-
-    flag_values: list[int]
-    flag_meanings: str
-    color_hints: str
-
-
-def read_attrs(asset: pystac.Asset, index: int) -> ClassificationAttrs:
-    """Translate a Raster band's classification into CF flags and colour attrs."""
-    band = read_band(asset, index)
-    classes = ClassificationExtension.ext(band).classes
-    if classes is None:
-        classes = AssetClassificationExtension(asset).classes
-    if not classes:
-        return {}
-
-    class_map = {entry.value: entry.name for entry in classes}
-    color_map = {
-        entry.value: entry.color_hint
-        for entry in classes
-        if entry.color_hint is not None
-    }
-
-    flags = attrs.CFFlags.model_validate(
-        {"class_map": class_map, "color_map": color_map}
-    )
-    return cast("ClassificationAttrs", flags.to_attrs())
-
-
-def _classes(
-    class_map: Mapping[int, str], hints: Mapping[int, str]
-) -> list[Classification]:
-    """Spell classes and their colour hints as Classification classes."""
     classes = []
     for value, name in class_map.items():
         if not _CLASS_NAME.fullmatch(name):
@@ -93,17 +44,36 @@ def _classes(
                 f"class name {name!r} for value {value} carries a character STAC "
                 f"refuses; use only letters, digits, '-' and '_'"
             )
-        hint = hints.get(value)
+        hint = color_map[value].removeprefix("#") if value in color_map else None
         classes.append(Classification.create(value=value, name=name, color_hint=hint))
     return classes
+
+
+def read_classes(
+    asset: pystac.Asset, band: RasterBand
+) -> tuple[dict[int, str], dict[int, str]]:
+    """Read a band's class names and colours, or those its asset shares."""
+    classes = ClassificationExtension.ext(band).classes
+    if classes is None:
+        classes = AssetClassificationExtension(asset).classes or []
+
+    class_map = {entry.value: entry.name for entry in classes}
+    if len(class_map) != len(classes):
+        raise ValueError(f"Class IDs must be unique in asset {asset.href!r}")
+    color_map = {
+        entry.value: entry.color_hint
+        for entry in classes
+        if entry.color_hint is not None
+    }
+    return class_map, color_map
 
 
 def write_band(
     asset: pystac.Asset,
     band: RasterBand,
-    flags: attrs.CFFlags | None,
+    classes: list[Classification] | None,
 ) -> None:
-    """Attach CF flags as classes to a band and declare the schema on its owner."""
-    if classes := build_classes(flags):
+    """Attach classes to a band and declare the schema on its owner."""
+    if classes:
         ClassificationExtension.ext(band).apply(classes=classes)
         ClassificationExtension.ext(asset, add_if_missing=True)

@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 
 from geosave.ml.torch import Module, ModuleInfo, describe_module, list_modules
-from geosave.ml.torch.models.composition.published import Published
+from geosave.ml.torch.models.published import Published
 from geosave.ml.torch.models.registry import Registry
 
 
@@ -122,3 +122,21 @@ def test_encoder_weights_show_variants_and_constructor_defaults() -> None:
     assert list_encoder_weights("small_cnn").empty
     with pytest.raises(KeyError, match="Unknown encoder"):
         list_encoder_weights("unknown")
+
+
+@pytest.mark.parametrize(
+    ("name", "coordinates"),
+    [
+        ("prithvi_tl", ("temporal_coords", "location_coords")),
+        ("clay_tl", ("time", "latlon")),
+    ],
+)
+def test_catalog_separates_coordinates_from_required_images(name, coordinates):
+    row = list_modules().loc[("encoder", name)]
+    info = describe_module(name)
+
+    assert row["inputs"] == "image"
+    assert info.inputs == ("image",)
+    assert info.opt_inputs == coordinates
+    assert row["opt_inputs"] == ", ".join(coordinates)
+    assert ", ".join(coordinates) in repr(info)

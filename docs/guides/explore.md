@@ -119,8 +119,8 @@ previews one page of matching features. Open the table for the full list.
 To see both views, use `catalog.stac.explore() * catalog.gs.explore()`.
 
 Explorer uses the Item's STAC common names to show an RGB composite when
-all three colors are declared. Otherwise it shows the first band. For classified bands it
-restores the published labels and colors.
+all three colors are declared. Otherwise it shows the first band. For
+classified bands it restores the published labels and colors.
 
 Showing a whole scene or fitting RGB contrast can read every pixel in
 the displayed bands. For a large Item, use `.stac.to_dataset()` to choose
@@ -134,7 +134,6 @@ scene = catalog.iloc[[0]].stac.to_dataset(
     bands=list(rgb),
     resolution=20,
     chunks={"x": 1024, "y": 1024},
-    stamps=["raster"],
 )
 
 explorer = scene.gs.explore(rgb=rgb)
@@ -142,8 +141,8 @@ explorer
 ```
 
 For a pipeline publication, open `maps/catalog.parquet` and choose the
-prediction band, such as `class_id`. Include the `"classification"` stamp
-to restore class labels.
+prediction band, such as `class_id`. Explorer shows the published class
+labels and colors when available.
 
 ## Biomass over time
 
@@ -327,7 +326,7 @@ import geosave as gs
 catalog = gs.open_vector("catalog/items.parquet")
 rgb = ("red", "green", "blue")
 
-scene = catalog.stac.to_dataset(bands=list(rgb), chunks={}, stamps=["raster"])
+scene = catalog.stac.to_dataset(bands=list(rgb), chunks={})
 explorer = scene.gs.explore(rgb=rgb)
 
 explorer.serve(

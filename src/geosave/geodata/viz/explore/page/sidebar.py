@@ -13,6 +13,7 @@ from geosave.geodata.vector.utils.time import parse_timespans
 from ..layers.catalog_groups import collection_id
 from ..layers.group import RasterGroup
 from ..layers.layer import Layer
+from ..layers.raster import RasterLayer
 from ..layers.vector import VectorLayer
 from ..subscriptions import unwatch_all
 from .controls import layer_settings
@@ -90,7 +91,9 @@ class LayerList(Viewer):
                 name=layer.name,
                 icon=layer.icon,
                 visible=layer.visible,
-                summary=layer.summary,
+                summary="Loading…"
+                if isinstance(layer, RasterLayer) and layer.loading
+                else layer.summary,
             )
             if isinstance(layer, VectorLayer) and layer in self._vector_tables:
                 table = tables[self._vector_tables[layer]]
